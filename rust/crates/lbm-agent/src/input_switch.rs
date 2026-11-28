@@ -295,6 +295,10 @@ pub struct Failure {
     /// Why that machine could not either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_error: Option<String>,
+    /// The network remote macro that was to show the source, when it was one (`value`
+    /// is then 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#macro: Option<String>,
 }
 
 /// The switches that failed, one per panel, until the panel is chosen again, switched or
@@ -363,6 +367,7 @@ impl Failures {
                 error: why.to_owned(),
                 remote: None,
                 remote_error: None,
+                r#macro: None,
             },
         );
     }
@@ -398,9 +403,46 @@ impl Failures {
                 error: why,
                 remote: Some(from.to_owned()),
                 remote_error: Some(remote_error),
+                r#macro: None,
             },
         );
         Some(switch)
+    }
+
+    /// How the remote macro `name`, played to show `source` on `monitor` as the attempt
+    /// numbered `attempt`, went. Whether it is the latest at its panel: when it is not,
+    /// nothing is recorded.
+    pub fn played(
+        &mut self,
+        monitor: &str,
+        source: &str,
+        name: &str,
+        attempt: u64,
+        result: &Result<(), String>,
+    ) -> bool {
+        if self.latest.get(monitor) != Some(&attempt) {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                self.failed.remove(monitor);
+            }
+            Err(why) => {
+                self.failed.insert(
+                    monitor.to_owned(),
+                    Failure {
+                        monitor: monitor.to_owned(),
+                        source: source.to_owned(),
+                        value: 0,
+                        error: why.clone(),
+                        remote: None,
+                        remote_error: None,
+                        r#macro: Some(name.to_owned()),
+                    },
+                );
+            }
+        }
+        true
     }
 
     /// Forgets every panel `exists` no longer knows: its failure, and its attempts. A
@@ -712,6 +754,27 @@ mod tests {
     fn tried(failures: &mut Failures, switch: &InputSwitch, outcome: Outcome) {
         let attempt = failures.begin(&switch.monitor);
         assert!(failures.switched(switch, attempt, &outcome));
+    }
+
+    #[test]
+    fn a_failed_macro_is_said_with_its_name_until_one_plays() {
+        let mut failures = Failures::default();
+        let first = failures.begin("SAM_G80SD");
+        let second = failures.begin("SAM_G80SD");
+        let failed = Err("Samsung disconnected; try again.".to_string());
+        assert!(!failures.played("SAM_G80SD", "laptop/HDMI", "HDMI 1", first, &failed));
+        assert!(
+            failures.current().is_empty(),
+            "an overtaken macro says nothing"
+        );
+        assert!(failures.played("SAM_G80SD", "laptop/HDMI", "HDMI 1", second, &failed));
+        let said = failures.current();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].r#macro.as_deref(), Some("HDMI 1"));
+        assert_eq!(said[0].source, "laptop/HDMI");
+        let third = failures.begin("SAM_G80SD");
+        assert!(failures.played("SAM_G80SD", "laptop/HDMI", "HDMI 1", third, &Ok(())));
+        assert!(failures.current().is_empty());
     }
 
     #[test]

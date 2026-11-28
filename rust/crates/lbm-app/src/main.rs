@@ -1136,7 +1136,19 @@ impl App {
             && !(self.outputs.changing() || self.topology_pending.is_some())
             && self.drag.is_none()
             && self.switching.is_none();
-        let chosen = lbm_ui::machines::source_switch(ui, &sources, active.as_deref(), enabled);
+        // The macros of this panel's network remote, once the agent has said them.
+        let config = self
+            .remote
+            .state
+            .as_ref()
+            .filter(|_| self.remote.monitor() == Some(id.as_str()) && !self.remote.busy())
+            .map(|state| state.config(self.remote.panel.brand))
+            .filter(|config| config.paired);
+        let macros = config.map(|c| lbm_ui::machines::SourceMacros {
+            macros: &c.macros,
+            chosen: &c.source_macros,
+        });
+        let did = lbm_ui::machines::source_switch(ui, &sources, active.as_deref(), enabled, macros);
         if let Some(note) = &self.switch_note {
             ui.small(note);
         }
@@ -1144,8 +1156,15 @@ impl App {
             ui.colored_label(ui.visuals().error_fg_color, failed);
         }
         ui.separator();
-        if let Some(source) = chosen {
-            self.switch_source(&id, &source);
+        match did {
+            Some(lbm_ui::machines::SwitchDid::Show(source)) => self.switch_source(&id, &source),
+            Some(lbm_ui::machines::SwitchDid::Macro { source, macro_id }) => {
+                self.remote_request(lbm_ipc::remote::Command {
+                    brand: self.remote.panel.brand,
+                    action: lbm_ipc::remote::Action::SetSourceMacro { source, macro_id },
+                })
+            }
+            None => {}
         }
     }
 
@@ -2869,13 +2888,26 @@ impl App {
     }
 
     fn vcp_properties(&mut self, ui: &mut egui::Ui) {
-        // DDC and a network remote are reached from the machine the monitor is plugged
-        // into, and this agent's `Vcp` and `Remote` look a monitor up among its own: a
-        // remote one is never selected for them.
+        // DDC is reached from the machine the monitor shows, and this agent's `Vcp` looks
+        // a monitor up among its own: a remote one is never selected for it. A network
+        // remote goes over the network instead, so a panel this machine is wired to
+        // keeps its remote here whichever machine it shows: the macro that brings it
+        // back to this machine is set while it shows the other.
         let remote = self.selected_remote();
+        let wired_here = self
+            .layout
+            .as_deref()
+            .zip(self.selected.as_deref())
+            .is_some_and(|(layout, id)| {
+                layout.monitor(id).is_some_and(|m| {
+                    m.sources
+                        .iter()
+                        .any(|s| layout.source(s).is_some_and(|s| s.source.is_local()))
+                })
+            });
         let key = self
             .wallpaper_key()
-            .filter(|_| remote.is_none())
+            .filter(|_| remote.is_none() || wired_here)
             .and_then(|key| {
                 Some(lbm_app::vcp::Key {
                     layout: key.layout,
@@ -2884,7 +2916,7 @@ impl App {
                 })
             });
         self.remote.select(key.clone());
-        self.vcp.select(key);
+        self.vcp.select(key.filter(|_| remote.is_none()));
         if self.requests.is_none() {
             ui.label("Connect to the agent to control the monitor.");
             return;
@@ -2901,9 +2933,11 @@ impl App {
             ui.label("Select a local layout to control physical monitors.");
             return;
         }
-        if let Some(machine) = remote {
-            lbm_ui::machines::on_another_machine(ui, &machine);
-            return;
+        if let Some(machine) = &remote {
+            lbm_ui::machines::on_another_machine(ui, machine);
+            if !wired_here {
+                return;
+            }
         }
         if self.remote.needs_read() {
             self.remote_request(lbm_ipc::remote::Command {
@@ -2929,6 +2963,9 @@ impl App {
                 }
             });
         ui.separator();
+        if remote.is_some() {
+            return;
+        }
         // Smart displays can have no DDC bus at all. Network remotes never wait
         // for a DDC probe; allow an explicit probe on these displays instead.
         if self.vcp.needs_read() && !recognized {
@@ -5496,6 +5533,7 @@ mod machines_tests {
             error: "The monitor did not respond in time".into(),
             remote: None,
             remote_error: None,
+            r#macro: None,
         }];
         let said = "Could not switch this screen to laptop (input 0x11): \
                     The monitor did not respond in time";

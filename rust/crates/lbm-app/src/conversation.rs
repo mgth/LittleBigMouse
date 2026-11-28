@@ -430,6 +430,7 @@ mod tests {
                 error: "no answer on DP-1".into(),
                 remote: Some("a1b2".into()),
                 remote_error: Some("code -3021".into()),
+                r#macro: None,
             }]
         );
         // The agent no longer says it (switched since, or an older agent): gone.

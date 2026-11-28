@@ -3,7 +3,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use lbm_ipc::remote::{Brand, Config};
+use lbm_ipc::remote::{Brand, Config, Macro};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -36,8 +36,37 @@ pub struct Saved {
     /// SHA-256 of the device's certificate, remembered so that its secrets only ever go
     /// back to the same device.
     pub certificate_fingerprint: String,
+    /// The named macros. An association older than them has its one sequence in
+    /// `picture_macro` (Samsung) or `key_macro` (VIDAA) instead: see [`Saved::macros`].
+    pub macros: Vec<Macro>,
+    /// Layout source id → id of the macro that shows it.
+    pub source_macros: BTreeMap<String, String>,
 }
 impl Saved {
+    fn legacy_macro(&self, brand: Brand) -> &str {
+        match brand {
+            Brand::Samsung => &self.picture_macro,
+            Brand::Hisense => &self.key_macro,
+        }
+    }
+    /// The macros, the one sequence of an older association as `Macro 1`.
+    pub fn macros(&self, brand: Brand) -> Vec<Macro> {
+        let legacy = self.legacy_macro(brand).trim();
+        if self.macros.is_empty() && !legacy.is_empty() {
+            return vec![Macro {
+                id: "1".into(),
+                name: "Macro 1".into(),
+                sequence: legacy.into(),
+            }];
+        }
+        self.macros.clone()
+    }
+    /// Moves an older association's sequence into `macros`, before they are changed.
+    pub fn adopt_legacy_macro(&mut self, brand: Brand) {
+        self.macros = self.macros(brand);
+        self.picture_macro.clear();
+        self.key_macro.clear();
+    }
     pub fn public(&self, brand: Brand) -> Config {
         Config {
             ip_address: self.ip_address.clone(),
@@ -54,11 +83,13 @@ impl Saved {
             certificate_path: self.client_certificate_path.clone(),
             device_uuid: self.device_uuid.clone(),
             controller_mac: self.controller_mac_address.clone(),
-            r#macro: if brand == Brand::Samsung {
-                self.picture_macro.clone()
-            } else {
-                self.key_macro.clone()
-            },
+            r#macro: self
+                .macros(brand)
+                .first()
+                .map(|m| m.sequence.clone())
+                .unwrap_or_default(),
+            macros: self.macros(brand),
+            source_macros: self.source_macros.clone(),
         }
     }
 }

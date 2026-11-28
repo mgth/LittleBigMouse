@@ -71,11 +71,14 @@ pub trait AgentWorld: World {
     /// Refused as [`edit`](Self::edit) is for another layout than the current one.
     /// What the choice asks of the monitor's input, when the source's input value is
     /// known (`crate::input_switch`): the caller carries it out, away from its loop.
+    /// `by_macro` says a network remote macro makes the monitor show `source` when its
+    /// input value is not known: the caller plays it.
     fn set_active_source(
         &mut self,
         _layout_id: &str,
         _monitor: &str,
         _source: &str,
+        _by_macro: bool,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         Err("this agent shows no other machine's screens".to_owned())
     }
@@ -512,6 +515,7 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         layout_id: &str,
         monitor: &str,
         source: &str,
+        by_macro: bool,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         self.editable(layout_id)?;
         let layout = self.layout.as_mut().ok_or("no layout yet")?;
@@ -528,8 +532,9 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .unwrap_or_default();
         // A source its machine's desktop does not hold has no zone: choosing it takes
         // the panel out of the engine until it is there. Only switching the monitor to
-        // it can bring it there, so it is refused unless its input value is known.
-        if !attached && value.is_none() {
+        // it can bring it there, so it is refused unless its input value is known or a
+        // remote macro shows it.
+        if !attached && value.is_none() && !by_macro {
             return Err(format!(
                 "{source} is not on its machine's desktop, and its input is not known: that machine cannot show {monitor}"
             ));

@@ -777,16 +777,38 @@ pub struct Source {
     pub attached: bool,
 }
 
+/// What the user did in the shared screen switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwitchDid {
+    /// Show that source.
+    Show(String),
+    /// Show `source` with that network remote macro from now on (`None`: with none).
+    Macro {
+        source: String,
+        macro_id: Option<String>,
+    },
+}
+
+/// The network remote macros of a shared panel, and the one that shows each source.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceMacros<'a> {
+    pub macros: &'a [lbm_ipc::remote::Macro],
+    /// Source id → macro id.
+    pub chosen: &'a std::collections::BTreeMap<String, String>,
+}
+
 /// Which machine a panel both machines know is showing, and the buttons to show another.
-/// Returns the source the user chose. `enabled` is false while the layout cannot be
-/// changed (a reload pending, a foreign layout).
+/// Returns what the user did. `enabled` is false while the layout cannot be changed (a
+/// reload pending, a foreign layout). With `macros`, each source can be given the remote
+/// macro that makes the monitor show it, for a monitor whose input DDC/CI cannot switch.
 pub fn source_switch(
     ui: &mut egui::Ui,
     sources: &[Source],
     active: Option<&str>,
     enabled: bool,
-) -> Option<String> {
-    let mut chosen = None;
+    macros: Option<SourceMacros<'_>>,
+) -> Option<SwitchDid> {
+    let mut did = None;
     let showing = sources.iter().find(|s| Some(s.id.as_str()) == active);
     ui.label(egui::RichText::new("Shared screen").strong());
     ui.label(match showing {
@@ -804,12 +826,61 @@ pub fn source_switch(
                         "That machine does not have this screen in its desktop right now"
                     });
                 if button.clicked() {
-                    chosen = Some(source.id.clone());
+                    did = Some(SwitchDid::Show(source.id.clone()));
                 }
             }
         });
     });
-    chosen
+    let Some(macros) = macros.filter(|m| !m.macros.is_empty()) else {
+        return did;
+    };
+    egui::CollapsingHeader::new("Switch the input with a remote macro")
+        .id_salt("source-macros")
+        .show(ui, |ui| {
+            ui.small(
+                "Played when this screen is switched to that machine and DDC/CI \
+                 does not know its input.",
+            );
+            egui::Grid::new("source-macros-grid").show(ui, |ui| {
+                for source in sources {
+                    ui.label(&source.machine);
+                    let current = macros.chosen.get(&source.id);
+                    let name = current
+                        .and_then(|id| macros.macros.iter().find(|m| &m.id == id))
+                        .map_or("No macro", |m| m.name.as_str());
+                    let label = format!("Macro to show {}", source.machine);
+                    let combo = egui::ComboBox::from_id_salt(("source-macro", &source.id))
+                        .selected_text(name)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), "No macro").clicked()
+                                && current.is_some()
+                            {
+                                did = Some(SwitchDid::Macro {
+                                    source: source.id.clone(),
+                                    macro_id: None,
+                                });
+                            }
+                            for m in macros.macros {
+                                if ui
+                                    .selectable_label(current == Some(&m.id), &m.name)
+                                    .clicked()
+                                    && current != Some(&m.id)
+                                {
+                                    did = Some(SwitchDid::Macro {
+                                        source: source.id.clone(),
+                                        macro_id: Some(m.id.clone()),
+                                    });
+                                }
+                            }
+                        });
+                    combo.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label)
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+    did
 }
 
 /// The note a local-only control shows instead of itself on a monitor another machine

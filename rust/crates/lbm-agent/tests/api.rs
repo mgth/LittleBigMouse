@@ -3709,8 +3709,17 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     // Nothing known of the laptop's input: it cannot be chosen, nothing could bring
     // the panel to it.
     assert!(world
-        .set_active_source(&layout_id, SHARED_DELL, &dell_there)
+        .set_active_source(&layout_id, SHARED_DELL, &dell_there, false)
         .is_err());
+    // Unless a network remote macro shows it: the choice is taken, nothing for DDC/CI
+    // to write, and the panel waits for the laptop as after a switch.
+    assert_eq!(
+        world.set_active_source(&layout_id, SHARED_DELL, &dell_there, true),
+        Ok(None)
+    );
+    assert_eq!(shown(&world), dell_there);
+    assert!(world.switch_failed(SHARED_DELL, &dell_there));
+    assert_eq!(shown(&world), SHARED_DELL);
 
     // Its input learnt earlier, it can: the switch is what brings the panel there.
     let mut remembered = master_layout(
@@ -3724,7 +3733,7 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
         .unwrap();
     world.save_layout().unwrap();
     let switch = world
-        .set_active_source(&layout_id, SHARED_DELL, &dell_there)
+        .set_active_source(&layout_id, SHARED_DELL, &dell_there, false)
         .unwrap()
         .expect("a switch");
     assert_eq!(switch.value, ON_HDMI);
@@ -3745,7 +3754,7 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     // Chosen again, and the laptop has the panel: from then on the rule keeps it, both
     // machines attached, through any display change, and nothing is waited for.
     world
-        .set_active_source(&layout_id, SHARED_DELL, &dell_there)
+        .set_active_source(&layout_id, SHARED_DELL, &dell_there, false)
         .unwrap();
     world.set_remote_screens(laptop(true));
     world.rebuild_layout();

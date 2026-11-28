@@ -33,6 +33,10 @@ impl Controller {
         self.state = None;
         self.error = None;
     }
+    /// The monitor whose remote this is.
+    pub fn monitor(&self) -> Option<&str> {
+        self.key.as_ref().map(|k| k.monitor.as_str())
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }

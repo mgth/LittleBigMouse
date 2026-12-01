@@ -4840,6 +4840,7 @@ mod machines_tests {
                 physical_width: 597.0,
                 physical_height: 336.0,
                 video_interface: Some("DisplayPort".into()),
+                rejected_size_mm: None,
             }),
             ..lbm_layout::linux::LinuxMonitor::fallback()
         }

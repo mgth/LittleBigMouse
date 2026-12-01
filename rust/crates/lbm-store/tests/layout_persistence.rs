@@ -86,6 +86,12 @@ fn new_persistence(store: &FakeStore) -> (TempDir, LayoutPersistence<FakeStore, 
 /// C# `NewLayout`: one monitor of model TST1234 — 600x340, bezels 10/11/12/13 — with
 /// one attached 1920x1080 source.
 fn new_layout() -> Layout {
+    new_layout_with_obsolete_size(None)
+}
+
+/// [`new_layout`], its model detected with an EDID timing rejected
+/// (`MonitorModel::obsolete_size`).
+fn new_layout_with_obsolete_size(obsolete: Option<(f64, f64)>) -> Layout {
     let mut layout = Layout::new(design_options());
     layout.id = LAYOUT_ID.to_owned();
 
@@ -97,6 +103,7 @@ fn new_layout() -> Layout {
     size.set_top_border(11.0);
     size.set_right_border(12.0);
     size.set_bottom_border(13.0);
+    model.obsolete_size = obsolete;
 
     let monitor = Monitor::new(MONITOR_ID, &model);
     let mut source = DisplaySource::new(SOURCE_ID);
@@ -379,6 +386,70 @@ fn load_stored_model_applies_size_and_borders() {
     assert_eq!(size.height(), 400.0);
     assert_eq!(size.borders().left, 20.0);
     assert_eq!(size.borders().bottom, 23.0);
+}
+
+/// A size saved by a version that took the EDID timing this one rejects (a Samsung
+/// Odyssey G80SD's HDMI EDID: 1872 x 1053 mm for a 70 x 39 cm panel) is that version's
+/// detection, not the user's: the current detection stays, borders still apply, and the
+/// next save writes the current size.
+#[test]
+fn load_stored_size_equal_to_the_rejected_edid_timing_keeps_the_detected_size() {
+    for (width, height, marked) in [
+        (1872.0, 1053.0, None),
+        (1053.0, 1872.0, None),
+        (1872.0, 1053.0, Some(true)),
+    ] {
+        let store = FakeStore::default();
+        store.models.borrow_mut().insert(
+            PNP.to_owned(),
+            ModelDto {
+                width: Some(width),
+                height: Some(height),
+                intrinsic_size: marked,
+                borders: Some(BordersDto {
+                    left: Some(20.0),
+                    ..BordersDto::default()
+                }),
+                ..ModelDto::default()
+            },
+        );
+        let (_dir, mut persistence) = new_persistence(&store);
+
+        let mut layout = new_layout_with_obsolete_size(Some((1872.0, 1053.0)));
+        persistence.load(&mut layout).unwrap();
+
+        let size = &model(&layout).physical_size;
+        assert_eq!(
+            (size.width(), size.height()),
+            (600.0, 340.0),
+            "{width} x {height}"
+        );
+        assert_eq!(size.borders().left, 20.0);
+        let saved = lbm_store::layout_dto_mapper::to_model_dto(model(&layout));
+        assert_eq!((saved.width, saved.height), (Some(600.0), Some(340.0)));
+    }
+}
+
+/// Any other stored size is the user's, calibrated or not, and applies.
+#[test]
+fn load_stored_size_other_than_the_rejected_edid_timing_still_applies() {
+    let store = FakeStore::default();
+    store.models.borrow_mut().insert(
+        PNP.to_owned(),
+        ModelDto {
+            width: Some(702.0),
+            height: Some(394.0),
+            intrinsic_size: Some(true),
+            ..ModelDto::default()
+        },
+    );
+    let (_dir, mut persistence) = new_persistence(&store);
+
+    let mut layout = new_layout_with_obsolete_size(Some((1872.0, 1053.0)));
+    persistence.load(&mut layout).unwrap();
+
+    let size = &model(&layout).physical_size;
+    assert_eq!((size.width(), size.height()), (702.0, 394.0));
 }
 
 /// C# `SaveEnabled_TogglesEnabledAndPreservesTheRest`.

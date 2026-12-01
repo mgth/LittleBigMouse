@@ -162,6 +162,21 @@ pub fn apply_layout(
 /// C# `Apply(PhysicalMonitorModel, ModelDto)`: a model's stored size, borders and name.
 pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     let marked = dto.intrinsic_size == Some(true);
+    // A stored size that is the EDID timing this detection rejects is an earlier
+    // version's detection saved with the model, not a size the user set: it gives way
+    // to the current detection, as no stored size would (`MonitorModel::obsolete_size`).
+    // Any other stored size is applied, a calibrated one first among them.
+    let obsolete = match (dto.width, dto.height) {
+        (Some(w), Some(h)) => layout
+            .model(pnp_code)
+            .is_some_and(|m| m.is_obsolete_size(w, h)),
+        _ => false,
+    };
+    let (stored_width, stored_height) = if obsolete {
+        (None, None)
+    } else {
+        (dto.width, dto.height)
+    };
     // Against what the platform detected, not the current size: a reload of the same
     // model, an agent applying a document over the profile it loaded, or a model shared
     // by several monitors applied once per monitor, would otherwise compare the stored
@@ -175,13 +190,13 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     let unresolved = layout_migrations::stored_size_unresolved(
         detected_width,
         detected_height,
-        dto.width,
-        dto.height,
+        stored_width,
+        stored_height,
         marked,
     );
     layout.set_unresolved_stored_size(
         pnp_code,
-        match (unresolved, dto.width, dto.height) {
+        match (unresolved, stored_width, stored_height) {
             (true, Some(w), Some(h)) => Some((w, h)),
             _ => None,
         },
@@ -208,8 +223,8 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
         let (width, height) = layout_migrations::stored_model_size(
             detected_width,
             detected_height,
-            dto.width,
-            dto.height,
+            stored_width,
+            stored_height,
             marked,
         );
         if let Some(w) = width {

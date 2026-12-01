@@ -114,6 +114,7 @@ fn edid_model(physical_width: f64, physical_height: f64, model: &str) -> Windows
         video_interface: Some("Dvi".to_owned()),
         physical_width,
         physical_height,
+        rejected_size_mm: None,
     }
 }
 
@@ -161,6 +162,28 @@ fn landscape_with_consistent_gdi_uses_gdi_size() {
     .build();
 
     assert_eq!(physical_size_in_mm(&monitor), (598.0, 336.0));
+}
+
+/// GDI repeating the EDID timing the detection rejected (a Samsung Odyssey G80SD on
+/// HDMI: 1872 x 1053 mm for a 70 x 39 cm panel) is that same error: the EDID's
+/// corrected size wins, whichever way round GDI gives it.
+#[test]
+fn gdi_repeating_the_rejected_edid_timing_gives_way_to_the_edid_size() {
+    for gdi in [size(1872.0, 1053.0), size(1053.0, 1872.0)] {
+        let mut edid = edid(700.0, 390.0);
+        edid.rejected_size_mm = Some((1872.0, 1053.0));
+        let monitor = Snapshot::new(
+            Some(edid),
+            size(3840.0, 2160.0),
+            0,
+            gdi,
+            size(3840.0, 2160.0),
+            size(96.0, 96.0),
+        )
+        .build();
+
+        assert_eq!(physical_size_in_mm(&monitor), (700.0, 390.0), "{gdi:?}");
+    }
 }
 
 /// C#: `WindowsLayoutMappingTests.RotatedGdi_IsNormalizedBackToIntrinsicOrientation`

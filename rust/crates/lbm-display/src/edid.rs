@@ -300,6 +300,14 @@ impl Edid {
         }
     }
 
+    /// The first detailed timing's size when [`Edid::image_size_mm`] rejected it for
+    /// the basic block's, `None` when it kept it: what earlier versions detected, and
+    /// saved, for that panel (`lbm_layout::model::MonitorModel::obsolete_size`).
+    pub fn rejected_size_mm(&self) -> Option<(f64, f64)> {
+        let timing = (self.physical_width, self.physical_height);
+        (timing.0 > 0.0 && timing.1 > 0.0 && self.image_size_mm() != timing).then_some(timing)
+    }
+
     /// The members the Linux mapping reads (`LinuxLayoutMapping.AddMonitor`).
     pub fn to_linux(&self) -> LinuxEdid {
         LinuxEdid {
@@ -311,6 +319,7 @@ impl Edid {
             physical_width: self.image_size_mm().0,
             physical_height: self.image_size_mm().1,
             video_interface: self.video_interface.clone(),
+            rejected_size_mm: self.rejected_size_mm(),
         }
     }
 
@@ -327,6 +336,7 @@ impl Edid {
             video_interface: self.video_interface.clone(),
             physical_width: self.image_size_mm().0,
             physical_height: self.image_size_mm().1,
+            rejected_size_mm: self.rejected_size_mm(),
         }
     }
 }

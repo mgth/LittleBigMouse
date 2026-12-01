@@ -362,7 +362,7 @@ fn the_g80sd_has_two_panel_keys_and_one_panel_identity() {
     assert_eq!(hdmi.panel_key().as_deref(), Some("SAME031_H1AK500000"));
     assert_eq!(
         dp.panel_identity().as_deref(),
-        Some("SAM/Odyssey G80SD_H1AK500000")
+        Some("SAM/13:Odyssey G80SD_H1AK500000")
     );
     assert_eq!(dp.panel_identity(), hdmi.panel_identity());
 }
@@ -382,12 +382,18 @@ fn a_detailed_timing_that_contradicts_the_basic_block_gives_way_to_it() {
     assert_eq!(hdmi.to_windows().physical_height, 390.0);
     // A timing that agrees with the centimetres keeps its millimetres.
     assert_eq!(dp.image_size_mm(), (697.0, 392.0));
+    // The rejected timing travels with the size, for the models saved with it.
+    assert_eq!(hdmi.rejected_size_mm(), Some((1872.0, 1053.0)));
+    assert_eq!(hdmi.to_linux().rejected_size_mm, Some((1872.0, 1053.0)));
+    assert_eq!(hdmi.to_windows().rejected_size_mm, Some((1872.0, 1053.0)));
+    assert_eq!(dp.rejected_size_mm(), None);
 
     let monitor = remote_monitor_as(
         &peer_display("SAME031", "HDMI-1", Some(G80SD_HDMI), 0),
         IdForm::Linux,
     );
     assert_eq!(monitor.edid_size_mm, Some((700.0, 390.0)));
+    assert_eq!(monitor.rejected_size_mm, Some((1872.0, 1053.0)));
 }
 
 #[test]

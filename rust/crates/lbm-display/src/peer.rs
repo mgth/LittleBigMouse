@@ -95,6 +95,7 @@ pub fn remote_monitor_as(display: &PeerDisplay, form: IdForm) -> RemoteMonitor {
             .as_ref()
             .map(Edid::image_size_mm)
             .filter(|&(w, h)| w > 0.0 && h > 0.0),
+        rejected_size_mm: edid.as_ref().and_then(Edid::rejected_size_mm),
         x: display.x,
         y: display.y,
         width: display.width,

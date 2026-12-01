@@ -41,6 +41,9 @@ pub struct RemoteMonitor {
     pub video_interface: Option<String>,
     /// The EDID's image size, in mm, never rotated; `None` when it gives none.
     pub edid_size_mm: Option<(f64, f64)>,
+    /// The EDID timing's size the detection rejected for it:
+    /// [`MonitorModel::obsolete_size`].
+    pub rejected_size_mm: Option<(f64, f64)>,
     /// The rectangle on the remote's desktop, in its pixels.
     pub x: i32,
     pub y: i32,
@@ -120,6 +123,11 @@ pub fn merge_remote(
     machine_name: &str,
     displays: &[RemoteMonitor],
 ) {
+    // Merged before: where its displays went then is decided again, as a first merge of
+    // this batch would decide it. A display taken by identity in a batch without the
+    // input of exact key must give the panel back when that input comes. The sources
+    // themselves stay, settings and all, until they are attached again below.
+    let detached = detach_shared(layout, machine_id);
     // The exact panel keys of the whole batch first, then the rest in the remote's
     // order: two of the remote's displays may share a panel identity (two inputs of one
     // panel plugged into it), and the one whose key is a local monitor's must get that
@@ -131,7 +139,46 @@ pub fn merge_remote(
     for (display, _) in displays.iter().zip(exact).filter(|(_, done)| !done) {
         add_remote_monitor(layout, machine_id, machine_name, display);
     }
+    // A monitor whose active source went elsewhere shows one of its own again.
+    for monitor_id in detached {
+        let Some(i) = layout.monitor_index(&monitor_id) else {
+            continue;
+        };
+        let monitor = &layout.monitors[i];
+        if monitor
+            .active_source
+            .as_ref()
+            .is_some_and(|active| !monitor.sources.contains(active))
+        {
+            let first = monitor.sources.first().cloned();
+            layout.set_active_source(&monitor_id, first);
+        }
+    }
     layout.resolve_active_sources();
+}
+
+/// Takes the machine's sources off every monitor that also has a source of another
+/// machine (this one or a third), and gives those monitors' ids. The monitors made for
+/// the machine's own displays keep theirs: [`add_remote_monitor`] finds them by it.
+fn detach_shared(layout: &mut Layout, machine_id: &str) -> Vec<String> {
+    let of_machine = |layout: &Layout, id: &String| {
+        layout
+            .source(id)
+            .is_some_and(|s| s.source.host.as_deref() == Some(machine_id))
+    };
+    let mut detached = Vec::new();
+    for i in 0..layout.monitors.len() {
+        let sources = &layout.monitors[i].sources;
+        let (mine, others): (Vec<&String>, Vec<&String>) =
+            sources.iter().partition(|id| of_machine(layout, id));
+        if mine.is_empty() || others.is_empty() {
+            continue;
+        }
+        let keep: Vec<String> = others.into_iter().cloned().collect();
+        layout.monitors[i].sources = keep;
+        detached.push(layout.monitors[i].id.clone());
+    }
+    detached
 }
 
 /// [`panel_match`] of the same panel key.
@@ -156,7 +203,12 @@ fn panel_match(monitor: &Monitor, display: &RemoteMonitor) -> u8 {
 /// machine, when one matches at `min_rank` or better ([`panel_match`]); whether it did.
 /// The best match wins: two local monitors may share the panel identity (two inputs
 /// of one panel plugged in here), and the one whose key is the remote's is its input.
-/// The first in the layout's order among equals.
+///
+/// Among equals: the first in the layout's order for the same panel key (twins, which
+/// Linux tells apart by connector), none for the same identity only. Two units of a
+/// model can carry one placeholder serial string, and the remote's input could be on
+/// either: rather a monitor of its own, which the user sees and places, than a source
+/// on the wrong screen.
 fn attach_shared(
     layout: &mut Layout,
     machine_id: &str,
@@ -165,7 +217,7 @@ fn attach_shared(
     min_rank: u8,
 ) -> bool {
     let source_id = remote_source_id(machine_id, &display.id);
-    let shared = layout
+    let candidates: Vec<(u8, &Monitor)> = layout
         .monitors()
         .iter()
         .filter(|m| {
@@ -178,14 +230,18 @@ fn attach_shared(
         })
         .map(|m| (panel_match(m, display), m))
         .filter(|&(rank, _)| rank >= min_rank.max(1))
-        .fold(None::<(u8, &Monitor)>, |best, (rank, m)| match best {
-            Some((best_rank, _)) if best_rank >= rank => best,
-            _ => Some((rank, m)),
-        })
-        .map(|(_, m)| m.id.clone());
-    let Some(monitor_id) = shared else {
+        .collect();
+    let Some(best) = candidates.iter().map(|&(rank, _)| rank).max() else {
         return false;
     };
+    let mut best_ones = candidates.iter().filter(|&&(rank, _)| rank == best);
+    let Some(&(_, monitor)) = best_ones.next() else {
+        return false;
+    };
+    if best < EXACT_KEY && best_ones.next().is_some() {
+        return false;
+    }
+    let monitor_id = monitor.id.clone();
     let source = PhysicalSource::new(
         source_id.clone(),
         monitor_id.clone(),
@@ -341,5 +397,6 @@ fn remote_model(code: &str, display: &RemoteMonitor) -> MonitorModel {
     if let Some(manufacturer) = display.pnp_code.as_deref().and_then(|c| c.get(..3)) {
         model.logo = Some(format!("icon/Pnp/{manufacturer}?icon/Pnp/LBM"));
     }
+    model.obsolete_size = display.rejected_size_mm;
     model
 }

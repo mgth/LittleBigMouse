@@ -53,6 +53,9 @@ pub struct LinuxEdid {
     pub physical_width: f64,
     pub physical_height: f64,
     pub video_interface: Option<String>,
+    /// The first detailed timing's size when it was rejected for the basic block's
+    /// (`lbm_display::edid::Edid::rejected_size_mm`): [`MonitorModel::obsolete_size`].
+    pub rejected_size_mm: Option<(f64, f64)>,
 }
 
 impl LinuxEdid {
@@ -152,6 +155,7 @@ pub fn add_monitor(layout: &mut Layout, monitor: &LinuxMonitor) {
             if let Some(m) = manufacturer {
                 model.logo = Some(format!("icon/Pnp/{m}?icon/Pnp/LBM"));
             }
+            model.obsolete_size = edid.and_then(|e| e.rejected_size_mm);
             model
         })
         .clone();

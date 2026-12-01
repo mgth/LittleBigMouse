@@ -1181,14 +1181,22 @@ impl App {
             && self.drag.is_none()
             && self.switching.is_none()
             && self.separating.is_none();
-        let layout_id = layout.id.clone();
-        let Some(separate) = lbm_ui::machines::inputs_separate(ui, panel.separate, enabled) else {
+        if let Some(separate) = lbm_ui::machines::inputs_separate(ui, panel.separate, enabled) {
+            self.separate_inputs(&id, separate);
+        }
+    }
+
+    /// Asks the agent to keep the inputs of `monitor`'s panel apart, or to merge them
+    /// again. Nothing without an agent: the choice decides how the agent merges, which
+    /// no document can say.
+    fn separate_inputs(&mut self, monitor: &str, separate: bool) {
+        let (Some(layout), Some(requests)) = (self.layout.as_deref(), &self.requests) else {
             return;
         };
-        let Some(requests) = &self.requests else {
+        if self.separating.is_some() {
             return;
-        };
-        let request = lbm_app::machines::separate_request(&layout_id, &id, separate);
+        }
+        let request = lbm_app::machines::separate_request(&layout.id, monitor, separate);
         if requests
             .send((self.next_id, "SetInputsSeparate", request))
             .is_ok()
@@ -5584,6 +5592,59 @@ mod machines_tests {
             .all(|t| t.problem.is_none()));
         let (text, _) = properties(&mut app);
         assert!(!text.contains("Could not switch"), "{text}");
+    }
+
+    /// The box that keeps a panel's inputs apart: shown for the monitors the agent's
+    /// state lists, checked as it says, and a request to the agent when ticked.
+    #[test]
+    fn keeping_a_panels_inputs_apart_is_asked_of_the_agent() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, mut incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Size;
+        app.selected = Some(dell.clone());
+
+        let (_, nodes) = properties(&mut app);
+        assert!(
+            !nodes.iter().any(|(l, _)| l == "Keep inputs separate"),
+            "an agent that lists nothing: no box"
+        );
+
+        app.agent.separable_panels = vec![lbm_app::machines::SeparablePanel {
+            monitor: dell.clone(),
+            separate: false,
+        }];
+        let (_, nodes) = properties(&mut app);
+        assert!(!disabled(&nodes, "Keep inputs separate"));
+
+        app.separate_inputs(&dell, true);
+        let sent = methods(&mut incoming);
+        assert_eq!(sent.len(), 1);
+        let (id, method, extra) = &sent[0];
+        assert_eq!(*method, "SetInputsSeparate");
+        assert_eq!(
+            *extra,
+            json!({
+                "LayoutId": app.layout.as_ref().unwrap().id,
+                "Monitor": dell,
+                "Separate": true,
+            })
+        );
+        let (_, nodes) = properties(&mut app);
+        assert!(disabled(&nodes, "Keep inputs separate"), "one at a time");
+        app.separate_inputs(&dell, true);
+        assert!(methods(&mut incoming).is_empty());
+
+        app.agent_said(Message::Answer {
+            id: *id,
+            result: Err("DEL4065_ABC123 is not shown by two machines".into()),
+        });
+        assert!(app
+            .switch_note
+            .as_deref()
+            .is_some_and(|n| n.contains("not shown by two machines")));
+        let (_, nodes) = properties(&mut app);
+        assert!(!disabled(&nodes, "Keep inputs separate"));
     }
 
     #[test]

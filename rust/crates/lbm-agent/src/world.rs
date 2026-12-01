@@ -8,7 +8,7 @@
 
 use std::io;
 
-use lbm_layout::model::{Layout, LayoutOptions};
+use lbm_layout::model::{Layout, LayoutOptions, PanelMemory};
 use lbm_layout::zoning::compute_zones;
 use lbm_store::layout_dto_mapper::apply_global_options;
 use lbm_store::wallpaper_settings::{self, LayoutWallpaperSettings};
@@ -78,6 +78,26 @@ pub trait AgentWorld: World {
         _source: &str,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         Err("this agent shows no other machine's screens".to_owned())
+    }
+
+    /// Keeps the inputs of the panel `monitor` of the current layout shows apart, or
+    /// lets them merge again (multi-PC, picture-by-picture): remembered for the panel,
+    /// not the layout, since it decides which monitors the layout has. Refused as
+    /// [`edit`](Self::edit) is for another layout than the current one. Whether it
+    /// changed, which changes the display signature: the settle loop then rebuilds.
+    fn set_inputs_separate(
+        &mut self,
+        _layout_id: &str,
+        _monitor: &str,
+        _separate: bool,
+    ) -> Result<bool, String> {
+        Err("this agent shows no other machine's screens".to_owned())
+    }
+
+    /// The monitors of the current layout whose inputs can be kept apart, and whether
+    /// they are: a panel two machines show, or one already kept apart.
+    fn separable_panels(&self) -> Vec<crate::api::SeparablePanel> {
+        Vec::new()
     }
 
     /// The panels whose input to read after a rebuild (`input_switch::reads`); none by
@@ -274,6 +294,10 @@ pub struct SystemWorld<S, P> {
     /// to one machine only, that one is shown" would otherwise take it back before the
     /// other machine has reported the panel.
     switching: Vec<(String, String)>,
+    /// What is remembered of the panels shared with other machines (the id each had
+    /// while two machines showed it, whether its inputs are kept apart): read from the
+    /// store at the first rebuild, before the remotes are merged, which reads it.
+    panels: Option<PanelMemory>,
 }
 
 /// The two places the wallpaper lives.
@@ -298,6 +322,29 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             wallpaper: None,
             remotes: Vec::new(),
             switching: Vec::new(),
+            panels: None,
+        }
+    }
+
+    /// The panel memory, read from the store the first time. A store that cannot be
+    /// read gives none: the merge then does what a first run does.
+    fn panel_memory(&mut self) -> &mut PanelMemory {
+        let store = self.persistence.store();
+        self.panels
+            .get_or_insert_with(|| match lbm_store::panel_memory::read(store) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    eprintln!("[lbm-agent] could not read the panel memory: {error}");
+                    PanelMemory::new()
+                }
+            })
+    }
+
+    /// Stores the panel memory.
+    fn store_panel_memory(&mut self) {
+        let memory = self.panel_memory().clone();
+        if let Err(error) = lbm_store::panel_memory::write(self.persistence.store(), &memory) {
+            eprintln!("[lbm-agent] could not save the panel memory: {error}");
         }
     }
 
@@ -429,15 +476,34 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
             return local;
         }
         let remotes = serde_json::to_string(&self.remotes).unwrap_or_default();
-        format!(
+        // The panels kept apart decide which monitors the merge makes: choosing it is a
+        // change of the displays as the layout sees them.
+        let separate: Vec<&str> = self
+            .panel_memory()
+            .iter()
+            .filter(|(_, s)| s.keep_inputs_separate)
+            .map(|(key, _)| key.as_str())
+            .collect();
+        let mut signature = format!(
             "{local}|remotes:{}",
             lbm_ipc::protocol::fingerprint(&remotes)
-        )
+        );
+        if !separate.is_empty() {
+            let separate = separate.join("\n");
+            signature.push_str(&format!(
+                "|separate:{}",
+                lbm_ipc::protocol::fingerprint(&separate)
+            ));
+        }
+        signature
     }
 
     fn rebuild_layout(&mut self) {
         self.preview = None;
         let mut layout = Layout::new(LayoutOptions::default());
+        // Before the merge, which names the panels shared with remotes from it and keeps
+        // apart those the user wants apart.
+        layout.panels = self.panel_memory().clone();
         let first_load = self.first_load.take();
         let persistence = &mut self.persistence;
         // Merged without the input values the remotes read: those are adopted below,
@@ -456,6 +522,13 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
         });
         match loaded {
             Ok(()) => {
+                // The id of a panel both machines show now is the one to give it when
+                // only the remote shows it: the input switch that takes this machine's
+                // input away must not rename it, and lose its profile.
+                if layout.remember_panel_ids() {
+                    self.panels = Some(layout.panels.clone());
+                    self.store_panel_memory();
+                }
                 self.layout = Some(layout);
                 self.keep_switching();
                 let adopted = self.layout.as_mut().is_some_and(|layout| {
@@ -507,6 +580,64 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         self.remotes = remotes;
         true
     }
+    fn set_inputs_separate(
+        &mut self,
+        layout_id: &str,
+        monitor: &str,
+        separate: bool,
+    ) -> Result<bool, String> {
+        let layout = self.editable(layout_id)?;
+        let shown = layout
+            .monitor(monitor)
+            .ok_or_else(|| format!("{monitor} is not a monitor of this layout"))?;
+        let key = shown
+            .panel_memory_key()
+            .ok_or_else(|| {
+                format!("{monitor} gives no EDID serial: its inputs cannot be told apart from another panel's")
+            })?
+            .to_owned();
+        if separate && !layout.spans_machines(shown) {
+            return Err(format!("{monitor} is not shown by two machines"));
+        }
+        let changed =
+            lbm_layout::model::set_keep_inputs_separate(self.panel_memory(), &key, separate);
+        if changed {
+            eprintln!(
+                "[lbm-agent] the inputs of {monitor} are {}",
+                if separate {
+                    "kept apart"
+                } else {
+                    "merged again"
+                }
+            );
+            self.store_panel_memory();
+        }
+        Ok(changed)
+    }
+
+    fn separable_panels(&self) -> Vec<crate::api::SeparablePanel> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        // The memory rather than the layout's copy: a choice is shown as soon as it is
+        // made, before the rebuild it sets off.
+        let memory = self.panels.as_ref();
+        layout
+            .monitors()
+            .iter()
+            .filter_map(|m| {
+                let key = m.panel_memory_key()?;
+                let separate = memory
+                    .and_then(|panels| panels.get(key))
+                    .is_some_and(|s| s.keep_inputs_separate);
+                (separate || layout.spans_machines(m)).then(|| crate::api::SeparablePanel {
+                    monitor: m.id.clone(),
+                    separate,
+                })
+            })
+            .collect()
+    }
+
     fn set_active_source(
         &mut self,
         layout_id: &str,

@@ -420,3 +420,22 @@ pub struct ModelDto {
     #[serde(flatten)]
     pub extra: UnknownMembers,
 }
+
+/// What this machine remembers of a panel it shares with others, by panel identity
+/// (`lbm_layout::model::PanelSettings`, docs/multi-pc.md, "Panel memory"): read before
+/// the remotes are merged, hence before any layout id exists, so stored apart from every
+/// layout. Not in C#, which merges no remote.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PanelDto {
+    /// The id of the monitor the panel was while two machines showed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Each machine's input of the panel stays a monitor of its own
+    /// (picture-by-picture).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_inputs_separate: Option<bool>,
+    /// Members this version does not know.
+    #[serde(flatten)]
+    pub extra: UnknownMembers,
+}

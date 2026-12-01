@@ -68,6 +68,9 @@ pub struct Conversation {
     /// The panels whose last input switch failed, as the agent keeps them: in its state,
     /// since the switch is carried out after the request was answered.
     pub switch_failures: Vec<crate::machines::SwitchFailure>,
+    /// The monitors whose inputs can be kept apart, and whether they are, as the agent
+    /// says in its state.
+    pub separable_panels: Vec<crate::machines::SeparablePanel>,
     /// The other sharing tools the agent found running, as its state says.
     pub sharing: Vec<lbm_ipc::sharing::Running>,
     /// Whether anything has been heard from the agent yet.
@@ -227,6 +230,7 @@ impl Conversation {
         // The agent keeps it: the hook may have said it before this window existed.
         self.shortcut_unavailable = snapshot["ShortcutUnavailable"].as_str().map(str::to_owned);
         self.switch_failures = crate::machines::switch_failures(snapshot);
+        self.separable_panels = crate::machines::separable_panels(snapshot);
         // Absent from an older agent's state, and when there are none.
         self.sharing = serde_json::from_value(snapshot["InputSharing"].clone()).unwrap_or_default();
         // Through `update`, not written straight onto the state: the rule that ends a

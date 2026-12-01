@@ -155,6 +155,8 @@ struct App {
     switching: Option<lbm_app::machines::Switch>,
     /// What became of the last switch, when it is worth saying.
     switch_note: Option<String>,
+    /// A `SetInputsSeparate` the agent has not answered: its request id.
+    separating: Option<u64>,
     /// The model sizes of each document in flight, by request id: what the agent holds
     /// once it answers it. An old agent compares the next document with those.
     held_pending: HashMap<u64, lbm_app::properties::Held>,
@@ -283,6 +285,9 @@ fn detect(
     remotes: &[lbm_app::machines::Remote],
 ) -> Option<(Box<Layout>, DisplayReports, lbm_app::properties::Detected)> {
     let mut layout = Layout::new(LayoutOptions::default());
+    // What the agent's merge reads too: the ids its shared panels had, the panels whose
+    // inputs are kept apart. Read only, like the profile.
+    layout.panels = read_panel_memory();
     let mut reports = HashMap::new();
     // The model sizes before the store is applied, taken inside the remote path, where
     // the store is applied before the placement.
@@ -400,6 +405,12 @@ fn detect(
     };
     let detected = detected.with_loaded(&layout);
     Some((Box::new(layout), reports, detected))
+}
+
+/// The panel memory the agent keeps (`panels.json`), read: nothing when it cannot be.
+fn read_panel_memory() -> lbm_layout::model::PanelMemory {
+    let store = lbm_store::JsonLayoutStore::new(lbm_store::lbm_paths::config_dir());
+    lbm_store::panel_memory::read(&store).unwrap_or_default()
 }
 
 /// The stored profile onto the layout in memory: the app-wide options, the layout's own
@@ -588,6 +599,7 @@ impl App {
             agent_keeps_intrinsic_size: false,
             machines: Default::default(),
             switching: None,
+            separating: None,
             switch_note: None,
             held_pending: HashMap::new(),
             property_error: None,
@@ -691,6 +703,7 @@ impl App {
                 self.remote_wallpapers.connected(&capabilities);
                 self.remote_rulers.connected(&capabilities);
                 self.switching = None;
+                self.separating = None;
                 if self.machines.offered {
                     self.machines_request("Peers", serde_json::json!({}));
                 }
@@ -715,6 +728,7 @@ impl App {
                 self.remote_wallpapers.disconnected();
                 self.remote_rulers.disconnected();
                 self.switching = None;
+                self.separating = None;
                 self.held_pending.clear();
                 self.state = lbm_ui::State::default();
                 self.previewed = None;
@@ -1149,6 +1163,42 @@ impl App {
         }
     }
 
+    /// Whether the inputs of the selected panel stay apart (picture-by-picture), when
+    /// the agent says they can: a panel two machines show, or one already kept apart.
+    fn inputs_separate(&mut self, ui: &mut egui::Ui) {
+        let Some(layout) = self.layout.as_deref() else {
+            return;
+        };
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let Some(panel) = self.agent.separable_panels.iter().find(|p| p.monitor == id) else {
+            return;
+        };
+        let enabled = !layout.is_virtual()
+            && !self.refresh.pending()
+            && !(self.outputs.changing() || self.topology_pending.is_some())
+            && self.drag.is_none()
+            && self.switching.is_none()
+            && self.separating.is_none();
+        let layout_id = layout.id.clone();
+        let Some(separate) = lbm_ui::machines::inputs_separate(ui, panel.separate, enabled) else {
+            return;
+        };
+        let Some(requests) = &self.requests else {
+            return;
+        };
+        let request = lbm_app::machines::separate_request(&layout_id, &id, separate);
+        if requests
+            .send((self.next_id, "SetInputsSeparate", request))
+            .is_ok()
+        {
+            self.switch_note = None;
+            self.separating = Some(self.next_id);
+            self.next_id += 1;
+        }
+    }
+
     /// Why the last switch of `monitor` failed, in words, while the agent says it stands.
     fn switch_failure(&self, layout: &Layout, monitor: &str) -> Option<String> {
         let failure = self
@@ -1381,6 +1431,14 @@ impl App {
             }
             if self.switching.as_ref().is_some_and(|s| s.id == *id) {
                 self.switched(result);
+                return;
+            }
+            if self.separating == Some(*id) {
+                self.separating = None;
+                // Taken: the agent rebuilds, and the new layout comes as any rebuild's.
+                if let Err(why) = result {
+                    self.switch_note = Some(format!("Refused: {why}"));
+                }
                 return;
             }
             // A document the agent took is what it now compares the next one with.
@@ -2177,6 +2235,7 @@ impl App {
             }
             self.screen_selector(ui);
             self.source_switch(ui);
+            self.inputs_separate(ui);
             self.screen_overlay_controls(ui);
             egui::ScrollArea::vertical()
                 .id_salt(("monitor-properties-scroll", self.mode.id()))

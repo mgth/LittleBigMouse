@@ -12,7 +12,8 @@
 
 use crate::geo::{Point, Rect, Size};
 use crate::model::{
-    DisplaySize, DisplaySource, Layout, Monitor, MonitorModel, PhysicalSource, Ratio,
+    panel_memory_key, DisplaySize, DisplaySource, Layout, Monitor, MonitorModel, PhysicalSource,
+    Ratio,
 };
 
 /// One display of a remote machine, as the master's mapping reads it: the remote's
@@ -98,13 +99,39 @@ pub fn remote_source_id(machine_id: &str, display_id: &str) -> String {
 /// panels of one model, week and checksum without a serial string), or a coincidence.
 /// Which twin gets the id then follows the remote's order, as it follows the
 /// connectors' on Linux.
+///
+/// Before all of these, the id remembered for the panel ([`PanelSettings::id`]): the
+/// one it had while this machine showed it too, through another input whose product
+/// code, hence id, differs. The input of this machine gone, the panel keeps that id
+/// rather than take the one of the input still shown, and the layout keeps its id and
+/// profile. Not for a panel whose inputs are kept apart: each input is then a monitor
+/// of its own, under its own name.
+///
+/// [`PanelSettings::id`]: crate::model::PanelSettings::id
 pub fn remote_monitor_id(layout: &Layout, source_id: &str, display: &RemoteMonitor) -> String {
-    [display.local_id.as_deref(), display.panel_key.as_deref()]
-        .into_iter()
-        .flatten()
-        .find(|id| layout.monitor(id).is_none())
-        .unwrap_or(source_id)
-        .to_owned()
+    let key = display_memory_key(display);
+    let remembered = layout
+        .panel_settings(key)
+        .filter(|s| !s.keep_inputs_separate)
+        .and_then(|s| s.id.as_deref());
+    [
+        remembered,
+        display.local_id.as_deref(),
+        display.panel_key.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|id| layout.monitor(id).is_none())
+    .unwrap_or(source_id)
+    .to_owned()
+}
+
+/// [`panel_memory_key`] of a remote display.
+fn display_memory_key(display: &RemoteMonitor) -> Option<&str> {
+    panel_memory_key(
+        display.panel_identity.as_deref(),
+        display.panel_key.as_deref(),
+    )
 }
 
 /// Merges one remote machine's displays into `layout`: a shared panel gains a source,
@@ -209,6 +236,10 @@ fn panel_match(monitor: &Monitor, display: &RemoteMonitor) -> u8 {
 /// model can carry one placeholder serial string, and the remote's input could be on
 /// either: rather a monitor of its own, which the user sees and places, than a source
 /// on the wrong screen.
+///
+/// Never for a panel whose inputs the user keeps apart ([`Layout::keeps_inputs_separate`]):
+/// in picture-by-picture each machine's input shows half of the panel, and as one
+/// monitor with one active source the other half would have no zone.
 fn attach_shared(
     layout: &mut Layout,
     machine_id: &str,
@@ -216,6 +247,9 @@ fn attach_shared(
     display: &RemoteMonitor,
     min_rank: u8,
 ) -> bool {
+    if layout.keeps_inputs_separate(display_memory_key(display)) {
+        return false;
+    }
     let source_id = remote_source_id(machine_id, &display.id);
     let candidates: Vec<(u8, &Monitor)> = layout
         .monitors()
@@ -228,6 +262,7 @@ fn attach_shared(
                         .is_some_and(|s| s.source.host.as_deref() == Some(machine_id))
             })
         })
+        .filter(|m| !layout.keeps_inputs_separate(m.panel_memory_key()))
         .map(|m| (panel_match(m, display), m))
         .filter(|&(rank, _)| rank >= min_rank.max(1))
         .collect();

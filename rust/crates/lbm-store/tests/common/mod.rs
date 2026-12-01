@@ -18,7 +18,7 @@ use lbm_layout::model::{
 };
 use lbm_store::{
     GlobalOptionsDto, LayoutDto, LayoutPersistence, LayoutStore, LayoutStoreData, ModelDto,
-    PersistencePlatform,
+    PanelDto, PersistencePlatform,
 };
 use tempfile::TempDir;
 
@@ -194,6 +194,7 @@ pub struct FakeStore {
     pub global_options: Rc<RefCell<Option<GlobalOptionsDto>>>,
     pub layouts: Rc<RefCell<IndexMap<String, LayoutDto>>>,
     pub models: Rc<RefCell<IndexMap<String, ModelDto>>>,
+    pub panels: Rc<RefCell<IndexMap<String, PanelDto>>>,
 }
 
 impl LayoutStore for FakeStore {
@@ -220,6 +221,15 @@ impl LayoutStore for FakeStore {
         self.layouts
             .borrow_mut()
             .insert(layout_id.to_owned(), layout.clone());
+        Ok(())
+    }
+
+    fn read_panels(&self) -> io::Result<IndexMap<String, PanelDto>> {
+        Ok(self.panels.borrow().clone())
+    }
+
+    fn write_panels(&self, panels: &IndexMap<String, PanelDto>) -> io::Result<()> {
+        *self.panels.borrow_mut() = panels.clone();
         Ok(())
     }
 

@@ -423,6 +423,7 @@ impl<W: AgentWorld> Agent<W> {
                 self.world.rescue_shortcut().as_deref(),
             ),
             input_switch_failures: self.input_failures.current(),
+            separable_panels: self.world.separable_panels(),
             driven_machine: self.driven_machine.clone(),
             injection_blocked: self.injection_blocked.clone(),
             driven_by: self.driven_by.clone(),
@@ -896,6 +897,21 @@ impl<W: AgentWorld> Agent<W> {
                 bands,
                 interactive,
             } => self.peer_overlay(&client, machine_id, bands, interactive),
+            Request::SetInputsSeparate {
+                layout_id,
+                monitor,
+                separate,
+            } => self
+                .world
+                .set_inputs_separate(&layout_id, &monitor, separate)
+                .map(|changed| {
+                    if changed {
+                        // Which monitors the merge makes has changed: a display change,
+                        // which the settle loop turns into a rebuild.
+                        self.handle(Input::DisplayChanged);
+                    }
+                    serde_json::Value::Bool(changed)
+                }),
             Request::SetActiveSource {
                 layout_id,
                 monitor,

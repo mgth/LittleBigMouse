@@ -177,6 +177,43 @@ pub fn link_problem(problem: &Value) -> Option<String> {
     })
 }
 
+/// A monitor whose inputs can be kept apart (`SeparablePanels` in the agent's state):
+/// a panel two machines show, or one already kept apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeparablePanel {
+    pub monitor: String,
+    pub separate: bool,
+}
+
+/// The agent's capability for [`SeparablePanel`] and `SetInputsSeparate`.
+pub const SEPARATE_INPUTS: &str = "SeparateInputs";
+
+/// The separable panels in an agent's state; none from an agent that says nothing of
+/// them (older than picture-by-picture).
+pub fn separable_panels(snapshot: &Value) -> Vec<SeparablePanel> {
+    snapshot["SeparablePanels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            Some(SeparablePanel {
+                monitor: p["Monitor"].as_str().filter(|m| !m.is_empty())?.to_owned(),
+                separate: p["Separate"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// The request that keeps the inputs of `monitor` apart, or merges them again:
+/// `SetInputsSeparate { LayoutId, Monitor, Separate }`.
+pub fn separate_request(layout: &str, monitor: &str, separate: bool) -> Value {
+    json!({
+        "LayoutId": layout,
+        "Monitor": monitor,
+        "Separate": separate,
+    })
+}
+
 /// A panel whose last input switch failed (`InputSwitchFailures` in the agent's state).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchFailure {
@@ -573,6 +610,33 @@ mod tests {
 
     fn display(id: &str) -> Value {
         json!({"Id": id, "X": 0, "Y": 0, "Width": 1920, "Height": 1080, "Attached": true})
+    }
+
+    #[test]
+    fn separable_panels_read_and_skip_what_does_not() {
+        let panels = separable_panels(&json!({"SeparablePanels": [
+            {"Monitor": "SAME035_H1AK500000", "Separate": true},
+            {"Monitor": "DEL4065_ABC123"},
+            {"Separate": true},
+        ]}));
+        assert_eq!(
+            panels,
+            [
+                SeparablePanel {
+                    monitor: "SAME035_H1AK500000".into(),
+                    separate: true
+                },
+                SeparablePanel {
+                    monitor: "DEL4065_ABC123".into(),
+                    separate: false
+                },
+            ]
+        );
+        assert!(separable_panels(&json!({})).is_empty());
+        assert_eq!(
+            separate_request("L", "M", true),
+            json!({"LayoutId": "L", "Monitor": "M", "Separate": true})
+        );
     }
 
     #[test]

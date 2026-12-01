@@ -74,6 +74,10 @@ pub struct Layout {
     pub(crate) models: Vec<MonitorModel>,
     pub(crate) monitors: Vec<Monitor>,
     pub(crate) sources: Vec<PhysicalSource>,
+    /// What is remembered of the panels shared with other machines: set by whoever
+    /// builds the layout, before the remotes are merged, which reads it
+    /// ([`super::PanelMemory`]). Not part of the profile.
+    pub panels: super::PanelMemory,
     published: Published,
     pub(crate) saved: bool,
 }
@@ -88,6 +92,7 @@ impl Layout {
             models: Vec::new(),
             monitors: Vec::new(),
             sources: Vec::new(),
+            panels: super::PanelMemory::new(),
             published: Published::default(),
             saved: false,
         }

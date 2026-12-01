@@ -74,6 +74,14 @@ impl LayoutStore for ThrowingStore {
     fn write_models(&self, _models: &IndexMap<String, ModelDto>) -> io::Result<()> {
         Ok(())
     }
+
+    fn read_panels(&self) -> io::Result<IndexMap<String, lbm_store::PanelDto>> {
+        Err(argument_error())
+    }
+
+    fn write_panels(&self, _panels: &IndexMap<String, lbm_store::PanelDto>) -> io::Result<()> {
+        Err(argument_error())
+    }
 }
 
 /// C# `NewPersistence`: the engine over `store`, its excluded list a fresh file whose

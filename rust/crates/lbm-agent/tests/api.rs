@@ -3969,21 +3969,27 @@ fn a_panels_inputs_kept_apart_make_a_monitor_each_until_merged_again() {
     );
     assert_ne!(world.display_signature(), before, "a rebuild follows");
     world.rebuild_layout();
+    // The laptop's half is named as this machine would name that input: by its panel
+    // key on Linux, by its Windows id on Windows.
     let hdmi_there = lbm_layout::remote::remote_source_id(laptop_id, "HDMI-1");
-    let apart = [
-        SHARED_DELL.to_owned(),
-        "SAME031_H1AK500000".to_owned(),
-        G80SD_HERE.to_owned(),
-    ];
-    assert_eq!(monitor_ids(&world), apart);
-    assert_eq!(zones(&world), 3, "the laptop's half has its zone");
-    assert!(world
+    let half_there = world
         .layout()
         .unwrap()
-        .monitor("SAME031_H1AK500000")
-        .unwrap()
-        .sources
-        .contains(&hdmi_there));
+        .monitors()
+        .iter()
+        .find(|m| m.sources == [hdmi_there.clone()])
+        .expect("the laptop's input is a monitor of its own")
+        .id
+        .clone();
+    assert!(half_there.starts_with("SAME031"), "{half_there}");
+    let mut apart = [
+        SHARED_DELL.to_owned(),
+        G80SD_HERE.to_owned(),
+        half_there.clone(),
+    ];
+    apart.sort();
+    assert_eq!(monitor_ids(&world), apart);
+    assert_eq!(zones(&world), 3, "the laptop's half has its zone");
     assert!(world.separable_panels().iter().all(|p| p.separate));
     assert_eq!(world.separable_panels().len(), 2);
     drop(world);
@@ -3992,7 +3998,7 @@ fn a_panels_inputs_kept_apart_make_a_monitor_each_until_merged_again() {
     assert_eq!(monitor_ids(&world), apart, "kept apart across a restart");
     let layout_id = world.layout_id().unwrap();
     assert_eq!(
-        world.set_inputs_separate(&layout_id, "SAME031_H1AK500000", false),
+        world.set_inputs_separate(&layout_id, &half_there, false),
         Ok(true)
     );
     world.rebuild_layout();

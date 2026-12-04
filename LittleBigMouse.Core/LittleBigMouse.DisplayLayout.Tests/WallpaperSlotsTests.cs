@@ -90,6 +90,27 @@ public class WallpaperSlotsTests
     }
 
     [Fact]
+    public void Write_IncompleteSnapshot_NeverFallsBackThroughAPathItCouldNotSee()
+    {
+        // Right's rectangle cannot be read: the hole could be any monitor, so a device-path
+        // fallback for a screen without a slot might land in it. With holes the fallback is off.
+        var desktop = new FakeDesktop((PathL, Left), (PathR, Right), (PathP, Primary))
+        {
+            RectFailures = { [PathR] = int.MaxValue },
+        };
+        var elsewhere = new WinDef.Rect(5000, 0, 6000, 1000);
+
+        WindowsWallpaperService.WriteImages(desktop,
+        [
+            Screen(Left, "left.png", PathL),
+            Screen(elsewhere, "own.png", @"\\?\DISPLAY#OWN#1"),
+        ], 3, NoDelay);
+
+        Assert.Equal("left.png", desktop.Images[PathL]);
+        Assert.DoesNotContain(desktop.Writes, w => w.Path == @"\\?\DISPLAY#OWN#1");
+    }
+
+    [Fact]
     public void Write_TransientFailedLookup_IsRetriedIntoAFullSnapshot()
     {
         var desktop = new FakeDesktop((PathL, Left), (PathR, Right), (PathP, Primary))
@@ -237,6 +258,25 @@ public class WallpaperSlotsTests
         Assert.Equal("left.png", desktop.Images[PathL]);
         Assert.Equal("primary.png", desktop.Images[PathP]);
         Assert.Equal("right.png", desktop.Images[PathR]);
+    }
+
+    [Fact]
+    public void Write_SlotListGainingDetachedEntries_LeavesTheDesktopAsItWas()
+    {
+        // Unplugging a monitor between two applies grows the enumeration the shell hands out
+        // (measured: two slots became four, the two added ones 0x0). The second apply must reach
+        // the same screens and leave the desktop as the first one left it.
+        var desktop = new FakeDesktop((PathL, Left), (PathP, Primary));
+        ScreenWallpaper[] screens = [Screen(Left, "left.png", PathL), Screen(Primary, "primary.png", PathP)];
+
+        Assert.True(WindowsWallpaperService.WriteImages(desktop, screens, 2, NoDelay));
+
+        desktop.AddSlot(@"\\?\DISPLAY#GONE-A#1", new WinDef.Rect(), detached: true);
+        desktop.AddSlot(@"\\?\DISPLAY#GONE-B#1", new WinDef.Rect(), detached: true);
+
+        Assert.True(WindowsWallpaperService.WriteImages(desktop, screens, 2, NoDelay));
+        Assert.Equal("left.png", desktop.Images[PathL]);
+        Assert.Equal("primary.png", desktop.Images[PathP]);
     }
 
     [Fact]
@@ -485,6 +525,25 @@ public class WallpaperSlotsTests
     }
 
     [Fact]
+    public void Preview_SourceInAHole_KeepsItsReadBack_AndTheOthersStillBind()
+    {
+        // The left slot's rectangle could not be read: the preview cannot know what that monitor
+        // shows, so that source keeps the device-path read-back — but a hole must not stop the
+        // slots that were read from being bound.
+        var desktop = new FakeDesktop((PathL, Left), (PathP, Primary))
+        {
+            RectFailures = { [PathL] = int.MaxValue },
+        };
+        var left = Source("L", Left, @"C:\a.png");
+        var primary = Source("P", Primary, @"C:\stale.png");
+
+        WindowsWallpaperMapping.RebindSlotImages(PlanOf(desktop, 2), [left, primary], @"C:\b.png");
+
+        Assert.Equal(@"C:\a.png", left.WallpaperPath);
+        Assert.Equal(@"C:\b.png", primary.WallpaperPath);
+    }
+
+    [Fact]
     public void Preview_SlotOrderDifferentFromScreenOrder_AttributesByRect()
     {
         // The preview must mirror the desktop, not the enumeration: the sources arrive in the
@@ -648,6 +707,13 @@ public class WallpaperSlotsTests
         /// <summary>Re-enumerates the same monitors in another order.</summary>
         public void Reorder(params string[] paths)
             => _slots = paths.Select(p => _slots.First(s => s.Path == p)).ToArray();
+
+        /// <summary>Appends a slot, as the shell does when a monitor is unplugged and still listed.</summary>
+        public void AddSlot(string path, WinDef.Rect rect, bool detached = false)
+        {
+            _slots = _slots.Append((path, rect)).ToArray();
+            if (detached) Detached.Add(path);
+        }
 
         public Dictionary<string, string> Images { get; } = [];
         public List<(string Path, string Image)> Writes { get; } = [];

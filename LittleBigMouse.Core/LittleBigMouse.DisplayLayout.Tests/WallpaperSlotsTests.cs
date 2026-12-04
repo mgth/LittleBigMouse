@@ -21,7 +21,8 @@ namespace LittleBigMouse.DisplayLayout.Tests;
 /// The cases a single machine cannot be talked into: every enumeration order (the slot list is
 /// not a property of the hardware, it is re-read on every write), re-enumeration between two
 /// writes, a desktop someone else left crossed, a screen list ordered like the layout (primary
-/// first) rather than like the shell, rects off by a pixel of rounding. All of them are written
+/// first) rather than like the shell, an enumeration longer than the desktop (unplugged monitors
+/// still listed with an empty rectangle), rects off by a pixel of rounding. All of them are written
 /// down here because "quit and reopen the app and the wallpaper is swapped again" is exactly a
 /// second application of the same write.
 /// </para>
@@ -291,6 +292,61 @@ public class WallpaperSlotsTests
     }
 
     [Fact]
+    public void Write_DetachedSlotsBesideTheLiveOnes_AreNeverWritten()
+    {
+        // Unplugged monitors stay in the shell's enumeration with an empty rectangle — measured
+        // as four slots, two of them 0x0, on a desktop of two. One answers S_FALSE, one answers
+        // OK with an empty rect; neither is a screen. Their stale pictures must survive, and no
+        // write may land on them.
+        var goneSoft = @"\\?\DISPLAY#GONE-SOFT#1";
+        var goneEmpty = @"\\?\DISPLAY#GONE-EMPTY#1";
+        var desktop = new FakeDesktop(
+            (PathL, Left), (goneSoft, new WinDef.Rect()), (PathP, Primary), (goneEmpty, new WinDef.Rect()))
+        {
+            Detached = { goneSoft },
+            Images =
+            {
+                [goneSoft] = "left.png",
+                [goneEmpty] = "primary.png",
+            },
+        };
+
+        var plan = PlanOf(desktop, 2);
+
+        Assert.True(plan.Complete);
+        Assert.Equal([PathL, PathP], plan.Slots.Select(s => s.DevicePath));
+
+        Assert.True(WindowsWallpaperService.WriteImages(desktop,
+            [Screen(Left, "left.png", PathL), Screen(Primary, "primary.png", PathP)], 2, NoDelay));
+
+        Assert.Equal("left.png", desktop.Images[PathL]);
+        Assert.Equal("primary.png", desktop.Images[PathP]);
+        // The stale pictures of the unplugged monitors are left where they were.
+        Assert.Equal("left.png", desktop.Images[goneSoft]);
+        Assert.Equal("primary.png", desktop.Images[goneEmpty]);
+        Assert.DoesNotContain(desktop.Writes, w => w.Path == goneSoft || w.Path == goneEmpty);
+    }
+
+    [Fact]
+    public void Write_SingleScreenBesideDetachedSlots_StillFilesItsImage()
+    {
+        // After one of two monitors is unplugged the shell keeps listing it, so the write sees
+        // one live slot and three historical ones. The live screen must still get its image.
+        var gone = new[] { @"\\?\DISPLAY#GONE-A#1", @"\\?\DISPLAY#GONE-B#1", @"\\?\DISPLAY#GONE-C#1" };
+        var desktop = new FakeDesktop(
+            (PathP, Primary), (gone[0], new WinDef.Rect()), (gone[1], new WinDef.Rect()), (gone[2], new WinDef.Rect()))
+        {
+            Detached = { gone[0], gone[1], gone[2] },
+        };
+
+        Assert.True(WindowsWallpaperService.WriteImages(desktop,
+            [Screen(Primary, "primary.png", PathP)], 1, NoDelay));
+
+        Assert.Equal("primary.png", desktop.Images[PathP]);
+        Assert.DoesNotContain(desktop.Writes, w => gone.Contains(w.Path));
+    }
+
+    [Fact]
     public void Write_SolidColourScreen_ClearsItsSlot()
     {
         // A screen with no image shows the desktop colour: the slot is written empty, not
@@ -489,6 +545,32 @@ public class WallpaperSlotsTests
 
         Assert.False(plan.Complete);
         Assert.Equal([PathL, PathP], plan.Slots.Select(s => s.DevicePath));
+    }
+
+    [Fact]
+    public void Plan_DetachedSlotsBesideAFailedLookup_KeepTheSnapshotUsable()
+    {
+        // Two live monitors, two historical 0x0 slots, one lookup that fails. The holes are
+        // counted against the desktop alone; if the extra entries were counted as readable the
+        // snapshot would no longer add up and every write would stop.
+        var gone = new[] { @"\\?\DISPLAY#GONE-A#1", @"\\?\DISPLAY#GONE-B#1" };
+        var desktop = new FakeDesktop(
+            (PathL, Left), (PathR, Right), (PathP, Primary), (gone[0], new WinDef.Rect()), (gone[1], new WinDef.Rect()))
+        {
+            Detached = { gone[0], gone[1] },
+            RectFailures = { [PathR] = int.MaxValue },
+        };
+
+        var plan = PlanOf(desktop, 3);
+
+        Assert.False(plan.Complete);
+        Assert.Equal([PathL, PathP], plan.Slots.Select(s => s.DevicePath));
+
+        // The two certain screens are still written.
+        Assert.True(WindowsWallpaperService.WriteImages(desktop,
+            [Screen(Left, "left.png", PathL), Screen(Primary, "primary.png", PathP)], 3, NoDelay));
+        Assert.Equal("left.png", desktop.Images[PathL]);
+        Assert.Equal("primary.png", desktop.Images[PathP]);
     }
 
     [Fact]

@@ -58,7 +58,7 @@ public class WindowsLayoutFactory : ILayoutFactory, IDisposable
         // The construction reads the wallpaper through the device tree, by device path; the
         // refresh gate below skips the rebinding when the wallpaper is unchanged, so a rebuilt
         // layout must rebind here or its preview stays in device-path order.
-        layout.RebindPaintedImages(WindowsWallpaperReader.ReadImagePath());
+        layout.RebindSlotImages(WindowsWallpaperReader.ReadImagePath());
         return layout;
     }
 

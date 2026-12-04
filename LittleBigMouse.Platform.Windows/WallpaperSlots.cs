@@ -10,28 +10,29 @@ using HLab.Sys.Windows.API;
 namespace LittleBigMouse.Platform.Windows;
 
 /// <summary>
-/// The two monitor orders behind the shell's per-monitor wallpaper.
+/// The shell's per-monitor wallpaper slots, read in filing order.
 /// <para>
-/// The shell files an image under the slot of the device path it is written through — the
-/// <c>GetMonitorDevicePathAt</c> order, which is also what <c>TranscodedImageCache_00k</c>
-/// records — but it paints slot <c>k</c> on the k-th monitor of a different order: the primary
-/// first, then the others. On a layout whose primary is not the first enumerated monitor (a
-/// portrait screen on DP at the left, the landscape primary on HDMI) the two orders differ,
-/// every image lands one screen off and the desktop shows the screens swapped.
+/// <c>GetMonitorDevicePathAt</c> lists one slot per monitor device path, and <c>SetWallpaper</c>
+/// paints the image filed under that path on that very monitor: the enumeration order is how the
+/// shell lists its slots, not a second order to compensate for. Measured on a two-monitor layout
+/// whose primary is the <em>second</em> listed slot (a portrait screen at its left occupies the
+/// first): an image written through the portrait slot's path showed on the portrait screen, one
+/// written through the primary's path showed on the primary. Reordering here — the "primary
+/// first, then filing order" theory this file used to encode — puts every image one screen off.
 /// </para>
 /// <para>
-/// Both ends have to use the same pairing: the writer, to file each image under the slot that
-/// will paint its screen; the reader, to attribute a slot's image to the screen it is painted
-/// on instead of to the screen its path names.
+/// The association is therefore positional and identity, and both ends rely on it: the writer,
+/// to file each image under the slot of its own screen; the reader, to attribute a slot's image
+/// to the screen that path names.
 /// </para>
 /// <para>
-/// The pairing is positional, so a slot that could not be read must keep its position: dropping
-/// it would shift every later slot by one and send an image to a monitor nobody configured. A
-/// slot whose lookup failed is therefore kept as a hole, and a pair that touches a hole is left
-/// out of <see cref="SlotPlan.Pairs"/> — its destination is uncertain.
+/// A slot that could not be read must keep its position: dropping it would compact the list and
+/// shift every later slot. It is kept as a hole, and a snapshot with holes is not
+/// <see cref="SlotPlan.Complete"/> — the writing fallback must then avoid paths that may belong
+/// to a hole it could not see.
 /// </para>
 /// </summary>
-internal static class WallpaperSlotOrder
+internal static class WallpaperSlots
 {
     /// <summary>One readable slot: the path it is filed under, that monitor's rect, its image.</summary>
     /// <param name="ImagePath">
@@ -55,15 +56,11 @@ internal static class WallpaperSlotOrder
     }
 
     /// <summary>
-    /// The pairing of one snapshot. <see cref="Pairs"/> holds only the certain pairs: both the
-    /// filing slot and the painted slot were read. <see cref="Slots"/> is every readable active
-    /// slot, the set of paths an independent write must not collide with.
+    /// The snapshot of one read. <see cref="Slots"/> is every readable slot that is on the
+    /// desktop, in filing order — the paths an independent write must not collide with.
     /// <see cref="Complete"/> is false when some active slot could not be read.
     /// </summary>
-    internal sealed record SlotPlan(
-        IReadOnlyList<(Slot Filed, Slot Painted)> Pairs,
-        IReadOnlyList<Slot> Slots,
-        bool Complete)
+    internal sealed record SlotPlan(IReadOnlyList<Slot> Slots, bool Complete)
     {
         /// <summary>True when a write through <paramref name="devicePath"/> would land in a slot of this plan.</summary>
         public bool Files(string devicePath)
@@ -115,14 +112,14 @@ internal static class WallpaperSlotOrder
     }
 
     /// <summary>
-    /// Pairs every filed slot with the slot the shell paints it on: the primary first, the rest
-    /// in filing order. Identity on the layouts where both orders already agree.
+    /// Keeps every readable slot of the desktop in filing order, with no reordering: slot
+    /// <c>k</c> belongs to the screen its path names (see the type summary for the measurement).
     /// <para>
     /// <paramref name="activeMonitors"/> (the desktop monitor count, <c>SM_CMONITORS</c>) tells an
     /// unreadable slot that is an active monitor from a stale entry: when every active monitor
     /// has been read, the unreadable ones are not on the desktop and drop out; when exactly the
-    /// unreadable ones are missing, they stay as holes. Any other count, or a hole that may be
-    /// the primary while it is not the only hole, makes the snapshot unusable: null.
+    /// unreadable ones are missing, they stay as holes. Any other count makes the snapshot
+    /// unusable: null.
     /// </para>
     /// </summary>
     internal static SlotPlan? Plan(IReadOnlyList<SlotRead> reads, int activeMonitors)
@@ -147,25 +144,7 @@ internal static class WallpaperSlotOrder
 
         if (active.Count == 0) return null;
 
-        // The primary holds the origin of the virtual desktop. If no readable slot does, the
-        // primary is a hole — placeable only when there is a single one.
-        var primary = active.FindIndex(s => s is { } slot && slot.Rect.X == 0 && slot.Rect.Y == 0);
-        var holes = active.Count(s => s is null);
-        // With no hole and no monitor at the origin, primary stays -1: filing order is kept.
-        if (primary < 0 && holes == 1) primary = active.FindIndex(s => s is null);
-        else if (primary < 0 && holes > 1) return null;
-
-        var painted = new List<Slot?>(active.Count);
-        if (primary >= 0) painted.Add(active[primary]);
-        for (var i = 0; i < active.Count; i++)
-            if (i != primary) painted.Add(active[i]);
-
-        var pairs = new List<(Slot Filed, Slot Painted)>(active.Count);
-        for (var i = 0; i < active.Count; i++)
-            if (active[i] is { } filed && painted[i] is { } on)
-                pairs.Add((filed, on));
-
-        return new SlotPlan(pairs, active.OfType<Slot>().ToList(), holes == 0);
+        return new SlotPlan(active.OfType<Slot>().ToList(), active.All(s => s is not null));
 
         static Slot? ToSlot(SlotRead r) => new Slot(r.DevicePath!, r.Rect!.Value, r.ImagePath);
     }

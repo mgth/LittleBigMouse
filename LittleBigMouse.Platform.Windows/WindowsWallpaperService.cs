@@ -13,8 +13,8 @@ namespace LittleBigMouse.Platform.Windows;
 /// <summary>
 /// Writes per-screen wallpapers through the shell's IDesktopWallpaper COM API — the same
 /// object WindowsLayoutMapping reads from. Screens are paired with the shell's monitor slots
-/// by rectangle (LogicalBounds and GetMonitorRECT are both in desktop pixel coordinates), in
-/// an order that follows how the shell paints those slots; see <see cref="WriteImages"/>.
+/// by rectangle (LogicalBounds and GetMonitorRECT are both in desktop pixel coordinates), each
+/// image filed under the path of its own screen; see <see cref="WriteImages"/>.
 /// Windows limitations mapped as-is: the fit position and the background color are
 /// desktop-global, so the first image style and the first solid color win when screens disagree.
 /// </summary>
@@ -41,7 +41,7 @@ public class WindowsWallpaperService : IWallpaperService
     {
         var desktop = (IDesktopWallpaper)new DesktopWallpaperClass();
 
-        if (!WriteImages(desktop, screens, WallpaperSlotOrder.ActiveMonitorCount(), TimeSpan.FromMilliseconds(50)))
+        if (!WriteImages(desktop, screens, WallpaperSlots.ActiveMonitorCount(), TimeSpan.FromMilliseconds(50)))
             return;
 
         var style = screens.FirstOrDefault(s => s.ImagePath != null)?.Style;
@@ -61,11 +61,11 @@ public class WindowsWallpaperService : IWallpaperService
     /// Files every screen's image (an empty one shows the background colour) and returns whether
     /// at least one write succeeded.
     /// <para>
-    /// The slot pass comes first, using the pairing of <see cref="WallpaperSlotOrder"/>: for slot
-    /// <c>k</c>, file the image of the monitor the shell paints there, under the path that files
-    /// slot <c>k</c>. A screen whose pair was attempted stays tied to that filing path — a failed
-    /// write is retried there once, never re-routed through the screen's own device path, which
-    /// files another monitor's slot and would overwrite the image that slot just received.
+    /// The slot pass comes first, using the slots of <see cref="WallpaperSlots"/>: each screen is
+    /// matched to the slot that covers its rectangle and filed through that slot's own path —
+    /// the path the shell paints it on. A screen whose write was attempted stays tied to that
+    /// path — a failed write is retried there once, never re-routed through another path, which
+    /// would overwrite the image that other screen just received.
     /// </para>
     /// <para>
     /// The device-path pass then takes the screens no slot was found for, and only through a
@@ -78,7 +78,7 @@ public class WindowsWallpaperService : IWallpaperService
     internal static bool WriteImages(IDesktopWallpaper desktop, IReadOnlyList<ScreenWallpaper> screens,
         int activeMonitors, TimeSpan retryDelay)
     {
-        var plan = WallpaperSlotOrder.ReadPlan(desktop, activeMonitors, attempts: 3, out var enumerated, retryDelay);
+        var plan = WallpaperSlots.ReadPlan(desktop, activeMonitors, attempts: 3, out var enumerated, retryDelay);
 
         if (plan is null && enumerated)
         {
@@ -96,20 +96,20 @@ public class WindowsWallpaperService : IWallpaperService
         var applied = false;
         var claimed = new HashSet<ScreenWallpaper>(ReferenceEqualityComparer.Instance);
 
-        foreach (var (filed, painted) in plan?.Pairs ?? [])
+        foreach (var slot in plan?.Slots ?? [])
         {
-            // The screen that must appear on the monitor painted at this slot.
+            // The screen this slot paints.
             var match = screens.FirstOrDefault(s =>
-                !claimed.Contains(s) && WallpaperSlotOrder.Covers(painted.Rect, s.LogicalBounds));
+                !claimed.Contains(s) && WallpaperSlots.Covers(slot.Rect, s.LogicalBounds));
             if (match is null) continue;
 
             claimed.Add(match);
             var image = match.ImagePath ?? "";
-            if (desktop.SetWallpaper(filed.DevicePath, image) == HResult.Ok
-                || desktop.SetWallpaper(filed.DevicePath, image) == HResult.Ok)
+            if (desktop.SetWallpaper(slot.DevicePath, image) == HResult.Ok
+                || desktop.SetWallpaper(slot.DevicePath, image) == HResult.Ok)
                 applied = true;
             else
-                Console.Error.WriteLine($"IDesktopWallpaper could not file the image of {painted.Rect} under its slot.");
+                Console.Error.WriteLine($"IDesktopWallpaper could not write {slot.Rect} through its device path.");
         }
 
         if (plan is { Complete: false }) return applied;

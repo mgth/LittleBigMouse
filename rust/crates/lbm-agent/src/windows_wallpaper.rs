@@ -118,9 +118,63 @@ pub fn apply_with(
     }
     Ok(())
 }
+/// The outputs of the desktop out of the shell's raw list, or a refusal.
+///
+/// `IDesktopWallpaper` lists every monitor it remembers, attached or not, and an entry it
+/// only remembers fails its lookups: on a Windows 11 26100 machine with two monitors, six
+/// entries, four of them answering `GetMonitorRECT` with `E_FAIL`, one of those under an
+/// empty path. Taking any failed lookup for a failure of the whole read left such a machine
+/// without a way to set a wallpaper at all.
+///
+/// `reads` is the list in the shell's order, a failed lookup kept as
+/// [`SlotRead::Unknown`](lbm_wallpaper::slots::SlotRead); `active_monitors` is the desktop's
+/// monitor count (`SM_CMONITORS`). The count tells the two kinds of failure apart
+/// (`lbm_wallpaper::slots::plan`, as the reader does): when every monitor of the desktop
+/// was read, the entries that failed are not on it and drop out. Otherwise one of them may
+/// be a monitor of the desktop, and nothing is answered: `apply_with` would match screens
+/// against a list with a monitor missing, and its rollback could not put back what it
+/// never read.
+pub fn outputs_from(
+    reads: &[lbm_wallpaper::slots::SlotRead],
+    active_monitors: usize,
+) -> Result<Vec<Output>, String> {
+    use lbm_wallpaper::slots::SlotRead;
+    match lbm_wallpaper::slots::plan(reads, active_monitors) {
+        Some(plan) if plan.complete => {}
+        Some(_) => return Err("A monitor of the desktop could not be read. Try again.".into()),
+        None => {
+            return Err(
+                "The desktop's monitor list does not match its monitor count. Try again.".into(),
+            )
+        }
+    }
+    reads
+        .iter()
+        .filter_map(|read| match read {
+            SlotRead::Active(slot) => Some(slot),
+            SlotRead::Inactive | SlotRead::Unknown => None,
+        })
+        .map(|slot| {
+            // The rollback writes this back: without it a failed write could not be undone.
+            let wallpaper = slot.image.clone().ok_or_else(|| {
+                String::from("The current wallpaper of a monitor could not be read. Try again.")
+            })?;
+            let rect = slot.rect;
+            Ok(Output {
+                id: slot.path.clone(),
+                x: rect.left,
+                y: rect.top,
+                width: rect.right.abs_diff(rect.left),
+                height: rect.bottom.abs_diff(rect.top),
+                wallpaper,
+            })
+        })
+        .collect()
+}
 #[cfg(windows)]
 mod native {
     use super::*;
+    use lbm_wallpaper::slots::{SlotRead, SlotRect};
     use windows::{
         core::PCWSTR,
         Win32::{
@@ -128,7 +182,10 @@ mod native {
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
                 COINIT_APARTMENTTHREADED,
             },
-            UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION},
+            UI::{
+                Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION},
+                WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS},
+            },
         },
     };
     struct Apartment;
@@ -153,43 +210,58 @@ mod native {
             result
         }
     }
+    impl Native {
+        /// One entry of the shell's list, a failed lookup kept as `Unknown` instead of
+        /// failing the read: the list holds every monitor Windows remembers, and the ones
+        /// it only remembers fail here (`outputs_from`).
+        unsafe fn read(&self, index: u32) -> SlotRead {
+            let Ok(id) = self
+                .0
+                .GetMonitorDevicePathAt(index)
+                .map_err(|e| e.to_string())
+                .and_then(string)
+            else {
+                return SlotRead::Unknown;
+            };
+            // An entry without a path cannot be written through, whatever it answers
+            // (on the test machine `GetWallpaper` does answer for it).
+            if id.is_empty() {
+                return SlotRead::Unknown;
+            }
+            let w = wide(&id);
+            // A detached monitor may also answer S_FALSE, a success for windows-rs, with
+            // an empty rectangle: `from_parts` makes it Inactive.
+            let Ok(r) = self.0.GetMonitorRECT(PCWSTR(w.as_ptr())) else {
+                return SlotRead::Unknown;
+            };
+            let wallpaper = self
+                .0
+                .GetWallpaper(PCWSTR(w.as_ptr()))
+                .map_err(|e| e.to_string())
+                .and_then(string)
+                .ok();
+            let rect = SlotRect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            };
+            SlotRead::from_parts(Some(id), Some(rect), wallpaper)
+        }
+    }
     impl Shell for Native {
         fn outputs(&self) -> Result<Vec<Output>, String> {
             unsafe {
-                let mut outputs = Vec::new();
+                let mut reads = Vec::new();
                 for i in 0..self
                     .0
                     .GetMonitorDevicePathCount()
                     .map_err(|e| e.to_string())?
                 {
-                    let id = string(
-                        self.0
-                            .GetMonitorDevicePathAt(i)
-                            .map_err(|e| e.to_string())?,
-                    )?;
-                    let w = wide(&id);
-                    let r = self
-                        .0
-                        .GetMonitorRECT(PCWSTR(w.as_ptr()))
-                        .map_err(|e| e.to_string())?;
-                    if r.right <= r.left || r.bottom <= r.top {
-                        continue;
-                    }
-                    let wallpaper = string(
-                        self.0
-                            .GetWallpaper(PCWSTR(w.as_ptr()))
-                            .map_err(|e| e.to_string())?,
-                    )?;
-                    outputs.push(Output {
-                        id,
-                        x: r.left,
-                        y: r.top,
-                        width: (r.right - r.left) as u32,
-                        height: (r.bottom - r.top) as u32,
-                        wallpaper,
-                    });
+                    reads.push(self.read(i));
                 }
-                Ok(outputs)
+                let monitors = usize::try_from(GetSystemMetrics(SM_CMONITORS)).unwrap_or(0);
+                super::outputs_from(&reads, monitors)
             }
         }
         fn position(&self) -> Result<i32, String> {

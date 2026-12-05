@@ -133,6 +133,12 @@ impl MouseEngine {
         self.managed_clip_rect = Rect::empty();
     }
 
+    /// Whether a clip set by LBM may still be active (the hook uses it to let go
+    /// of an edge clip once the pointer has been still for a while).
+    pub fn holds_clip(&self) -> bool {
+        !self.managed_clip_rect.is_empty()
+    }
+
     /// Touch owns an absolute desktop position, including during a temporary
     /// override. Drop mouse crossing history and release only our confinement
     /// before Windows applies that position.

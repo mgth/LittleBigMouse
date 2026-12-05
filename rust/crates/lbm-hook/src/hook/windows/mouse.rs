@@ -10,13 +10,13 @@
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, WM_MOUSEMOVE,
+    CallNextHookEx, KillTimer, SetTimer, HHOOK, MSLLHOOKSTRUCT, WM_MOUSEMOVE,
 };
 
 use crate::geometry::Point;
-use crate::hook::hot_path::{count_event, route_move, MoveDedup};
+use crate::hook::hot_path::{count_event, holds_clip, release_held_clip, route_move, MoveDedup};
 use crate::platform::cursor::Win32Cursor;
 use crate::shared::SHARED;
 
@@ -25,6 +25,53 @@ thread_local! {
     /// runs on the pump thread. The dedup logic itself lives in the neutral
     /// `hot_path` core, so the branch below is exactly what the benchmark measures.
     static PREV: Cell<MoveDedup> = const { Cell::new(MoveDedup::new()) };
+    /// Id of the pump-thread timer that lets go of a held clip; 0 when none.
+    static IDLE_TIMER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How long the pointer must be still before LBM lets go of a clip it holds.
+///
+/// The engine keeps its clip while the cursor stays on an edge with no
+/// neighbour, because each ClipCursor call made while the hook handles a
+/// report drops that report's movement. Held at rest, though, the clip clamps
+/// other apps' SetCursorPos and can be mistaken for a game's clip of the same
+/// rect. Releasing it once no report has come for this long costs nothing (no
+/// movement is in flight) and re-arming it on the next outward push costs one
+/// report. Reports come every few ms while the hand moves at all, so 100 ms
+/// only elapses when it is genuinely still.
+const IDLE_RELEASE_MS: u32 = 100;
+
+/// (Re)start the idle countdown: passing the running timer's id resets it.
+fn arm_idle_release() {
+    IDLE_TIMER.with(|t| {
+        let id = unsafe {
+            SetTimer(
+                HWND::default(),
+                t.get(),
+                IDLE_RELEASE_MS,
+                Some(idle_release),
+            )
+        };
+        t.set(id);
+    });
+}
+
+/// Pump-thread timer callback, dispatched by `pump_messages` like the hook.
+unsafe extern "system" fn idle_release(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe {
+            let _ = KillTimer(HWND::default(), id);
+        }
+        IDLE_TIMER.with(|t| t.set(0));
+        let Some(shared) = SHARED.get() else {
+            return;
+        };
+        let mut env = Win32Cursor;
+        if !release_held_clip(&shared.engine, &mut env) {
+            // A layout reload owns the engine: try again shortly.
+            arm_idle_release();
+        }
+    }));
 }
 
 pub fn reset() {
@@ -83,6 +130,9 @@ fn process(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
     // the Windows callback and the benchmark exercise the same decision.
     let mut env = Win32Cursor;
     let handled = route_move(&shared.engine, &mut env, Point::new(loc.0, loc.1)).handled();
+    if holds_clip(&shared.engine) {
+        arm_idle_release();
+    }
     super::touch_input::record_mouse_position(loc, handled);
     handled
 }

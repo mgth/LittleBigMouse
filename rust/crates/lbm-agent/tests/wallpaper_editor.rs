@@ -288,18 +288,15 @@ fn entries_windows_only_remembers_do_not_stop_the_write() {
 fn an_unreadable_monitor_of_the_desktop_is_refused_before_any_mutation() {
     let dir = tempfile::tempdir().unwrap();
     type List = fn(u32, &[Output]) -> Vec<SlotRead>;
-    // Each with the refusals it may get: always one of the read itself, never the
-    // "missing or ambiguous" of screens matched against a list with a monitor missing.
-    let cases: [(List, &[&str]); 4] = [
+    // Each with the refusal it gets: always one of the read itself, never the "missing
+    // or ambiguous" of screens matched against a list with a monitor missing.
+    let cases: [(List, &str); 4] = [
         // R fails its lookup: one entry short of the two monitors.
-        (
-            |_, o| vec![live(&o[0]), failed("R")],
-            &["could not be read"],
-        ),
+        (|_, o| vec![live(&o[0]), failed("R")], "could not be read"),
         // The same among remembered entries: nothing tells which failure is the monitor.
         (
             |_, o| vec![live(&o[0]), failed("old-1"), failed("R"), failed("")],
-            &["does not match"],
+            "does not match",
         ),
         // Placed, but its current image is unknown: a failed write could not be undone.
         (
@@ -310,16 +307,12 @@ fn an_unreadable_monitor_of_the_desktop_is_refused_before_any_mutation() {
                 slot.image = None;
                 vec![live(&o[0]), SlotRead::Active(slot)]
             },
-            &["current wallpaper"],
+            "current wallpaper",
         ),
-        // Nothing answers at all. Which of the two it is called is `slots::plan`'s
-        // business (several holes and no primary among the monitors read).
-        (
-            |_, _| vec![failed("L"), failed("R")],
-            &["does not match", "could not be read"],
-        ),
+        // Nothing answers at all: as many failures as monitors, each of them a hole.
+        (|_, _| vec![failed("L"), failed("R")], "could not be read"),
     ];
-    for (list, reasons) in cases {
+    for (list, reason) in cases {
         // Tile and span rewrite the position first: it must not move either.
         for position in [4, 5] {
             let shell = Fake::new(position);
@@ -333,7 +326,7 @@ fn an_unreadable_monitor_of_the_desktop_is_refused_before_any_mutation() {
             // is not the desktop.
             for edit in [&screens()[..], &screens()[..1]] {
                 let error = windows_wallpaper::apply_with(&listed, edit, dir.path()).unwrap_err();
-                assert!(reasons.iter().any(|r| error.contains(r)), "{error}");
+                assert!(error.contains(reason), "{error}");
                 assert!(shell.writes.borrow().is_empty());
                 assert_eq!(shell.position.get(), position);
                 assert_eq!(*shell.outputs.borrow(), before);

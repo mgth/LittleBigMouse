@@ -416,7 +416,44 @@ pub struct ModelDto {
     /// [`normalize_stored_size`]: crate::layout_migrations::normalize_stored_size
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intrinsic_size: Option<bool>,
+    /// The size was saved by a version that rejects an EDID timing's size where the
+    /// EDID gives an image size ([`MonitorModel::obsolete_size`]): whatever it is, the
+    /// user set it or that version detected it, and it is applied even when it equals
+    /// the rejected timing (a picture-by-picture half can), whichever input of the panel
+    /// loads it. Written on every model, the detection's of the input that saved it
+    /// rejecting no timing or not. Absent on a size an earlier version may have taken
+    /// from that timing, which then gives way to the detection. Not in C#.
+    ///
+    /// [`MonitorModel::obsolete_size`]: lbm_layout::model::MonitorModel::obsolete_size
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edid_timing_checked: Option<bool>,
     /// Members this version does not know (not in C#).
+    #[serde(flatten)]
+    pub extra: UnknownMembers,
+}
+
+/// What this machine remembers of a panel it shares with others, by panel identity
+/// (`lbm_layout::model::PanelSettings`, docs/multi-pc.md, "Panel memory"): read before
+/// the remotes are merged, hence before any layout id exists, so stored apart from every
+/// layout. Not in C#, which merges no remote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PanelDto {
+    /// The id of the monitor the panel was while two machines showed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The model that monitor's size was calibrated under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Each machine's input of the panel stays a monitor of its own
+    /// (picture-by-picture).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_inputs_separate: Option<bool>,
+    /// The panel keys of all the panel's inputs when they were kept apart: merged
+    /// again together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
+    /// Members this version does not know.
     #[serde(flatten)]
     pub extra: UnknownMembers,
 }

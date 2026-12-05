@@ -27,6 +27,9 @@ pub struct Refresh {
     stamp: Option<Stamp>,
     generation: u64,
     pending: bool,
+    /// A change of the displays asked of the agent and not yet in its state
+    /// ([`Self::hold`]).
+    held: bool,
 }
 
 impl Refresh {
@@ -59,14 +62,35 @@ impl Refresh {
         self.pending = true;
     }
 
+    /// The displays are about to change at the window's request (a panel's inputs kept
+    /// apart or merged again): pending from now, so that nothing is edited on a layout
+    /// the agent is replacing, and no read begins before the agent's state says what
+    /// replaces it. [`Self::release`] ends it.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    /// The change asked for is in the agent's state, or was refused, or changed nothing:
+    /// a read of the displays then says what the layout is, as after any change. Only
+    /// when the change was made is a new read needed (`changed`).
+    pub fn release(&mut self, changed: bool) {
+        if std::mem::take(&mut self.held) && changed {
+            self.invalidate();
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
     pub fn pending(&self) -> bool {
-        self.pending
+        self.pending || self.held
     }
 
     /// Dirty documents wait for an explicit reload. No background read earns the
     /// right to throw away an edit just because a dock or an agent came back.
     pub fn begin(&self, dirty: bool) -> Option<u64> {
-        (self.pending && !dirty).then_some(self.generation)
+        (self.pending && !self.held && !dirty).then_some(self.generation)
     }
 
     pub fn accepts(&self, generation: u64) -> bool {
@@ -123,6 +147,44 @@ mod tests {
         assert_eq!(refresh.begin(true), None);
         assert!(refresh.pending());
         assert!(refresh.complete(refresh.begin(false).unwrap(), "A"));
+    }
+
+    /// A change of the displays the window asked for: pending, and no read begun, from
+    /// the request until the agent's state says it; then a read, adopted as any other.
+    /// Refused or changing nothing, the layout stays as it was, edits and all.
+    #[test]
+    fn a_change_asked_for_holds_the_layout_until_the_agent_says_it() {
+        let mut refresh = Refresh::default();
+        refresh.observe(Stamp::from_snapshot(&json!({"LayoutId":"A"})), false, false);
+        assert!(refresh.complete(refresh.begin(false).unwrap(), "A"));
+
+        refresh.hold();
+        assert!(refresh.pending());
+        assert_eq!(refresh.begin(false), None, "nothing to read yet");
+        // A display change the agent says meanwhile, before its state has the choice:
+        // still nothing to read, it would be read without the choice.
+        refresh.observe(
+            Stamp::from_snapshot(&json!({"LayoutId":"A", "LayoutRevision": 2})),
+            false,
+            false,
+        );
+        assert_eq!(refresh.begin(false), None, "held over a display change");
+        refresh.release(true);
+        assert!(refresh.pending());
+        let generation = refresh.begin(false).expect("read now");
+        assert!(
+            !refresh.complete(generation, "B"),
+            "before the agent's state says B"
+        );
+        refresh.observe(Stamp::from_snapshot(&json!({"LayoutId":"B"})), false, false);
+        assert!(refresh.complete(refresh.begin(false).unwrap(), "B"));
+        assert!(!refresh.pending());
+
+        refresh.hold();
+        refresh.release(false);
+        assert!(!refresh.pending(), "refused");
+        refresh.release(true);
+        assert!(!refresh.pending(), "released once");
     }
 
     #[test]

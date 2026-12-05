@@ -177,6 +177,43 @@ pub fn link_problem(problem: &Value) -> Option<String> {
     })
 }
 
+/// A monitor whose inputs can be kept apart (`SeparablePanels` in the agent's state):
+/// a panel two machines show, or one already kept apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeparablePanel {
+    pub monitor: String,
+    pub separate: bool,
+}
+
+/// The agent's capability for [`SeparablePanel`] and `SetInputsSeparate`.
+pub const SEPARATE_INPUTS: &str = "SeparateInputs";
+
+/// The separable panels in an agent's state; none from an agent that says nothing of
+/// them (older than picture-by-picture).
+pub fn separable_panels(snapshot: &Value) -> Vec<SeparablePanel> {
+    snapshot["SeparablePanels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            Some(SeparablePanel {
+                monitor: p["Monitor"].as_str().filter(|m| !m.is_empty())?.to_owned(),
+                separate: p["Separate"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// The request that keeps the inputs of `monitor` apart, or merges them again:
+/// `SetInputsSeparate { LayoutId, Monitor, Separate }`.
+pub fn separate_request(layout: &str, monitor: &str, separate: bool) -> Value {
+    json!({
+        "LayoutId": layout,
+        "Monitor": monitor,
+        "Separate": separate,
+    })
+}
+
 /// A panel whose last input switch failed (`InputSwitchFailures` in the agent's state).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchFailure {
@@ -238,6 +275,16 @@ pub fn switch_failure_text(
     text
 }
 
+/// The panel memory the agent builds its layout with, from its state
+/// (`Snapshot::panels`): `None` from an agent that does not send it, which keeps it in
+/// the default configuration the window reads otherwise.
+pub fn panel_memory(snapshot: &Value) -> Option<lbm_layout::model::PanelMemory> {
+    let panels = snapshot.get("Panels").filter(|p| p.is_object())?;
+    let panels: std::collections::BTreeMap<String, lbm_store::PanelDto> =
+        serde_json::from_value(panels.clone()).ok()?;
+    Some(lbm_store::panel_memory::from_dtos(panels))
+}
+
 /// Merges `remotes` into a layout that holds this machine's monitors and nothing else
 /// yet (`lbm_display::peer::merge_peer`, in the order given).
 pub fn merge(layout: &mut Layout, remotes: &[Remote]) {
@@ -262,6 +309,7 @@ pub fn build(
 ) {
     add_local(layout);
     merge(layout, remotes);
+    layout.split_models_of_separate_inputs();
     layout.id = layout.compute_id();
     load(layout);
     layout.set_locations_from_system_configuration(false);
@@ -573,6 +621,64 @@ mod tests {
 
     fn display(id: &str) -> Value {
         json!({"Id": id, "X": 0, "Y": 0, "Width": 1920, "Height": 1080, "Attached": true})
+    }
+
+    #[test]
+    fn separable_panels_read_and_skip_what_does_not() {
+        let panels = separable_panels(&json!({"SeparablePanels": [
+            {"Monitor": "SAME035_H1AK500000", "Separate": true},
+            {"Monitor": "DEL4065_ABC123"},
+            {"Separate": true},
+        ]}));
+        assert_eq!(
+            panels,
+            [
+                SeparablePanel {
+                    monitor: "SAME035_H1AK500000".into(),
+                    separate: true
+                },
+                SeparablePanel {
+                    monitor: "DEL4065_ABC123".into(),
+                    separate: false
+                },
+            ]
+        );
+        assert!(separable_panels(&json!({})).is_empty());
+        assert_eq!(
+            separate_request("L", "M", true),
+            json!({"LayoutId": "L", "Monitor": "M", "Separate": true})
+        );
+    }
+
+    /// The memory the agent builds its layout with, as its state says: what the window
+    /// builds the same layout with, whichever configuration the agent reads.
+    #[test]
+    fn the_panel_memory_comes_from_the_agents_state() {
+        let memory = panel_memory(&json!({"Panels": {
+            "SAME035_H1AK500000": {
+                "Id": "SAME035_H1AK500000", "Model": "SAME035", "KeepInputsSeparate": true,
+                "Inputs": ["SAME031_H1AK500000", "SAME035_H1AK500000"],
+            },
+            "NOTHING": {"Later": 1},
+        }}))
+        .expect("said");
+        assert_eq!(
+            memory.into_iter().collect::<Vec<_>>(),
+            [(
+                "SAME035_H1AK500000".to_owned(),
+                lbm_layout::model::PanelSettings {
+                    id: Some("SAME035_H1AK500000".into()),
+                    model: Some("SAME035".into()),
+                    keep_inputs_separate: true,
+                    inputs: vec!["SAME031_H1AK500000".into(), "SAME035_H1AK500000".into()],
+                }
+            )]
+        );
+        assert_eq!(
+            panel_memory(&json!({"Panels": {}})),
+            Some(Default::default())
+        );
+        assert_eq!(panel_memory(&json!({})), None, "an agent that does not say");
     }
 
     #[test]

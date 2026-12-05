@@ -12,7 +12,8 @@
 
 use crate::geo::{Point, Rect, Size};
 use crate::model::{
-    DisplaySize, DisplaySource, Layout, Monitor, MonitorModel, PhysicalSource, Ratio,
+    keeps_inputs_separate, DisplaySize, DisplaySource, Layout, Monitor, MonitorModel,
+    PhysicalSource, Ratio,
 };
 
 /// One display of a remote machine, as the master's mapping reads it: the remote's
@@ -98,13 +99,93 @@ pub fn remote_source_id(machine_id: &str, display_id: &str) -> String {
 /// panels of one model, week and checksum without a serial string), or a coincidence.
 /// Which twin gets the id then follows the remote's order, as it follows the
 /// connectors' on Linux.
+///
+/// Before all of these, the id remembered for the panel ([`PanelSettings::id`]): the
+/// one it had while this machine showed it too, through another input whose product
+/// code or checksum, hence id, differs. The input of this machine gone, the panel keeps
+/// that id rather than take the one of the input still shown, and the layout keeps its
+/// id and profile. Found under the display's panel key first, then under its identity,
+/// each only when no other display of the batch claims it (`Claim`: two inputs of the
+/// panel plugged into the remote, which of them would take it would follow the
+/// remote's order), and never an id another display of the batch is named by itself.
+///
+/// A panel whose inputs are kept apart is named by its source id alone: each input is
+/// a monitor of its own, and the remote's must keep its name when this machine's input,
+/// which holds the panel's own id, goes and leaves that id free.
+///
+/// [`PanelSettings::id`]: crate::model::PanelSettings::id
 pub fn remote_monitor_id(layout: &Layout, source_id: &str, display: &RemoteMonitor) -> String {
+    remote_monitor_name(layout, source_id, display, &Claim::alone()).0
+}
+
+/// What the rest of a remote's batch says of one of its displays, before it is named.
+struct Claim<'a> {
+    /// No other display of the batch gives its panel key.
+    key_unique: bool,
+    /// No other display of the batch that could join a monitor by identity gives its
+    /// identity.
+    identity_unique: bool,
+    /// The ids the other displays of the batch are named by themselves (their
+    /// `local_id`, their panel key): a remembered id is never taken from them, or which
+    /// of two displays gets which id would follow the remote's order.
+    reserved: Vec<&'a str>,
+}
+
+impl Claim<'_> {
+    /// A display alone in its batch.
+    fn alone() -> Self {
+        Claim {
+            key_unique: true,
+            identity_unique: true,
+            reserved: Vec::new(),
+        }
+    }
+}
+
+/// The ids a display is named by itself, in order of preference.
+fn own_ids(display: &RemoteMonitor) -> impl Iterator<Item = &str> {
     [display.local_id.as_deref(), display.panel_key.as_deref()]
         .into_iter()
         .flatten()
+}
+
+/// [`remote_monitor_id`], with the model remembered with the id when that id is the
+/// one given ([`PanelSettings::model`](crate::model::PanelSettings::model)).
+fn remote_monitor_name(
+    layout: &Layout,
+    source_id: &str,
+    display: &RemoteMonitor,
+    claim: &Claim,
+) -> (String, Option<String>) {
+    if display_kept_apart(layout, display) {
+        return (source_id.to_owned(), None);
+    }
+    let free = |id: &str| layout.monitor(id).is_none() && !claim.reserved.contains(&id);
+    let remembered = [
+        display.panel_key.as_deref().filter(|_| claim.key_unique),
+        display
+            .panel_identity
+            .as_deref()
+            .filter(|_| claim.identity_unique),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|key| layout.panel_settings(Some(key)))
+    .find(|s| s.id.as_deref().is_some_and(free));
+    if let Some(settings) = remembered {
+        let id = settings.id.clone().unwrap_or_default();
+        return (id, settings.model.clone());
+    }
+    let id = own_ids(display)
         .find(|id| layout.monitor(id).is_none())
         .unwrap_or(source_id)
-        .to_owned()
+        .to_owned();
+    (id, None)
+}
+
+/// Whether the user keeps apart the remote display's input of its panel.
+fn display_kept_apart(layout: &Layout, display: &RemoteMonitor) -> bool {
+    keeps_inputs_separate(&layout.panels, display.panel_key.as_deref())
 }
 
 /// Merges one remote machine's displays into `layout`: a shared panel gains a source,
@@ -136,8 +217,54 @@ pub fn merge_remote(
         .iter()
         .map(|display| attach_shared(layout, machine_id, machine_name, display, EXACT_KEY))
         .collect();
-    for (display, _) in displays.iter().zip(exact).filter(|(_, done)| !done) {
-        add_remote_monitor(layout, machine_id, machine_name, display);
+    let rest: Vec<&RemoteMonitor> = displays
+        .iter()
+        .zip(exact)
+        .filter(|(_, done)| !done)
+        .map(|(display, _)| display)
+        .collect();
+    // A display kept apart joins nothing and takes no remembered id: it claims nothing
+    // either, and leaves another display the match it would otherwise make ambiguous.
+    let open: Vec<bool> = displays
+        .iter()
+        .map(|display| !display_kept_apart(layout, display))
+        .collect();
+    let rest_open: Vec<&RemoteMonitor> = rest
+        .iter()
+        .copied()
+        .filter(|display| !display_kept_apart(layout, display))
+        .collect();
+    let claims: Vec<Claim> = rest
+        .iter()
+        .map(|&display| {
+            let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+            let others = || {
+                rest_open
+                    .iter()
+                    .filter(move |other| !std::ptr::eq(**other, display))
+            };
+            // An identity two displays of the batch claim, neither by its exact key,
+            // says nothing of which of them is the input of the panel known here, nor
+            // which should take its remembered id: the remote's order would decide, and
+            // a switch could reach the wrong screen. Each is then a monitor named by its
+            // own input. A panel key two displays give (twins) remembers no id either.
+            let identity_unique = display.panel_identity.is_some()
+                && !others().any(|other| same(&other.panel_identity, &display.panel_identity));
+            let key_unique = display.panel_key.is_some()
+                && !displays.iter().zip(&open).any(|(other, &open)| {
+                    open && !std::ptr::eq(other, display)
+                        && same(&other.panel_key, &display.panel_key)
+                });
+            let reserved = others().flat_map(|other| own_ids(other)).collect();
+            Claim {
+                key_unique,
+                identity_unique,
+                reserved,
+            }
+        })
+        .collect();
+    for (display, claim) in rest.iter().zip(&claims) {
+        add_remote_monitor(layout, machine_id, machine_name, display, claim);
     }
     // A monitor whose active source went elsewhere shows one of its own again.
     for monitor_id in detached {
@@ -154,6 +281,7 @@ pub fn merge_remote(
             layout.set_active_source(&monitor_id, first);
         }
     }
+    layout.split_models_of_separate_inputs();
     layout.resolve_active_sources();
 }
 
@@ -209,6 +337,10 @@ fn panel_match(monitor: &Monitor, display: &RemoteMonitor) -> u8 {
 /// model can carry one placeholder serial string, and the remote's input could be on
 /// either: rather a monitor of its own, which the user sees and places, than a source
 /// on the wrong screen.
+///
+/// Never for a panel whose inputs the user keeps apart ([`Layout::keeps_inputs_separate`]):
+/// in picture-by-picture each machine's input shows half of the panel, and as one
+/// monitor with one active source the other half would have no zone.
 fn attach_shared(
     layout: &mut Layout,
     machine_id: &str,
@@ -216,6 +348,9 @@ fn attach_shared(
     display: &RemoteMonitor,
     min_rank: u8,
 ) -> bool {
+    if display_kept_apart(layout, display) {
+        return false;
+    }
     let source_id = remote_source_id(machine_id, &display.id);
     let candidates: Vec<(u8, &Monitor)> = layout
         .monitors()
@@ -228,6 +363,7 @@ fn attach_shared(
                         .is_some_and(|s| s.source.host.as_deref() == Some(machine_id))
             })
         })
+        .filter(|m| !layout.keeps_inputs_separate(m))
         .map(|m| (panel_match(m, display), m))
         .filter(|&(rank, _)| rank >= min_rank.max(1))
         .collect();
@@ -262,8 +398,10 @@ fn add_remote_monitor(
     machine_id: &str,
     machine_name: &str,
     display: &RemoteMonitor,
+    claim: &Claim,
 ) {
-    if attach_shared(layout, machine_id, machine_name, display, 1) {
+    let min_rank = if claim.identity_unique { 1 } else { EXACT_KEY };
+    if attach_shared(layout, machine_id, machine_name, display, min_rank) {
         return;
     }
     let source_id = remote_source_id(machine_id, &display.id);
@@ -274,17 +412,18 @@ fn add_remote_monitor(
     );
 
     // Merged before: the monitor this source already has, whatever it is named.
-    let monitor_id = layout
+    let (monitor_id, remembered_model) = layout
         .monitors()
         .iter()
         .find(|m| m.sources.contains(&source_id))
         .map_or_else(
-            || remote_monitor_id(layout, &source_id, display),
-            |m| m.id.clone(),
+            || remote_monitor_name(layout, &source_id, display, claim),
+            |m| (m.id.clone(), None),
         );
-    let pnp_code = display
-        .pnp_code
-        .clone()
+    // The panel named by the id it had while shown here keeps the model its size was
+    // calibrated under then, whatever this input's product code.
+    let pnp_code = remembered_model
+        .or_else(|| display.pnp_code.clone())
         .unwrap_or_else(|| monitor_id.clone());
     let model = layout
         .get_or_add_model(&pnp_code, |code| remote_model(code, display))
@@ -322,6 +461,8 @@ fn display_source(
     let mut source = DisplaySource::new(source_id);
     source.host = Some(machine_id.to_owned());
     source.input_source = display.input_source;
+    source.panel_key = display.panel_key.clone();
+    source.panel_identity = display.panel_identity.clone();
     source.device_name = Some(connector.to_owned());
     source.interface_path = Some(connector.to_owned());
     source.display_name = Some(if display.name.is_empty() {

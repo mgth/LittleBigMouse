@@ -624,6 +624,10 @@ pub fn populate<E>(
         }
         add_or_update_monitor_device(layout, monitor);
     }
+    // A panel kept apart is calibrated per input even while no remote is merged (the
+    // other machine away, the panel still in picture-by-picture): `merge_remote` does
+    // it when one is.
+    layout.split_models_of_separate_inputs();
     layout.id = layout.compute_id();
     load(layout)?;
     layout.set_locations_from_system_configuration(false);

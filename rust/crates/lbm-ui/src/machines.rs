@@ -812,6 +812,24 @@ pub fn source_switch(
     chosen
 }
 
+/// Whether each machine's input of a panel two machines show stays a screen of its own:
+/// picture-by-picture, the panel showing both machines side by side, each half placed
+/// and crossed on its own. Returns the new choice when the user changed it. `enabled`
+/// is false while the layout cannot be changed or a choice is in flight.
+pub fn inputs_separate(ui: &mut egui::Ui, separate: bool, enabled: bool) -> Option<bool> {
+    let mut checked = separate;
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::Checkbox::new(&mut checked, "Keep inputs separate"),
+        )
+        .on_hover_text(
+            "Picture-by-picture: this screen shows each machine on its own part. Each \
+             machine's input becomes a screen of its own, placed and crossed on its own.",
+        );
+    (response.changed() && checked != separate).then_some(checked)
+}
+
 /// The note a local-only control shows instead of itself on a monitor another machine
 /// is showing.
 pub fn on_another_machine(ui: &mut egui::Ui, machine: &str) {

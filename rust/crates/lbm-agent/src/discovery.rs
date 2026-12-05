@@ -51,6 +51,22 @@ impl Discovery {
         layout: &mut Layout,
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.populate_merged(layout, |_| {}, load)
+    }
+
+    /// [`Self::populate`] with the remotes merged by `merge` once this machine's
+    /// displays are mapped, before the id and the load. On Linux before the fallback
+    /// output too, which a panel only a remote shows now makes needless when the
+    /// backend says there is no output (`lbm_layout::linux::populate_merged`); without
+    /// a backend, or with one that stopped answering, the fallback output is this
+    /// machine's screen, as without remotes (`linux::reported_or_fallback`, which the
+    /// window uses too).
+    pub fn populate_merged(
+        &self,
+        layout: &mut Layout,
+        merge: impl FnOnce(&mut Layout),
+        load: impl FnOnce(&mut Layout) -> io::Result<()>,
+    ) -> io::Result<()> {
         match self {
             #[cfg(windows)]
             Discovery::Windows => {
@@ -59,10 +75,18 @@ impl Discovery {
                     layout,
                     lbm_display::windows::thread_dpi_awareness(),
                     &tree.layout_input(),
-                    load,
+                    |layout| {
+                        merge(layout);
+                        load(layout)
+                    },
                 )
             }
-            _ => lbm_layout::linux::populate(layout, &self.outputs(), load),
+            _ => lbm_layout::linux::populate_merged(
+                layout,
+                &lbm_layout::linux::reported_or_fallback(self.reported()),
+                merge,
+                load,
+            ),
         }
     }
 
@@ -90,6 +114,20 @@ impl Discovery {
                 &lbm_display::linux::drm::EdidMap::default(),
             ),
             _ => Vec::new(),
+        }
+    }
+
+    /// What a backend reported: the Linux outputs, or the given ones; `None` when
+    /// nothing answers ([`Discovery::Fallback`]) or the backend failed, when this
+    /// machine's screens are not known rather than absent.
+    fn reported(&self) -> Option<Vec<LinuxMonitor>> {
+        match self {
+            Discovery::Given(outputs) => Some(outputs.to_vec()),
+            Discovery::Linux(backend) => backend
+                .query()
+                .map_err(|error| eprintln!("[lbm-agent] display discovery failed: {error}"))
+                .ok(),
+            _ => None,
         }
     }
 

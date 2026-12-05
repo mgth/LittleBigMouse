@@ -3835,3 +3835,330 @@ async fn the_hook_watches_for_the_pointer_lock_only_while_the_mode_is_on() {
         .await;
     told("").await;
 }
+
+/// The Odyssey G80SD's own EDIDs: `SAM E035` on DisplayPort, `SAM E031` on HDMI, one
+/// name and one serial string.
+const G80SD_DP: &[u8] = include_bytes!("../../lbm-display/tests/data/g80sd-displayport.edid");
+const G80SD_HDMI: &[u8] = include_bytes!("../../lbm-display/tests/data/g80sd-hdmi.edid");
+const G80SD_HERE: &str = "SAME035_H1AK500000";
+
+/// This machine with the Dell and, when `with_g80sd`, the G80SD on DisplayPort to its
+/// right.
+fn desk_with_g80sd(with_g80sd: bool) -> &'static [lbm_layout::linux::LinuxMonitor] {
+    let mut outputs = dell_here().to_vec();
+    if with_g80sd {
+        let edid = lbm_display::edid::parse("card0-DP-2", G80SD_DP).to_linux();
+        outputs.push(lbm_layout::linux::LinuxMonitor {
+            connector_name: "DP-2".to_owned(),
+            logical_x: 2560.0,
+            pixel_width: 3840,
+            pixel_height: 2160,
+            logical_width: 3840.0,
+            logical_height: 2160.0,
+            width_mm: 697.0,
+            height_mm: 392.0,
+            primary: false,
+            edid: Some(edid),
+            ..dell_here()[0].clone()
+        });
+    }
+    Box::leak(outputs.into_boxed_slice())
+}
+
+/// The laptop, on the G80SD's HDMI input.
+fn laptop_on_g80sd_hdmi(laptop_id: &str) -> Vec<lbm_agent::peers::RemoteScreens> {
+    vec![lbm_agent::peers::RemoteScreens {
+        machine_id: laptop_id.into(),
+        name: "laptop".into(),
+        displays: vec![laptop_screen("HDMI-1", Some(G80SD_HDMI.to_vec()), 0)],
+    }]
+}
+
+fn monitor_ids<S: lbm_store::LayoutStore, P: lbm_store::PersistencePlatform>(
+    world: &lbm_agent::world::SystemWorld<S, P>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = world
+        .layout()
+        .unwrap()
+        .monitors()
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The input switch takes the G80SD's DisplayPort input off this machine: the laptop
+/// alone shows it now, through HDMI, whose product code would name it `SAME031_…`. The
+/// agent, restarted in between, still names it as it did while both showed it, so the
+/// layout keeps its id, hence its profile.
+#[test]
+fn a_shared_panel_keeps_its_id_when_this_machines_input_goes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let laptop_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    let mut both = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    both.set_remote_screens(laptop_on_g80sd_hdmi(laptop_id));
+    both.rebuild_layout();
+    assert_eq!(monitor_ids(&both), [SHARED_DELL, G80SD_HERE]);
+    let shared_id = both.layout_id().unwrap();
+    assert!(
+        dir.join("config/panels.json").is_file(),
+        "the id is remembered on disk"
+    );
+    drop(both);
+
+    let mut there_only = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(false)),
+        persistence(dir),
+    );
+    there_only.set_remote_screens(laptop_on_g80sd_hdmi(laptop_id));
+    there_only.rebuild_layout();
+    assert_eq!(monitor_ids(&there_only), [SHARED_DELL, G80SD_HERE]);
+    assert_eq!(there_only.layout_id().unwrap(), shared_id);
+}
+
+/// Picture-by-picture: the user keeps the G80SD's inputs apart. The layout is rebuilt
+/// with a monitor per input, each with its zone, and stays so after a restart; merged
+/// again on demand.
+#[test]
+fn a_panels_inputs_kept_apart_make_a_monitor_each_until_merged_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let laptop_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let world_here = || {
+        let mut world = lbm_agent::world::SystemWorld::new(
+            lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+            persistence(dir),
+        );
+        world.set_remote_screens(laptop_on_g80sd_hdmi(laptop_id));
+        world.rebuild_layout();
+        world
+    };
+    let zones = |world: &lbm_agent::world::SystemWorld<_, _>| {
+        world.zones().unwrap().0.matches("<Zone ").count()
+    };
+
+    let mut world = world_here();
+    assert_eq!(monitor_ids(&world), [SHARED_DELL, G80SD_HERE]);
+    assert_eq!(zones(&world), 2);
+    assert_eq!(
+        world.separable_panels(),
+        [lbm_agent::api::SeparablePanel {
+            monitor: G80SD_HERE.into(),
+            separate: false
+        }]
+    );
+    let layout_id = world.layout_id().unwrap();
+    // Only a panel two machines show has inputs to keep apart.
+    assert!(world
+        .set_inputs_separate(&layout_id, SHARED_DELL, true)
+        .is_err());
+    assert!(world
+        .set_inputs_separate("another layout", G80SD_HERE, true)
+        .is_err());
+
+    let before = world.display_signature();
+    assert_eq!(
+        world.set_inputs_separate(&layout_id, G80SD_HERE, true),
+        Ok(true)
+    );
+    assert_ne!(world.display_signature(), before, "a rebuild follows");
+    world.rebuild_layout();
+    // The laptop's half is named by its source, which no input of this machine's
+    // gives: the name stays when this machine's input goes.
+    let hdmi_there = lbm_layout::remote::remote_source_id(laptop_id, "HDMI-1");
+    let half_there = world
+        .layout()
+        .unwrap()
+        .monitors()
+        .iter()
+        .find(|m| m.sources == [hdmi_there.clone()])
+        .expect("the laptop's input is a monitor of its own")
+        .id
+        .clone();
+    assert_eq!(half_there, hdmi_there);
+    let mut apart = [
+        SHARED_DELL.to_owned(),
+        G80SD_HERE.to_owned(),
+        half_there.clone(),
+    ];
+    apart.sort();
+    assert_eq!(monitor_ids(&world), apart);
+    assert_eq!(zones(&world), 3, "the laptop's half has its zone");
+    assert!(world.separable_panels().iter().all(|p| p.separate));
+    assert_eq!(world.separable_panels().len(), 2);
+    drop(world);
+
+    let mut world = world_here();
+    assert_eq!(monitor_ids(&world), apart, "kept apart across a restart");
+    let layout_id = world.layout_id().unwrap();
+    assert_eq!(
+        world.set_inputs_separate(&layout_id, &half_there, false),
+        Ok(true)
+    );
+    world.rebuild_layout();
+    assert_eq!(monitor_ids(&world), [SHARED_DELL, G80SD_HERE]);
+}
+
+/// The choice cannot be stored: refused, and nothing changes, neither what the state
+/// says nor the layout the next rebuild makes, which the window, reading what is
+/// stored, would never agree with.
+#[test]
+fn a_choice_that_cannot_be_stored_is_refused_and_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("config").join("panels.json")).unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    let layout_id = world.layout_id().unwrap();
+    let before = world.display_signature();
+
+    let refused = world.set_inputs_separate(&layout_id, G80SD_HERE, true);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        world.separable_panels(),
+        [lbm_agent::api::SeparablePanel {
+            monitor: G80SD_HERE.into(),
+            separate: false
+        }]
+    );
+    assert_eq!(world.display_signature(), before);
+}
+
+/// What a rebuild learnt of a shared panel, its id, could not be stored: it is stored at
+/// a later rebuild once the store takes it again, rather than lost, which a restart that
+/// only sees the panel through the laptop's input would pay for with another id
+/// (#849 review).
+#[test]
+fn a_learnt_id_that_could_not_be_stored_is_stored_at_a_later_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let panels = dir.join("config").join("panels.json");
+    std::fs::create_dir_all(&panels).unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    assert!(panels.is_dir(), "not stored");
+
+    std::fs::remove_dir(&panels).unwrap();
+    world.rebuild_layout();
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&panels).unwrap()).unwrap();
+    assert!(
+        stored
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|panel| panel["Id"] == G80SD_HERE),
+        "{stored}"
+    );
+}
+
+/// `SetInputsSeparate` over the API: the state offers the G80SD both machines show, the
+/// request keeps its inputs apart, the agent rebuilds on its own with a monitor per
+/// input and hands the engine the laptop's half as a zone of the laptop's.
+#[tokio::test]
+async fn keeping_a_panels_inputs_apart_gives_the_remotes_half_its_zone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut master = Master::start(
+        &tmp,
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+    )
+    .await;
+    let laptop_id = master.laptop_id();
+    let link = master.link_the_laptop().await;
+    // The panel is shared, not added: the layout id stays, the engine runs on. What
+    // says the merge is done is the revision.
+    let before = master.alone["LayoutRevision"].as_u64().unwrap();
+    link.sender()
+        .control(&lbm_net::wire::Control::Displays {
+            revision: 1,
+            displays: vec![laptop_screen("HDMI-1", Some(G80SD_HDMI.to_vec()), 0)],
+        })
+        .await
+        .unwrap();
+    let together = master
+        .frontend
+        .state(|s| {
+            s["LayoutRevision"].as_u64().unwrap() > before && s["SeparablePanels"].is_array()
+        })
+        .await;
+    let layout_id = together["LayoutId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        together["SeparablePanels"],
+        json!([{ "Monitor": G80SD_HERE, "Separate": false }]),
+        "{together}"
+    );
+    // The memory the layout is built with goes to the window, which builds the same
+    // layout and may not read the same configuration.
+    let remembered = |state: &serde_json::Value, member: &str| -> Vec<serde_json::Value> {
+        state["Panels"]
+            .as_object()
+            .into_iter()
+            .flat_map(|panels| panels.values())
+            .map(|panel| panel[member].clone())
+            .collect()
+    };
+    // Under its identity and the panel key of each of its inputs.
+    assert_eq!(
+        remembered(&together, "Id"),
+        [json!(G80SD_HERE), json!(G80SD_HERE), json!(G80SD_HERE)],
+        "{together}"
+    );
+    assert!(together["ConfigDir"]
+        .as_str()
+        .is_some_and(|dir| dir.ends_with("config")));
+    let on_the_laptop = |zones: &str| -> usize {
+        let mut layout = lbm_zones::ZonesLayout::from_xml(zones).unwrap();
+        layout.set_remote_enterable(true);
+        layout
+            .all_zones
+            .iter()
+            .filter(|id| layout.arena[**id].host.as_deref() == Some(laptop_id.as_str()))
+            .count()
+    };
+    assert_eq!(on_the_laptop(&last_load(&master.fake).0), 0);
+
+    let revision = together["LayoutRevision"].as_u64().unwrap();
+    let kept = master
+        .frontend
+        .ask(json!({
+            "Method": "SetInputsSeparate",
+            "LayoutId": layout_id,
+            "Monitor": G80SD_HERE,
+            "Separate": true,
+        }))
+        .await;
+    assert_eq!(kept["Result"], json!(true), "{kept}");
+    let apart = master
+        .frontend
+        .state(|s| s["LayoutRevision"].as_u64().unwrap() > revision)
+        .await;
+    assert_ne!(apart["LayoutId"].as_str().unwrap(), layout_id);
+    assert_eq!(
+        apart["SeparablePanels"].as_array().unwrap().len(),
+        2,
+        "{apart}"
+    );
+    assert!(
+        remembered(&apart, "KeepInputsSeparate").contains(&json!(true)),
+        "{apart}"
+    );
+    // Another layout, off until enabled: the user's Start runs it.
+    let handed = loads(&master.fake);
+    master.frontend.ask(json!({ "Method": "Start" })).await;
+    let (zones, _) = load_after(&master.fake, handed).await;
+    assert_eq!(on_the_laptop(&zones), 1, "{zones}");
+}

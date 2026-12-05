@@ -40,6 +40,7 @@ fn dell() -> LinuxMonitor {
             physical_width: 597.0,
             physical_height: 336.0,
             video_interface: Some("DisplayPort".to_owned()),
+            rejected_size_mm: None,
         }),
     }
 }
@@ -192,6 +193,7 @@ fn samsung_here() -> LinuxMonitor {
             physical_width: 698.0,
             physical_height: 393.0,
             video_interface: Some("HDMI".to_owned()),
+            rejected_size_mm: None,
         }),
         ..dell()
     }

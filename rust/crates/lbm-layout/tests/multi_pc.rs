@@ -24,6 +24,7 @@ fn edid(manufacturer: &str, product: &str, serial: &str, w: f64, h: f64) -> Linu
         physical_width: w,
         physical_height: h,
         video_interface: Some("DisplayPort".to_owned()),
+        rejected_size_mm: None,
     }
 }
 
@@ -682,4 +683,265 @@ fn a_panel_two_remotes_report_is_one_monitor_named_by_its_key() {
         ]
     );
     assert_eq!(layout.monitors().len(), 3);
+}
+
+/// A Samsung Odyssey G80SD gives each input its own product code (E035 on DisplayPort,
+/// E031 on HDMI) under one name and one serial string: this machine on its DisplayPort
+/// input, the laptop on its HDMI input, see one panel.
+fn g80sd_here() -> Layout {
+    let mut layout = Layout::new(design_options());
+    let mut edid = edid("SAM", "E035", "H1AK500000", 697.0, 392.0);
+    edid.model = Some("Odyssey G80SD".to_owned());
+    add_monitor(&mut layout, &output("DP-1", 0.0, 3840.0, 2160.0, edid));
+    layout
+}
+
+fn g80sd_there(name: &str) -> RemoteMonitor {
+    let mut display = remote(
+        "SAME031_H1AK500000",
+        "HDMI-1",
+        Some("SAME031_H1AK500000"),
+        0,
+        3840,
+        2160,
+    );
+    display.model_name = Some(name.to_owned());
+    display.panel_identity =
+        lbm_layout::model::panel_identity(Some("SAM"), Some(name), Some("H1AK500000"));
+    display
+}
+
+#[test]
+fn a_panel_seen_through_two_inputs_with_two_product_codes_is_one_monitor() {
+    let mut layout = g80sd_here();
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+
+    assert_eq!(layout.monitors().len(), 1);
+    let monitor = &layout.monitors()[0];
+    assert_eq!(monitor.panel_key.as_deref(), Some("SAME035_H1AK500000"));
+    assert_eq!(
+        monitor.sources,
+        [
+            "SAME035_H1AK500000".to_owned(),
+            remote_source_id(LAPTOP, "SAME031_H1AK500000")
+        ]
+    );
+}
+
+#[test]
+fn another_model_with_the_same_serial_string_is_another_monitor() {
+    let mut layout = g80sd_here();
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G70D")],
+    );
+
+    assert_eq!(layout.monitors().len(), 2);
+}
+
+#[test]
+fn the_panel_identity_needs_a_name_and_a_serial_string() {
+    assert_eq!(
+        lbm_layout::model::panel_identity(Some("SAM"), Some("Odyssey G80SD"), Some("H1AK500000"))
+            .as_deref(),
+        Some("SAM/13:Odyssey G80SD_H1AK500000")
+    );
+    assert_eq!(
+        lbm_layout::model::panel_identity(Some("SAM"), Some(""), Some("H1AK500000")),
+        None
+    );
+    assert_eq!(
+        lbm_layout::model::panel_identity(Some("SAM"), Some("Odyssey G80SD"), Some(" ")),
+        None
+    );
+    assert_eq!(
+        lbm_layout::model::panel_identity(None, Some("x"), Some("y")),
+        None
+    );
+}
+
+/// Two local monitors sharing one panel identity (two inputs of one panel plugged in
+/// here, `E035` and `E031`): the remote display goes to the one with its exact panel
+/// key, whichever comes first in the layout.
+#[test]
+fn the_exact_panel_key_wins_over_a_shared_panel_identity_in_either_order() {
+    for codes in [["E035", "E031"], ["E031", "E035"]] {
+        let mut layout = Layout::new(design_options());
+        for (i, code) in codes.iter().enumerate() {
+            let mut edid = edid("SAM", code, "H1AK500000", 697.0, 392.0);
+            edid.model = Some("Odyssey G80SD".to_owned());
+            let connector = format!("DP-{}", i + 1);
+            add_monitor(
+                &mut layout,
+                &output(&connector, 3840.0 * i as f64, 3840.0, 2160.0, edid),
+            );
+        }
+        assert_eq!(layout.monitors().len(), 2, "{codes:?}");
+
+        merge_remote(
+            &mut layout,
+            LAPTOP,
+            "laptop",
+            &[g80sd_there("Odyssey G80SD")],
+        );
+
+        let source = remote_source_id(LAPTOP, "SAME031_H1AK500000");
+        let holder = layout
+            .monitors()
+            .iter()
+            .find(|m| m.sources.contains(&source))
+            .unwrap();
+        assert_eq!(holder.id, "SAME031_H1AK500000", "{codes:?}");
+        assert_eq!(layout.monitors().len(), 2, "{codes:?}");
+    }
+}
+
+/// A local `E031` and a remote announcing two inputs of one panel, `E035` and `E031`,
+/// under one panel identity: the remote's `E031` joins the local `E031` whichever the
+/// remote lists first, and its `E035` becomes a monitor of its own.
+#[test]
+fn the_exact_panel_keys_of_a_remotes_whole_batch_win_in_either_order() {
+    let there_e035 = {
+        let mut d = g80sd_there("Odyssey G80SD");
+        d.id = "SAME035_H1AK500000".to_owned();
+        d.panel_key = Some("SAME035_H1AK500000".to_owned());
+        d.pnp_code = Some("SAME035".to_owned());
+        d
+    };
+    let there_e031 = g80sd_there("Odyssey G80SD");
+    for batch in [
+        [there_e035.clone(), there_e031.clone()],
+        [there_e031.clone(), there_e035.clone()],
+    ] {
+        let mut layout = Layout::new(design_options());
+        let mut edid = edid("SAM", "E031", "H1AK500000", 697.0, 392.0);
+        edid.model = Some("Odyssey G80SD".to_owned());
+        add_monitor(&mut layout, &output("HDMI-1", 0.0, 3840.0, 2160.0, edid));
+
+        merge_remote(&mut layout, LAPTOP, "laptop", &batch);
+
+        let order: Vec<_> = batch.iter().map(|d| d.id.clone()).collect();
+        let local = layout.monitor("SAME031_H1AK500000").unwrap();
+        assert_eq!(
+            local.sources,
+            [
+                "SAME031_H1AK500000".to_owned(),
+                remote_source_id(LAPTOP, "SAME031_H1AK500000")
+            ],
+            "{order:?}"
+        );
+        assert_eq!(layout.monitors().len(), 2, "{order:?}");
+        assert!(
+            layout
+                .monitors()
+                .iter()
+                .any(|m| m.sources == [remote_source_id(LAPTOP, "SAME035_H1AK500000")]),
+            "{order:?}"
+        );
+    }
+}
+
+#[test]
+fn the_panel_identity_keeps_the_name_and_the_serial_apart() {
+    let identity =
+        |name, serial| lbm_layout::model::panel_identity(Some("SAM"), Some(name), Some(serial));
+    assert_ne!(identity("LCD_27", "A1"), identity("LCD", "27_A1"));
+}
+
+/// The G80SD's DisplayPort input as a remote reports it.
+fn g80sd_displayport_there() -> RemoteMonitor {
+    let mut display = remote(
+        "SAME035_H1AK500000",
+        "DP-1",
+        Some("SAME035_H1AK500000"),
+        3840,
+        3840,
+        2160,
+    );
+    display.model_name = Some("Odyssey G80SD".to_owned());
+    display.panel_identity =
+        lbm_layout::model::panel_identity(Some("SAM"), Some("Odyssey G80SD"), Some("H1AK500000"));
+    display
+}
+
+/// Who holds each source of `layout`, sorted.
+fn holders(layout: &Layout) -> Vec<(String, Vec<String>)> {
+    let mut holders: Vec<(String, Vec<String>)> = layout
+        .monitors()
+        .iter()
+        .map(|m| (m.id.clone(), m.sources.clone()))
+        .collect();
+    holders.sort();
+    holders
+}
+
+/// Two units of one model with one placeholder serial string here, the remote on an
+/// input of either with another product code: nothing tells which, so the remote's
+/// display gets a monitor of its own rather than a source on the wrong screen.
+#[test]
+fn a_panel_identity_shared_by_two_local_monitors_attaches_to_neither() {
+    let mut layout = Layout::new(design_options());
+    for (i, connector) in ["DP-1", "DP-2"].iter().enumerate() {
+        let mut edid = edid("SAM", "E035", "H1AK500000", 697.0, 392.0);
+        edid.model = Some("Odyssey G80SD".to_owned());
+        add_monitor(
+            &mut layout,
+            &output(connector, 3840.0 * i as f64, 3840.0, 2160.0, edid),
+        );
+    }
+
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+
+    assert_eq!(layout.monitors().len(), 3);
+    let source = remote_source_id(LAPTOP, "SAME031_H1AK500000");
+    let holder = layout
+        .monitors()
+        .iter()
+        .find(|m| m.sources.contains(&source))
+        .unwrap();
+    assert_eq!(holder.sources, [source]);
+}
+
+/// A remote merged again gets what a first merge of its new batch would give: its
+/// HDMI display took the panel by identity while alone, and gives it back to its
+/// DisplayPort display of exact key when that one comes.
+#[test]
+fn merging_a_remote_again_reconsiders_what_its_displays_took_by_identity() {
+    let mut layout = g80sd_here();
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    assert_eq!(layout.monitors().len(), 1);
+
+    let both = [g80sd_there("Odyssey G80SD"), g80sd_displayport_there()];
+    merge_remote(&mut layout, LAPTOP, "laptop", &both);
+
+    let mut fresh = g80sd_here();
+    merge_remote(&mut fresh, LAPTOP, "laptop", &both);
+    assert_eq!(holders(&layout), holders(&fresh));
+    let local = layout.monitor("SAME035_H1AK500000").unwrap();
+    assert_eq!(
+        local.sources,
+        [
+            "SAME035_H1AK500000".to_owned(),
+            remote_source_id(LAPTOP, "SAME035_H1AK500000")
+        ]
+    );
+    let active = local.active_source.as_ref().unwrap();
+    assert!(local.sources.contains(active), "{active}");
 }

@@ -456,6 +456,7 @@ mod tests {
                         physical_width: 600.0,
                         physical_height: 340.0,
                         video_interface: None,
+                        rejected_size_mm: None,
                     }),
                 },
             );

@@ -49,10 +49,13 @@ pub struct LinuxEdid {
     pub serial_number: Option<String>,
     /// The 0xFC descriptor string, empty when absent.
     pub model: Option<String>,
-    /// First detailed timing's image size, in mm. Never rotated.
+    /// The image size in mm (`lbm_display::edid::Edid::image_size_mm`). Never rotated.
     pub physical_width: f64,
     pub physical_height: f64,
     pub video_interface: Option<String>,
+    /// The first detailed timing's size when it was rejected for the basic block's
+    /// (`lbm_display::edid::Edid::rejected_size_mm`): [`MonitorModel::obsolete_size`].
+    pub rejected_size_mm: Option<(f64, f64)>,
 }
 
 impl LinuxEdid {
@@ -77,6 +80,15 @@ impl LinuxEdid {
             self.product_code.as_deref(),
             self.serial_number.as_deref(),
             self.serial.as_deref(),
+        )
+    }
+
+    /// The panel's other identity: [`crate::model::panel_identity`].
+    pub fn panel_identity(&self) -> Option<String> {
+        crate::model::panel_identity(
+            self.manufacturer_code.as_deref(),
+            self.model.as_deref(),
+            self.serial_number.as_deref(),
         )
     }
 }
@@ -143,6 +155,7 @@ pub fn add_monitor(layout: &mut Layout, monitor: &LinuxMonitor) {
             if let Some(m) = manufacturer {
                 model.logo = Some(format!("icon/Pnp/{m}?icon/Pnp/LBM"));
             }
+            model.obsolete_size = edid.and_then(|e| e.rejected_size_mm);
             model
         })
         .clone();
@@ -150,6 +163,7 @@ pub fn add_monitor(layout: &mut Layout, monitor: &LinuxMonitor) {
     let mut physical_monitor = Monitor::new(monitor_id.clone(), &model);
     physical_monitor.device_id = Some(connector.to_owned());
     physical_monitor.panel_key = edid.and_then(LinuxEdid::panel_key);
+    physical_monitor.panel_identity = edid.and_then(LinuxEdid::panel_identity);
     physical_monitor.serial_number = Some(
         edid.and_then(LinuxEdid::monitor_serial)
             .unwrap_or(UNKNOWN_SERIAL)

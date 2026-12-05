@@ -25,9 +25,23 @@ pub struct MonitorModel {
     /// `saved`: it only tells the next save not to mark this size intrinsic unless the
     /// user has changed it since.
     pub unresolved_stored_size: Option<(f64, f64)>,
+    /// The size the EDID's first detailed timing gives and the detection rejected for
+    /// the basic block's (`lbm_display::edid::Edid::image_size_mm`), never rotated;
+    /// `None` when it was kept. Earlier versions took it, and saved it with the model:
+    /// a stored size equal to it either way round is that detection, not the user's,
+    /// and gives way to the current one ([`MonitorModel::is_obsolete_size`]). Not
+    /// persisted.
+    pub obsolete_size: Option<(f64, f64)>,
 }
 
 impl MonitorModel {
+    /// Whether `width` x `height` is [`MonitorModel::obsolete_size`], either way round,
+    /// within half a millimetre (the timing's sizes are whole millimetres).
+    pub fn is_obsolete_size(&self, width: f64, height: f64) -> bool {
+        self.obsolete_size
+            .is_some_and(|obsolete| same_size_either_way(obsolete, (width, height)))
+    }
+
     pub fn new(pnp_code: impl Into<String>) -> Self {
         Self {
             pnp_code: pnp_code.into(),
@@ -36,6 +50,7 @@ impl MonitorModel {
             physical_size: MmSize::default(),
             detected_size: None,
             unresolved_stored_size: None,
+            obsolete_size: None,
         }
     }
 }
@@ -77,6 +92,12 @@ pub struct Monitor {
     ///
     /// [`panel_key`]: super::panel_key
     pub panel_key: Option<String>,
+    /// What else recognises the panel through another of its inputs
+    /// ([`panel_identity`]): set by detection from the EDID, `None` without both a
+    /// monitor name and a serial string. Never persisted either.
+    ///
+    /// [`panel_identity`]: super::panel_identity
+    pub panel_identity: Option<String>,
 }
 
 impl Monitor {
@@ -99,6 +120,7 @@ impl Monitor {
             location: Point::new(0.0, 0.0),
             border_resistance: BorderResistance::default(),
             panel_key: None,
+            panel_identity: None,
         }
     }
 
@@ -138,4 +160,39 @@ pub fn panel_key(
         "{manufacturer}{}_{serial}",
         product_code.unwrap_or("")
     ))
+}
+
+/// A second identity of a panel, for the monitors that give each of their inputs its
+/// own EDID product code: the manufacturer, the monitor name descriptor and the serial
+/// string. A Samsung Odyssey G80SD says `SAM E035` on DisplayPort and `SAM E031` on
+/// HDMI, with the same name `Odyssey G80SD` and the same serial `H1AK500000`: two
+/// machines plugged into those two inputs see one panel under two [`panel_key`]s.
+///
+/// The name stands in for the product code rather than nothing: nothing makes a serial
+/// string unique across a manufacturer's models (`H1AK500000` looks like a placeholder),
+/// so the manufacturer and the serial alone could take a Samsung on one machine and
+/// another Samsung model on the other for one panel. `None` without a name or without
+/// a serial string: the binary serial is no help here, it differs between the inputs (0 and `01000E00` on that G80SD).
+///
+/// The name's length goes before it: both descriptors may hold any printable
+/// character, `_` among them, and `LCD_27` with `A1` must not read as `LCD` with
+/// `27_A1`.
+///
+/// It never names a monitor: [`panel_key`] does, as Linux's own ids do. Two displays
+/// are one panel when either key matches (`crate::remote`).
+pub fn panel_identity(
+    manufacturer_code: Option<&str>,
+    model_name: Option<&str>,
+    serial_number: Option<&str>,
+) -> Option<String> {
+    let manufacturer = manufacturer_code.filter(|s| !s.is_empty())?;
+    let name = model_name.map(str::trim).filter(|s| !s.is_empty())?;
+    let serial = serial_number.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{manufacturer}/{}:{name}_{serial}", name.len()))
+}
+
+/// Two sizes in mm are the same one, either way round, within half a millimetre.
+pub fn same_size_either_way(a: (f64, f64), b: (f64, f64)) -> bool {
+    let close = |x: f64, y: f64| (x - y).abs() < 0.5;
+    (close(a.0, b.0) && close(a.1, b.1)) || (close(a.0, b.1) && close(a.1, b.0))
 }

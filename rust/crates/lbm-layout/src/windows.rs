@@ -18,7 +18,8 @@ use std::cmp::Ordering;
 
 use crate::geo::{Point, Rect, Size, Vector};
 use crate::model::{
-    DisplaySize, DisplaySource, DpiAwareness, Layout, Monitor, MonitorModel, PhysicalSource, Ratio,
+    same_size_either_way, DisplaySize, DisplaySource, DpiAwareness, Layout, Monitor, MonitorModel,
+    PhysicalSource, Ratio,
 };
 
 /// One monitor as the Windows enumeration leaves it: C#'s `MonitorDevice`,
@@ -66,9 +67,12 @@ pub struct WindowsEdid {
     pub serial_number: Option<String>,
     /// `None` for an analog input.
     pub video_interface: Option<String>,
-    /// First detailed timing's image size, in mm. Never rotated.
+    /// The image size in mm (`lbm_display::edid::Edid::image_size_mm`). Never rotated.
     pub physical_width: f64,
     pub physical_height: f64,
+    /// The first detailed timing's size when it was rejected for the basic block's
+    /// (`lbm_display::edid::Edid::rejected_size_mm`): [`MonitorModel::obsolete_size`].
+    pub rejected_size_mm: Option<(f64, f64)>,
 }
 
 impl WindowsEdid {
@@ -80,6 +84,15 @@ impl WindowsEdid {
             self.product_code.as_deref(),
             self.serial_number.as_deref(),
             self.serial.as_deref(),
+        )
+    }
+
+    /// The panel's other identity: [`crate::model::panel_identity`].
+    pub fn panel_identity(&self) -> Option<String> {
+        crate::model::panel_identity(
+            self.manufacturer_code.as_deref(),
+            self.model.as_deref(),
+            self.serial_number.as_deref(),
         )
     }
 }
@@ -190,6 +203,10 @@ pub fn infer_orientation(mode: &WindowsDisplayMode, edid: Option<&WindowsEdid>) 
 /// square placeholder of a display without EDID) gives way to the EDID size,
 /// then to resolution over DPI, then is taken anyway. A monitor without a
 /// current mode gets its EDID size, or nothing.
+///
+/// Not C#'s on one point: a GDI size that repeats the EDID timing the detection
+/// rejected ([`WindowsEdid::rejected_size_mm`]) is that same error, Windows having
+/// read the same timing, and gives way like a placeholder.
 pub fn physical_size_in_mm(monitor: &WindowsMonitor) -> (f64, f64) {
     let edid = monitor
         .edid
@@ -215,11 +232,18 @@ pub fn physical_size_in_mm(monitor: &WindowsMonitor) -> (f64, f64) {
         };
 
         let (gdi_w, gdi_h) = (caps.size.width(), caps.size.height());
-        if is_aspect_consistent(gdi_w, gdi_h, ref_w, ref_h) {
-            return (gdi_w, gdi_h);
-        }
-        if is_aspect_consistent(gdi_h, gdi_w, ref_w, ref_h) {
-            return (gdi_h, gdi_w);
+        let rejected = monitor
+            .edid
+            .as_ref()
+            .and_then(|e| e.rejected_size_mm)
+            .is_some_and(|r| same_size_either_way(r, (gdi_w, gdi_h)));
+        if !rejected {
+            if is_aspect_consistent(gdi_w, gdi_h, ref_w, ref_h) {
+                return (gdi_w, gdi_h);
+            }
+            if is_aspect_consistent(gdi_h, gdi_w, ref_w, ref_h) {
+                return (gdi_h, gdi_w);
+            }
         }
 
         if let Some(e) = edid {
@@ -353,6 +377,7 @@ pub fn create_monitor_model(monitor: &WindowsMonitor, pnp_code: &str) -> Monitor
 
     set_pnp_device_name(&mut model, monitor);
     model.logo = Some(brand_logo(monitor));
+    model.obsolete_size = monitor.edid.as_ref().and_then(|e| e.rejected_size_mm);
     model
 }
 
@@ -399,6 +424,7 @@ pub fn create_physical_monitor(
     let mut physical = Monitor::new(id, model);
     physical.device_id = Some(monitor.id.clone());
     physical.panel_key = monitor.edid.as_ref().and_then(WindowsEdid::panel_key);
+    physical.panel_identity = monitor.edid.as_ref().and_then(WindowsEdid::panel_identity);
     physical.serial_number = Some(
         monitor
             .edid

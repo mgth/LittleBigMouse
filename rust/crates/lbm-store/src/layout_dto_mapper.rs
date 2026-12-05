@@ -146,7 +146,13 @@ pub fn apply_layout(
         layout.set_unresolved_stored_size(model, None);
     }
     for (id, model) in &monitors {
-        if let Some(dto) = models.get(model) {
+        // A half of a panel kept apart that has no model of its own stored yet (it was
+        // just split) starts from the whole panel's calibration, not from the detection:
+        // its own edits are stored under its own code from then on (#849 review).
+        let dto = models
+            .get(model)
+            .or_else(|| models.get(lbm_layout::model::panel_model_code(model)));
+        if let Some(dto) = dto {
             apply_model(layout, model, dto);
         }
         if let Some(dto) = stored.and_then(|l| l.monitors.get(id)) {
@@ -638,9 +644,11 @@ pub fn to_model_dto(model: &MonitorModel) -> ModelDto {
         // migration is still undecided and that the user has not changed: it stays
         // unmarked, so the next detection that can decide still migrates it.
         intrinsic_size: (!is_unresolved(model)).then_some(true),
-        // Whatever this size is, it is not an unchecked EDID timing's. Said only of a
-        // model whose detection rejects one, the only one it matters for.
-        edid_timing_checked: model.obsolete_size.is_some().then_some(true),
+        // Whatever this size is, it is not an unchecked EDID timing's. Said of every
+        // model, not only of one whose detection rejects a timing now: a panel's model
+        // is loaded through each of its inputs (docs/multi-pc.md, "Panel memory"), and
+        // another input may reject the very size saved through this one (#849 review).
+        edid_timing_checked: Some(true),
         ..Default::default()
     }
 }

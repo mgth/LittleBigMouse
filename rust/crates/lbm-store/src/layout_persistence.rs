@@ -177,9 +177,17 @@ impl<S: LayoutStore, P: PersistencePlatform> LayoutPersistence<S, P> {
     /// a first run, placed from the system configuration, nothing saved.
     fn read_store(&self, layout: &Layout) -> LayoutStoreData {
         let mut pnp_codes: Vec<&str> = Vec::new();
-        for monitor in layout.monitors() {
-            if !pnp_codes.contains(&monitor.model.as_str()) {
-                pnp_codes.push(&monitor.model);
+        // A half of a panel kept apart asks for the whole panel's model too: it starts
+        // from that calibration until it has one of its own (`mapper::apply_layout`).
+        let codes = layout.monitors().iter().flat_map(|monitor| {
+            [
+                monitor.model.as_str(),
+                lbm_layout::model::panel_model_code(&monitor.model),
+            ]
+        });
+        for code in codes {
+            if !pnp_codes.contains(&code) {
+                pnp_codes.push(code);
             }
         }
         self.store

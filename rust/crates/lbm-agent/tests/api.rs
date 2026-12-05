@@ -4034,6 +4034,38 @@ fn a_choice_that_cannot_be_stored_is_refused_and_changes_nothing() {
     assert_eq!(world.display_signature(), before);
 }
 
+/// What a rebuild learnt of a shared panel, its id, could not be stored: it is stored at
+/// a later rebuild once the store takes it again, rather than lost, which a restart that
+/// only sees the panel through the laptop's input would pay for with another id
+/// (#849 review).
+#[test]
+fn a_learnt_id_that_could_not_be_stored_is_stored_at_a_later_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let panels = dir.join("config").join("panels.json");
+    std::fs::create_dir_all(&panels).unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    assert!(panels.is_dir(), "not stored");
+
+    std::fs::remove_dir(&panels).unwrap();
+    world.rebuild_layout();
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&panels).unwrap()).unwrap();
+    assert!(
+        stored
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|panel| panel["Id"] == G80SD_HERE),
+        "{stored}"
+    );
+}
+
 /// `SetInputsSeparate` over the API: the state offers the G80SD both machines show, the
 /// request keeps its inputs apart, the agent rebuilds on its own with a monitor per
 /// input and hands the engine the laptop's half as a zone of the laptop's.
@@ -4079,11 +4111,15 @@ async fn keeping_a_panels_inputs_apart_gives_the_remotes_half_its_zone() {
             .map(|panel| panel[member].clone())
             .collect()
     };
+    // Under its identity and the panel key of each of its inputs.
     assert_eq!(
         remembered(&together, "Id"),
-        [json!(G80SD_HERE)],
+        [json!(G80SD_HERE), json!(G80SD_HERE), json!(G80SD_HERE)],
         "{together}"
     );
+    assert!(together["ConfigDir"]
+        .as_str()
+        .is_some_and(|dir| dir.ends_with("config")));
     let on_the_laptop = |zones: &str| -> usize {
         let mut layout = lbm_zones::ZonesLayout::from_xml(zones).unwrap();
         layout.set_remote_enterable(true);

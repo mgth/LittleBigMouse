@@ -261,13 +261,24 @@ pub fn populate<E>(
     populate_merged(layout, monitors, |_| {}, load)
 }
 
+/// This machine's outputs as a backend reported them, `None` when none answered or
+/// the one that did failed: then the fallback output stands for this machine's screens,
+/// which are not known rather than absent, whatever the remotes show. What the agent
+/// and the window both hand [`populate_merged`], so that they build the same layout.
+pub fn reported_or_fallback(reported: Option<Vec<LinuxMonitor>>) -> Vec<LinuxMonitor> {
+    reported.unwrap_or_else(|| vec![LinuxMonitor::fallback()])
+}
+
 /// [`populate`] with the remotes merged by `merge` once this machine's outputs are
 /// mapped, before the id (multi-PC, [`crate::remote::merge_remote`]).
 ///
-/// The fallback output only when there is no monitor at all once the remotes are
+/// The fallback output only when no source is on a desktop once the remotes are
 /// merged: a master whose only output is a panel shared with a remote, its input
 /// switched to the remote, still has that panel through the remote. A made-up local
-/// monitor would change the layout id, and with it the profile, at every switch.
+/// monitor would change the layout id, and with it the profile, at every switch. A
+/// remote whose displays are all detached shows nothing either, and the fallback
+/// output then gives the layout its one zone, as without remotes. `monitors` is a
+/// backend's report ([`reported_or_fallback`]).
 pub fn populate_merged<E>(
     layout: &mut Layout,
     monitors: &[LinuxMonitor],
@@ -278,7 +289,10 @@ pub fn populate_merged<E>(
         add_monitor(layout, monitor);
     }
     merge(layout);
-    if layout.monitors().is_empty() {
+    // A panel kept apart is calibrated per input even while no remote is merged (the
+    // other machine away, the panel still in picture-by-picture).
+    layout.split_models_of_separate_inputs();
+    if !layout.sources().any(|s| s.source.attached_to_desktop) {
         add_monitor(layout, &LinuxMonitor::fallback());
     }
     layout.id = layout.compute_id();

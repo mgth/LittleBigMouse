@@ -428,6 +428,10 @@ impl<W: AgentWorld> Agent<W> {
                 .world
                 .known_panels()
                 .map(|memory| lbm_store::panel_memory::to_dtos(&memory, Default::default())),
+            config_dir: self
+                .world
+                .config_dir()
+                .map(|dir| dir.to_string_lossy().into_owned()),
             driven_machine: self.driven_machine.clone(),
             injection_blocked: self.injection_blocked.clone(),
             driven_by: self.driven_by.clone(),

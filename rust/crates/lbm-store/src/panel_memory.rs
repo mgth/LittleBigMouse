@@ -28,6 +28,7 @@ pub fn from_dtos(panels: impl IntoIterator<Item = (String, PanelDto)>) -> PanelM
                 id: dto.id.filter(|id| !id.is_empty()),
                 model: dto.model.filter(|model| !model.is_empty()),
                 keep_inputs_separate: dto.keep_inputs_separate.unwrap_or(false),
+                inputs: dto.inputs.unwrap_or_default(),
             };
             (key, settings)
         })
@@ -51,6 +52,7 @@ pub fn to_dtos(
             dto.id = settings.id.clone();
             dto.model = settings.model.clone();
             dto.keep_inputs_separate = settings.keep_inputs_separate.then_some(true);
+            dto.inputs = (!settings.inputs.is_empty()).then(|| settings.inputs.clone());
             (key.clone(), dto)
         })
         .collect();
@@ -68,8 +70,10 @@ pub fn to_dtos(
     panels
 }
 
-/// Stores `memory` in place of what the store holds ([`to_dtos`]).
+/// Stores `memory` in place of what the store holds ([`to_dtos`]). Nothing is written
+/// when what the store holds cannot be read: the records `memory` does not know of
+/// would be lost with it.
 pub fn write<S: LayoutStore>(store: &S, memory: &PanelMemory) -> io::Result<()> {
-    let stored = store.read_panels().unwrap_or_default();
+    let stored = store.read_panels()?;
     store.write_panels(&to_dtos(memory, stored))
 }

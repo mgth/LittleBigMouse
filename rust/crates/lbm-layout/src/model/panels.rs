@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use super::{Layout, Monitor, MonitorModel};
 
-/// What is remembered of one panel.
+/// What is remembered of one panel, under one of its keys ([`PanelMemory`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSettings {
     /// The id of the monitor the panel was last seen as while two machines showed it
@@ -28,47 +28,56 @@ pub struct PanelSettings {
     /// picture-by-picture, where the panel shows both machines side by side and each
     /// half needs its own place and zone. Neither identity nor panel key merges them.
     pub keep_inputs_separate: bool,
+    /// With [`Self::keep_inputs_separate`]: the panel keys of all the panel's inputs
+    /// when the choice was made, this one among them. Merging them again clears every
+    /// one of them, whichever inputs are seen then.
+    pub inputs: Vec<String>,
 }
 
 impl PanelSettings {
     /// Nothing worth storing.
     pub fn is_empty(&self) -> bool {
-        self.id.is_none() && self.model.is_none() && !self.keep_inputs_separate
+        self.id.is_none()
+            && self.model.is_none()
+            && !self.keep_inputs_separate
+            && self.inputs.is_empty()
     }
 }
 
-/// The remembered panels, by [`panel_memory_key`] for the ids and models, by any of
-/// a panel's keys for [`PanelSettings::keep_inputs_separate`] ([`with_inputs_separate`]).
+/// The remembered panels, by key.
+///
+/// The id and model under every [`super::panel_key`] and [`super::panel_identity`] of
+/// the panel's inputs that no other monitor has ([`Layout::remember_panel_ids`]): a
+/// remote's input is recognised by its own key, whichever of them it gives (a binary
+/// serial only, a model name only on one input), and the key two monitors share
+/// remembers nothing.
+///
+/// [`PanelSettings::keep_inputs_separate`] under the panel keys of the inputs alone
+/// ([`with_inputs_separate`]): an identity can be shared by two units of one model
+/// through a placeholder serial, and a choice stored under it would split a twin
+/// connected later. The keys of the inputs are all known when the choice is made: the
+/// panel is then one monitor with a source per machine.
 pub type PanelMemory = BTreeMap<String, PanelSettings>;
 
-/// The key a panel's id and model are remembered by: its [`super::panel_identity`],
-/// the same through every input, else its [`super::panel_key`] (a monitor whose inputs
-/// share one EDID has no other way to be recognised, and needs none). `None` for a
-/// panel neither recognises: it is never merged with anything either.
-pub fn panel_memory_key<'a>(identity: Option<&'a str>, key: Option<&'a str>) -> Option<&'a str> {
-    identity.or(key)
+/// Whether the input of this panel key is kept apart from the panel's other inputs.
+pub fn keeps_inputs_separate(memory: &PanelMemory, key: Option<&str>) -> bool {
+    key.and_then(|key| memory.get(key))
+        .is_some_and(|s| s.keep_inputs_separate)
 }
 
-/// Whether the panel of this identity and panel key has its inputs kept apart: the
-/// choice may be stored under either ([`with_inputs_separate`]).
-pub fn keeps_inputs_separate(
-    memory: &PanelMemory,
-    identity: Option<&str>,
-    key: Option<&str>,
-) -> bool {
-    [identity, key]
-        .into_iter()
-        .flatten()
-        .any(|k| memory.get(k).is_some_and(|s| s.keep_inputs_separate))
-}
-
-/// Sets [`PanelSettings::keep_inputs_separate`] under `key` alone; whether it changed.
-/// An entry left with nothing to say is dropped. The choice of a monitor, which knows
-/// which keys to set, is [`with_inputs_separate`].
+/// Sets [`PanelSettings::keep_inputs_separate`] under `key` alone, with `key` as its
+/// only input; whether it changed. An entry left with nothing to say is dropped. The
+/// choice of a monitor, which knows the keys of all its inputs, is
+/// [`with_inputs_separate`].
 pub fn set_keep_inputs_separate(memory: &mut PanelMemory, key: &str, separate: bool) -> bool {
     let entry = memory.entry(key.to_owned()).or_default();
     let changed = entry.keep_inputs_separate != separate;
     entry.keep_inputs_separate = separate;
+    entry.inputs = if separate {
+        vec![key.to_owned()]
+    } else {
+        Vec::new()
+    };
     if entry.is_empty() {
         memory.remove(key);
     }
@@ -77,15 +86,13 @@ pub fn set_keep_inputs_separate(memory: &mut PanelMemory, key: &str, separate: b
 
 /// `memory` with the inputs of `monitor`'s panel kept apart, or merged again.
 ///
-/// Kept apart under the monitor's panel key, which only its own inputs carry when they
-/// share one EDID, and under its identity too when no other monitor of `layout` has
-/// it: the identity is what recognises the input of another product code (the G80SD's
-/// HDMI next to its DisplayPort), but two units of one model can share it through a
-/// placeholder serial, and the choice made for one must not split the other.
+/// Kept apart under the panel key of each of its inputs ([`Layout::input_keys`]), each
+/// recording all of them: a panel two machines show is one monitor with a source per
+/// machine when the choice is made, and every input it has is there to be read.
 ///
-/// Merged again under every key of the monitor, and of every other half of the same
-/// panel: those of its panel key, those of its identity when the choice is stored
-/// under it. Either half undoes the split, whichever key it was stored under.
+/// Merged again under those keys, and under every key any of them recorded: either
+/// half undoes the split, whichever halves are seen then. A choice stored under one of
+/// the identities by an earlier build is cleared too.
 pub fn with_inputs_separate(
     memory: &PanelMemory,
     layout: &Layout,
@@ -93,40 +100,28 @@ pub fn with_inputs_separate(
     separate: bool,
 ) -> PanelMemory {
     let mut memory = memory.clone();
-    let identity = monitor.panel_identity.as_deref();
-    let key = monitor.panel_key.as_deref();
+    let keys = layout.input_keys(monitor);
     if separate {
-        let identity_unique = identity.is_some_and(|identity| {
-            !layout
-                .monitors()
-                .iter()
-                .any(|m| m.id != monitor.id && m.panel_identity.as_deref() == Some(identity))
-        });
-        let keys = [key, identity.filter(|_| identity_unique)];
-        for k in keys.into_iter().flatten() {
-            memory.entry(k.to_owned()).or_default().keep_inputs_separate = true;
+        for key in &keys {
+            let entry = memory.entry(key.clone()).or_default();
+            entry.keep_inputs_separate = true;
+            entry.inputs = keys.clone();
         }
         return memory;
     }
-    let by_identity =
-        identity.is_some_and(|i| memory.get(i).is_some_and(|s| s.keep_inputs_separate));
-    let mut keys: Vec<&str> = Vec::new();
-    for m in layout.monitors() {
-        let half = m.id == monitor.id
-            || (key.is_some() && m.panel_key.as_deref() == key)
-            || (by_identity && m.panel_identity.as_deref() == identity);
-        if half {
-            keys.extend(m.panel_identity.as_deref());
-            keys.extend(m.panel_key.as_deref());
+    let mut all = keys.clone();
+    for key in &keys {
+        if let Some(settings) = memory.get(key) {
+            all.extend(settings.inputs.iter().cloned());
         }
     }
-    keys.extend(identity);
-    keys.extend(key);
-    for k in keys {
-        if let Some(entry) = memory.get_mut(k) {
+    all.extend(layout.input_identities(monitor));
+    for key in all {
+        if let Some(entry) = memory.get_mut(&key) {
             entry.keep_inputs_separate = false;
+            entry.inputs.clear();
             if entry.is_empty() {
-                memory.remove(k);
+                memory.remove(&key);
             }
         }
     }
@@ -153,26 +148,59 @@ pub fn panel_model_code(model: &str) -> &str {
         .map_or(model, |(panel, _)| panel)
 }
 
-impl Monitor {
-    /// [`panel_memory_key`] of this monitor.
-    pub fn panel_memory_key(&self) -> Option<&str> {
-        panel_memory_key(self.panel_identity.as_deref(), self.panel_key.as_deref())
-    }
-}
-
 impl Layout {
-    /// What is remembered of the panel known by `key` ([`panel_memory_key`]).
+    /// What is remembered under `key`, a panel key or identity.
     pub fn panel_settings(&self, key: Option<&str>) -> Option<&PanelSettings> {
         self.panels.get(key?)
     }
 
-    /// Whether the user wants the inputs of `monitor`'s panel kept apart.
-    pub fn keeps_inputs_separate(&self, monitor: &Monitor) -> bool {
-        keeps_inputs_separate(
-            &self.panels,
-            monitor.panel_identity.as_deref(),
-            monitor.panel_key.as_deref(),
+    /// The panel keys of the monitor's inputs: its own and its sources' (a remote's
+    /// input may give another), sorted, each once.
+    pub fn input_keys(&self, monitor: &Monitor) -> Vec<String> {
+        self.input_values(
+            monitor,
+            |m| m.panel_key.as_deref(),
+            |s| s.panel_key.as_deref(),
         )
+    }
+
+    /// The panel identities of the monitor's inputs, as [`Self::input_keys`].
+    pub fn input_identities(&self, monitor: &Monitor) -> Vec<String> {
+        self.input_values(
+            monitor,
+            |m| m.panel_identity.as_deref(),
+            |s| s.panel_identity.as_deref(),
+        )
+    }
+
+    fn input_values(
+        &self,
+        monitor: &Monitor,
+        own: impl Fn(&Monitor) -> Option<&str>,
+        of_source: impl Fn(&super::DisplaySource) -> Option<&str>,
+    ) -> Vec<String> {
+        let mut values: Vec<String> = own(monitor)
+            .into_iter()
+            .chain(
+                monitor
+                    .sources
+                    .iter()
+                    .filter_map(|id| self.source(id))
+                    .filter_map(|s| of_source(&s.source)),
+            )
+            .map(str::to_owned)
+            .collect();
+        values.sort();
+        values.dedup();
+        values
+    }
+
+    /// Whether the user wants the inputs of `monitor`'s panel kept apart: any of its
+    /// inputs is.
+    pub fn keeps_inputs_separate(&self, monitor: &Monitor) -> bool {
+        self.input_keys(monitor)
+            .iter()
+            .any(|key| keeps_inputs_separate(&self.panels, Some(key)))
     }
 
     /// [`set_keep_inputs_separate`] of the layout's memory.
@@ -180,26 +208,32 @@ impl Layout {
         set_keep_inputs_separate(&mut self.panels, key, separate)
     }
 
-    /// Remembers the id and model of every panel two machines show now: a monitor
-    /// whose sources are on more than one machine, recognised by a [`panel_memory_key`]
-    /// no other monitor of the layout has (two units of one model may share a
-    /// placeholder serial, and an id remembered for both would be the wrong one for one
-    /// of them). Whether anything changed, which is then worth storing.
+    /// Remembers the id and model of every panel two machines show now (a monitor
+    /// whose sources are on more than one machine), under each of its inputs' panel
+    /// keys and identities that no other monitor of the layout has: two units of one
+    /// model may share a placeholder serial, and an id remembered for both would be the
+    /// wrong one for one of them. Whether anything changed, which is then worth storing.
     pub fn remember_panel_ids(&mut self) -> bool {
+        let keys_of = |m: &Monitor| {
+            let mut keys = self.input_keys(m);
+            keys.extend(self.input_identities(m));
+            keys
+        };
+        let all: Vec<Vec<String>> = self.monitors.iter().map(keys_of).collect();
         let mut learnt: Vec<(String, String, String)> = Vec::new();
-        for monitor in &self.monitors {
-            let Some(key) = monitor.panel_memory_key() else {
-                continue;
-            };
-            let twins = self
-                .monitors
-                .iter()
-                .filter(|m| m.panel_memory_key() == Some(key))
-                .count();
-            if twins > 1 || !self.spans_machines(monitor) {
+        for (i, monitor) in self.monitors.iter().enumerate() {
+            if !self.spans_machines(monitor) {
                 continue;
             }
-            learnt.push((key.to_owned(), monitor.id.clone(), monitor.model.clone()));
+            for key in &all[i] {
+                let shared = all
+                    .iter()
+                    .enumerate()
+                    .any(|(j, keys)| j != i && keys.contains(key));
+                if !shared {
+                    learnt.push((key.clone(), monitor.id.clone(), monitor.model.clone()));
+                }
+            }
         }
         let mut changed = false;
         for (key, id, model) in learnt {
@@ -213,19 +247,14 @@ impl Layout {
         changed
     }
 
-    /// Gives each half of a panel kept apart a model of its own ([`split_model_code`]),
-    /// a copy of the whole panel's to start from: a monitor kept apart that another
-    /// monitor of the layout shares a panel key or identity with. A panel kept apart
-    /// that only one machine shows now is whole again, and keeps the whole panel's.
+    /// Gives each monitor whose inputs are kept apart a model of its own
+    /// ([`split_model_code`]), a copy of the whole panel's to start from: each half has
+    /// a size of its own. Whether the other half is there or not: the panel may stay in
+    /// picture-by-picture while the other machine is away, and an edit of this half
+    /// must not reach the whole panel's model then either (#849 review).
     pub fn split_models_of_separate_inputs(&mut self) {
         let halves: Vec<usize> = (0..self.monitors.len())
-            .filter(|&i| {
-                let monitor = &self.monitors[i];
-                self.keeps_inputs_separate(monitor)
-                    && self.monitors.iter().enumerate().any(|(j, other)| {
-                        j != i && same_panel(monitor, other) && self.keeps_inputs_separate(other)
-                    })
-            })
+            .filter(|&i| self.keeps_inputs_separate(&self.monitors[i]))
             .collect();
         for i in halves {
             let monitor = &self.monitors[i];
@@ -257,10 +286,4 @@ impl Layout {
         hosts.dedup();
         hosts.len() > 1
     }
-}
-
-/// Whether two monitors carry one of the same panel's keys.
-fn same_panel(a: &Monitor, b: &Monitor) -> bool {
-    let same = |x: &Option<String>, y: &Option<String>| x.is_some() && x == y;
-    same(&a.panel_key, &b.panel_key) || same(&a.panel_identity, &b.panel_identity)
 }

@@ -419,9 +419,10 @@ pub struct ModelDto {
     /// The size was saved by a version that rejects an EDID timing's size where the
     /// EDID gives an image size ([`MonitorModel::obsolete_size`]): whatever it is, the
     /// user set it or that version detected it, and it is applied even when it equals
-    /// the rejected timing (a picture-by-picture half can). Absent on a size an earlier
-    /// version may have taken from that timing, which then gives way to the detection.
-    /// Not in C#.
+    /// the rejected timing (a picture-by-picture half can), whichever input of the panel
+    /// loads it. Written on every model, the detection's of the input that saved it
+    /// rejecting no timing or not. Absent on a size an earlier version may have taken
+    /// from that timing, which then gives way to the detection. Not in C#.
     ///
     /// [`MonitorModel::obsolete_size`]: lbm_layout::model::MonitorModel::obsolete_size
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,6 +449,10 @@ pub struct PanelDto {
     /// (picture-by-picture).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_inputs_separate: Option<bool>,
+    /// The panel keys of all the panel's inputs when they were kept apart: merged
+    /// again together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
     /// Members this version does not know.
     #[serde(flatten)]
     pub extra: UnknownMembers,

@@ -309,6 +309,7 @@ pub fn build(
 ) {
     add_local(layout);
     merge(layout, remotes);
+    layout.split_models_of_separate_inputs();
     layout.id = layout.compute_id();
     load(layout);
     layout.set_locations_from_system_configuration(false);
@@ -654,8 +655,9 @@ mod tests {
     #[test]
     fn the_panel_memory_comes_from_the_agents_state() {
         let memory = panel_memory(&json!({"Panels": {
-            "SAM/13:Odyssey G80SD_H1AK500000": {
+            "SAME035_H1AK500000": {
                 "Id": "SAME035_H1AK500000", "Model": "SAME035", "KeepInputsSeparate": true,
+                "Inputs": ["SAME031_H1AK500000", "SAME035_H1AK500000"],
             },
             "NOTHING": {"Later": 1},
         }}))
@@ -663,11 +665,12 @@ mod tests {
         assert_eq!(
             memory.into_iter().collect::<Vec<_>>(),
             [(
-                "SAM/13:Odyssey G80SD_H1AK500000".to_owned(),
+                "SAME035_H1AK500000".to_owned(),
                 lbm_layout::model::PanelSettings {
                     id: Some("SAME035_H1AK500000".into()),
                     model: Some("SAME035".into()),
                     keep_inputs_separate: true,
+                    inputs: vec!["SAME031_H1AK500000".into(), "SAME035_H1AK500000".into()],
                 }
             )]
         );

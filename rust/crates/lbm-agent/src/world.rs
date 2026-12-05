@@ -106,6 +106,12 @@ pub trait AgentWorld: World {
         None
     }
 
+    /// The directory the profiles are read from and written to (`Snapshot::config_dir`);
+    /// `None` for a world that keeps them in no directory.
+    fn config_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// The panels whose input to read after a rebuild (`input_switch::reads`); none by
     /// default.
     fn input_reads(&self, _publishing: bool) -> Vec<crate::input_switch::InputRead> {
@@ -304,6 +310,10 @@ pub struct SystemWorld<S, P> {
     /// while two machines showed it, whether its inputs are kept apart): read from the
     /// store at the first rebuild, before the remotes are merged, which reads it.
     panels: Option<PanelMemory>,
+    /// What a rebuild learnt of the panels ([`Layout::remember_panel_ids`]) and could
+    /// not store: written again at the next rebuild until it is, or a restart that
+    /// only sees the panel through another input would rename it.
+    panels_unsaved: bool,
 }
 
 /// The two places the wallpaper lives.
@@ -329,6 +339,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             remotes: Vec::new(),
             switching: Vec::new(),
             panels: None,
+            panels_unsaved: false,
         }
     }
 
@@ -346,12 +357,15 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             })
     }
 
-    /// Stores the panel memory.
+    /// Stores the panel memory; left to store again ([`Self::panels_unsaved`]) when it
+    /// cannot be.
     fn store_panel_memory(&mut self) {
         let memory = self.panel_memory().clone();
-        if let Err(error) = lbm_store::panel_memory::write(self.persistence.store(), &memory) {
+        let stored = lbm_store::panel_memory::write(self.persistence.store(), &memory);
+        if let Err(error) = &stored {
             eprintln!("[lbm-agent] could not save the panel memory: {error}");
         }
+        self.panels_unsaved = stored.is_err();
     }
 
     /// Saves a change the agent made on its own (a learnt input, a switch given up). At
@@ -534,7 +548,7 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
                 // The id of a panel both machines show now is the one to give it when
                 // only the remote shows it: the input switch that takes this machine's
                 // input away must not rename it, and lose its profile.
-                if layout.remember_panel_ids() {
+                if layout.remember_panel_ids() || self.panels_unsaved {
                     self.panels = Some(layout.panels.clone());
                     self.store_panel_memory();
                 }
@@ -599,7 +613,7 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         let shown = layout
             .monitor(monitor)
             .ok_or_else(|| format!("{monitor} is not a monitor of this layout"))?;
-        if shown.panel_memory_key().is_none() {
+        if layout.input_keys(shown).is_empty() {
             return Err(format!(
                 "{monitor} gives no EDID serial: its inputs cannot be told apart from another panel's"
             ));
@@ -624,6 +638,8 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         lbm_store::panel_memory::write(self.persistence.store(), &after)
             .map_err(|error| format!("the choice could not be saved: {error}"))?;
         self.panels = Some(after);
+        // What a rebuild learnt and could not store went with it.
+        self.panels_unsaved = false;
         eprintln!(
             "[lbm-agent] the inputs of {monitor} are {}",
             if separate {
@@ -646,13 +662,14 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         layout
             .monitors()
             .iter()
-            .filter(|m| m.panel_memory_key().is_some())
             .filter_map(|m| {
-                let separate = lbm_layout::model::keeps_inputs_separate(
-                    memory,
-                    m.panel_identity.as_deref(),
-                    m.panel_key.as_deref(),
-                );
+                let keys = layout.input_keys(m);
+                if keys.is_empty() {
+                    return None;
+                }
+                let separate = keys
+                    .iter()
+                    .any(|key| lbm_layout::model::keeps_inputs_separate(memory, Some(key)));
                 let offered = separate || (layout.spans_machines(m) && !ambiguous_panel(layout, m));
                 offered.then(|| crate::api::SeparablePanel {
                     monitor: m.id.clone(),
@@ -664,6 +681,13 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
 
     fn known_panels(&self) -> Option<PanelMemory> {
         self.panels.clone()
+    }
+
+    fn config_dir(&self) -> Option<std::path::PathBuf> {
+        self.persistence
+            .store()
+            .directory()
+            .map(std::path::Path::to_path_buf)
     }
 
     fn set_active_source(
@@ -1156,22 +1180,20 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
     }
 }
 
+/// Whether another monitor of `layout` reports one of the inputs of `monitor`'s panel
+/// (its panel keys, [`Layout::input_keys`]): the choice to keep the inputs apart,
+/// stored under those keys, would split that one too.
+fn ambiguous_panel(layout: &Layout, monitor: &lbm_layout::model::Monitor) -> bool {
+    let keys = layout.input_keys(monitor);
+    layout
+        .monitors()
+        .iter()
+        .any(|m| m.id != monitor.id && layout.input_keys(m).iter().any(|key| keys.contains(key)))
+}
+
 /// Merges the remotes' screens into a layout holding this machine's, and gives it the
 /// id of the whole set. Nothing at all without remotes: the id is then the one
 /// `populate` computed, and a machine alone builds exactly what it always has.
-/// Whether another monitor of `layout` reports `monitor`'s panel: its panel key, or,
-/// without one, its identity. The choice to keep the inputs apart, stored under those
-/// keys, would split that one too.
-fn ambiguous_panel(layout: &Layout, monitor: &lbm_layout::model::Monitor) -> bool {
-    layout.monitors().iter().any(|m| {
-        m.id != monitor.id
-            && match &monitor.panel_key {
-                Some(key) => m.panel_key.as_ref() == Some(key),
-                None => m.panel_identity.is_some() && m.panel_identity == monitor.panel_identity,
-            }
-    })
-}
-
 fn merge_remotes(layout: &mut Layout, remotes: &[RemoteScreens]) {
     if remotes.is_empty() {
         return;
@@ -1213,11 +1235,18 @@ fn display_monitor(layout: &Layout, display: &str) -> Option<String> {
 /// compositor does not know the panel looks elsewhere), so its local source counts
 /// although it is not the one shown. Without remotes, exactly
 /// [`Layout::desktop_pixel_bounds`].
+///
+/// With remotes and no output here (every panel of this machine switched to another),
+/// an empty rectangle at the origin rather than nothing: the hook keeps the last
+/// desktop it was told of when told of none, and the remote zones, which start right
+/// of this desktop, would then lie inside that stale one and be taken for this
+/// machine's (#849 review). An empty desktop holds no point: whatever the pointer is
+/// over is another machine's.
 fn local_desktop(layout: &Layout) -> Option<lbm_layout::geo::Rect> {
     if layout.hosts().is_empty() {
         return layout.desktop_pixel_bounds();
     }
-    layout
+    let local = layout
         .sources()
         .filter(|s| s.source.is_local() && s.source.attached_to_desktop)
         .filter(|s| {
@@ -1237,7 +1266,8 @@ fn local_desktop(layout: &Layout) -> Option<lbm_layout::geo::Rect> {
                 a.right().max(b.right()) - left,
                 a.bottom().max(b.bottom()) - top,
             )
-        })
+        });
+    Some(local.unwrap_or_default())
 }
 
 /// Starting with the session: the XDG autostart entry (Linux), the scheduled task
@@ -1325,7 +1355,7 @@ mod tests {
     use lbm_layout::model::{Layout, LayoutOptions};
     use lbm_layout::remote::{merge_remote, RemoteMonitor};
 
-    use super::display_monitor;
+    use super::{display_monitor, local_desktop};
 
     #[test]
     fn a_reported_display_is_found_by_its_id_or_its_device_id_and_only_among_this_machines() {
@@ -1359,5 +1389,33 @@ mod tests {
         );
         assert_eq!(display_monitor(&layout, "HDMI-1@a1b2c3d4"), None);
         assert_eq!(display_monitor(&layout, "HDMI-1"), None);
+    }
+
+    /// A master whose every output went to a remote: the hook is told this desktop is
+    /// empty, not left with the last one it was told of, inside which the remote's
+    /// zones would then lie (#849 review).
+    #[test]
+    fn without_an_output_here_the_desktop_is_empty_rather_than_unsaid() {
+        let mut layout = Layout::new(LayoutOptions::default());
+        merge_remote(
+            &mut layout,
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "laptop",
+            &[RemoteMonitor {
+                id: "HDMI-1".into(),
+                connector: "HDMI-1".into(),
+                width: 2560,
+                height: 1440,
+                scale: 1.0,
+                attached: true,
+                ..RemoteMonitor::default()
+            }],
+        );
+        let desktop = local_desktop(&layout).expect("said");
+        assert_eq!((desktop.width(), desktop.height()), (0.0, 0.0));
+
+        let mut alone = Layout::new(LayoutOptions::default());
+        add_monitor(&mut alone, &LinuxMonitor::fallback());
+        assert!(local_desktop(&alone).is_some_and(|d| d.width() > 0.0));
     }
 }

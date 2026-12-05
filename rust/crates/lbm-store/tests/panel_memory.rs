@@ -25,6 +25,7 @@ fn memory() -> PanelMemory {
             id: Some("SAME035_H1AK500000".to_owned()),
             model: Some("SAME035".to_owned()),
             keep_inputs_separate: false,
+            inputs: Vec::new(),
         },
     );
     memory.insert(
@@ -33,6 +34,7 @@ fn memory() -> PanelMemory {
             id: None,
             model: None,
             keep_inputs_separate: true,
+            inputs: vec![DELL.to_owned()],
         },
     );
     memory
@@ -49,7 +51,7 @@ fn the_memory_is_written_beside_the_models_and_read_back() {
     assert_eq!(
         json,
         serde_json::json!({
-            DELL: { "KeepInputsSeparate": true },
+            DELL: { "KeepInputsSeparate": true, "Inputs": [DELL] },
             G80SD: { "Id": "SAME035_H1AK500000", "Model": "SAME035" },
         })
     );
@@ -57,12 +59,28 @@ fn the_memory_is_written_beside_the_models_and_read_back() {
 }
 
 #[test]
-fn no_file_is_no_memory_and_a_broken_one_too() {
+fn no_file_is_no_memory() {
     let dir = temp_dir();
     let store = JsonLayoutStore::new(dir.path());
     assert!(panel_memory::read(&store).unwrap().is_empty());
-    fs::write(dir.path().join("panels.json"), b"{ not json").unwrap();
-    assert!(panel_memory::read(&store).unwrap().is_empty());
+}
+
+/// A file that is there but cannot be read or parsed is not an empty memory: a write
+/// over it would lose whatever it holds, the records of a later version among them
+/// (#849 review). It is refused, and the file stays as it was.
+#[test]
+fn a_file_that_cannot_be_read_is_an_error_and_is_never_written_over() {
+    let dir = temp_dir();
+    let store = JsonLayoutStore::new(dir.path());
+    let path = dir.path().join("panels.json");
+    fs::write(&path, b"{ not json").unwrap();
+    assert!(panel_memory::read(&store).is_err());
+    assert!(panel_memory::write(&store, &memory()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{ not json");
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(panel_memory::read(&store).is_err(), "a directory");
 }
 
 #[test]

@@ -319,6 +319,10 @@ fn diff(path: &str, expected: &Value, actual: &Value, out: &mut Vec<String>) {
                                 || ((k == "DefaultMoveWithoutSection"
                                     || k == "DefaultDragWithoutSection")
                                     && value.as_bool() == Some(false))) => {}
+                    // Not in C#: a model saved by a version that checks the EDID
+                    // timing says so (`ModelDto::edid_timing_checked`).
+                    (None, Some(value))
+                        if k == "EdidTimingChecked" && value.as_bool() == Some(true) => {}
                     (None, Some(_)) => out.push(format!("{p}: unexpected")),
                     (None, None) => {}
                 }

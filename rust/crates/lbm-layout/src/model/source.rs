@@ -46,6 +46,13 @@ pub struct DisplaySource {
     /// The VCP 0x60 value that makes the monitor show this source, once learnt.
     /// Switching a shared panel writes it (docs/multi-pc.md, "Input switching").
     pub input_source: Option<u16>,
+    /// [`super::panel_key`] of the remote's input this source is (another product code
+    /// or checksum than this machine's input of the same panel may give): set by the
+    /// merge of a remote (`crate::remote`). `None` for a source of this machine, whose
+    /// keys are its monitor's. Never persisted, like the monitor's.
+    pub panel_key: Option<String>,
+    /// [`super::panel_identity`] of the same EDID. Never persisted.
+    pub panel_identity: Option<String>,
 }
 
 impl DisplaySource {
@@ -71,6 +78,8 @@ impl DisplaySource {
             dpi_aware_angular_dpi: Ratio::uniform(96.0),
             host: None,
             input_source: None,
+            panel_key: None,
+            panel_identity: None,
         }
     }
 

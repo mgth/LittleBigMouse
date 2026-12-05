@@ -177,6 +177,14 @@ fn assert_golden(golden_relative_path: &str, actual_file: &Path) {
             1,
         );
     }
+    if golden_relative_path.ends_with("/models.json") {
+        // Keep the shared .NET fixture intact; Rust also marks every model it saves as
+        // checked against the EDID timing (`ModelDto::edid_timing_checked`).
+        expected = expected.replace(
+            "\"IntrinsicSize\": true\n",
+            "\"IntrinsicSize\": true,\n    \"EdidTimingChecked\": true\n",
+        );
+    }
     assert_eq!(expected, actual, "{golden_relative_path} differs");
 }
 

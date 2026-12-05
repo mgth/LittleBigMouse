@@ -508,6 +508,12 @@ pub struct Snapshot {
     /// agent read it, and from an agent that does not send it. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panels: Option<indexmap::IndexMap<String, lbm_store::PanelDto>>,
+    /// The directory the agent reads and writes the profiles in (`--config-dir`, else
+    /// the platform's): the window reads the profile, the models and the panel memory
+    /// it edits from there, or it would show the values of another configuration and
+    /// send them back. `None` from an agent whose store keeps no files. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
     /// The other machine that receives the mouse and the keyboard now, by the name it
     /// goes by here (multi-PC mode, this machine its master); `None` when this machine
     /// does. Follows the pointer across the border. Additive.

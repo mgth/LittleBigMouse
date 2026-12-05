@@ -74,6 +74,9 @@ pub struct Conversation {
     /// The panel memory the agent builds its layout with, as its state says: `None`
     /// from an agent that does not say.
     pub panels: Option<lbm_layout::model::PanelMemory>,
+    /// The directory the agent keeps the profiles in, as its state says: `None` from an
+    /// agent that does not say, which keeps them in the default one.
+    pub config_dir: Option<std::path::PathBuf>,
     /// The other sharing tools the agent found running, as its state says.
     pub sharing: Vec<lbm_ipc::sharing::Running>,
     /// Whether anything has been heard from the agent yet.
@@ -235,6 +238,10 @@ impl Conversation {
         self.switch_failures = crate::machines::switch_failures(snapshot);
         self.separable_panels = crate::machines::separable_panels(snapshot);
         self.panels = crate::machines::panel_memory(snapshot);
+        self.config_dir = snapshot["ConfigDir"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
         // Absent from an older agent's state, and when there are none.
         self.sharing = serde_json::from_value(snapshot["InputSharing"].clone()).unwrap_or_default();
         // Through `update`, not written straight onto the state: the rule that ends a

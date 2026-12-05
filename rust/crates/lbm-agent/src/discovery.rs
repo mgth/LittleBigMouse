@@ -58,7 +58,9 @@ impl Discovery {
     /// displays are mapped, before the id and the load. On Linux before the fallback
     /// output too, which a panel only a remote shows now makes needless when the
     /// backend says there is no output (`lbm_layout::linux::populate_merged`); without
-    /// a backend, the fallback output is this machine's screen, as without remotes.
+    /// a backend, or with one that stopped answering, the fallback output is this
+    /// machine's screen, as without remotes (`linux::reported_or_fallback`, which the
+    /// window uses too).
     pub fn populate_merged(
         &self,
         layout: &mut Layout,
@@ -79,12 +81,12 @@ impl Discovery {
                     },
                 )
             }
-            // Nothing answers: this machine's screens are not known, not absent, and the
-            // fallback output stands for them whatever the remotes show.
-            Discovery::Fallback => {
-                lbm_layout::linux::populate_merged(layout, &[LinuxMonitor::fallback()], merge, load)
-            }
-            _ => lbm_layout::linux::populate_merged(layout, &self.outputs(), merge, load),
+            _ => lbm_layout::linux::populate_merged(
+                layout,
+                &lbm_layout::linux::reported_or_fallback(self.reported()),
+                merge,
+                load,
+            ),
         }
     }
 
@@ -112,6 +114,20 @@ impl Discovery {
                 &lbm_display::linux::drm::EdidMap::default(),
             ),
             _ => Vec::new(),
+        }
+    }
+
+    /// What a backend reported: the Linux outputs, or the given ones; `None` when
+    /// nothing answers ([`Discovery::Fallback`]) or the backend failed, when this
+    /// machine's screens are not known rather than absent.
+    fn reported(&self) -> Option<Vec<LinuxMonitor>> {
+        match self {
+            Discovery::Given(outputs) => Some(outputs.to_vec()),
+            Discovery::Linux(backend) => backend
+                .query()
+                .map_err(|error| eprintln!("[lbm-agent] display discovery failed: {error}"))
+                .ok(),
+            _ => None,
         }
     }
 

@@ -43,6 +43,12 @@ pub trait LayoutStore {
 
     /// Replaces what is remembered of the panels: a panel left out is forgotten.
     fn write_panels(&self, panels: &IndexMap<String, PanelDto>) -> io::Result<()>;
+
+    /// The directory the store keeps its files in, for a store that keeps files: what a
+    /// reader of the same profiles (the window, beside the agent) must read. Not in C#.
+    fn directory(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// C# `LayoutStoreData`: what [`LayoutStore::read`] returns.

@@ -127,13 +127,31 @@ impl LayoutStore for JsonLayoutStore {
         write_json(&path, &all)
     }
 
-    /// `panels.json`; empty when it is missing or does not parse, as any other file.
+    /// `panels.json`; empty when it is missing. Unlike the other files, one that is there
+    /// but cannot be read or parsed is an error: what is remembered of the panels is
+    /// rewritten as a whole ([`crate::panel_memory::write`]), and a file taken for empty
+    /// would be replaced, and whatever it held lost.
     fn read_panels(&self) -> io::Result<IndexMap<String, PanelDto>> {
-        Ok(read_json(&self.panels_path()).unwrap_or_default())
+        let path = self.panels_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(IndexMap::new()),
+            Err(error) => return Err(error),
+        };
+        json_format::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} does not parse: {error}", path.display()),
+            )
+        })
     }
 
     fn write_panels(&self, panels: &IndexMap<String, PanelDto>) -> io::Result<()> {
         write_json(&self.panels_path(), panels)
+    }
+
+    fn directory(&self) -> Option<&Path> {
+        Some(&self.config_dir)
     }
 }
 

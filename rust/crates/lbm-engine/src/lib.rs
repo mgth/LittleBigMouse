@@ -223,10 +223,11 @@ impl MouseEngine {
     /// Deviation from the C++: the clip is no longer released on every event,
     /// only on stop. Pushing against an edge with no neighbour sends an event
     /// outside the zone on every report, and each one used to release the clip
-    /// here and set it again in `no_zone_matches`: two `ClipCursor` calls per
-    /// report, and the pointer slowed down while sliding along the edge.
-    /// The clip is now released by the paths that need it: interior moves and
-    /// crossings.
+    /// here and set it again in `no_zone_matches`. On Windows, a report during
+    /// which the hook calls `ClipCursor` loses its movement (measured, whatever
+    /// the rect), so sliding along such an edge lost most of the horizontal
+    /// motion. The clip is now released only once the cursor is back in the
+    /// interior, before a crossing, and on stop.
     fn check_for_stopped(&mut self, env: &mut impl CursorEnv, e: &MouseEventArg) -> bool {
         if e.running {
             return false;
@@ -300,15 +301,19 @@ impl MouseEngine {
         // as plain interior moves — with the `dist > 0` thresholds above there are
         // no 0-distance "attempts" keeping the link alive anymore, so resetting
         // unconditionally would restart a half-drained resistance every pixel.
-        if self.current_resistance.is_some()
-            && p_in.x() > bounds.left()
+        //
+        // The clip follows the same rule: releasing it on a tangential frame
+        // meant setting it again on the next outward one, and each ClipCursor
+        // call drops that report's movement on Windows. The hook still sees
+        // the unclamped point while the clip holds, so crossings are detected.
+        if p_in.x() > bounds.left()
             && p_in.x() < bounds.right() - 1
             && p_in.y() > bounds.top()
             && p_in.y() < bounds.bottom() - 1
         {
             self.current_resistance = None;
+            self.restore_managed_clip(env);
         }
-        self.restore_managed_clip(env);
         self.old_point = p_in;
         e.handled = false;
     }
@@ -387,15 +392,15 @@ impl MouseEngine {
             // zero-dx frames land here on the edge columns — resetting there
             // re-armed a half-drained resistance every frame and turned any
             // resisted border into a wall ("adhesion" feel in Cross mode).
-            if self.current_resistance.is_some()
-                && e.point.x() > bounds.left()
+            // The clip is kept on the edge columns too (see on_mouse_move_straight).
+            if e.point.x() > bounds.left()
                 && e.point.x() < bounds.right() - 1
                 && e.point.y() > bounds.top()
                 && e.point.y() < bounds.bottom() - 1
             {
                 self.current_resistance = None;
+                self.restore_managed_clip(env);
             }
-            self.restore_managed_clip(env);
             self.old_point = e.point;
             e.handled = false;
             return;
@@ -1161,15 +1166,19 @@ mod tests {
         let left = Rect::new(-3840, 0, 3840, 2160);
         feed(&mut eng, &mut env, -2000, 10); // init in Left
 
+        // A real slide interleaves outward reports with tangential ones that
+        // stay on the edge row (dy = 0): those must not release the clip either.
         for i in 1..=50 {
-            let ev = feed(&mut eng, &mut env, -2000 - i, -1);
+            let ev = feed(&mut eng, &mut env, -2000 - 2 * i, -1);
             assert!(!ev.handled, "an edge with no neighbour never warps");
+            let ev = feed(&mut eng, &mut env, -2001 - 2 * i, 0);
+            assert!(!ev.handled);
         }
         assert_eq!(env.clip, left, "confined to the zone while pushing");
         assert_eq!(env.set_clip_calls, 1, "one ClipCursor for the whole slide");
 
         // Leaving the edge releases the confinement.
-        feed(&mut eng, &mut env, -2100, 100);
+        feed(&mut eng, &mut env, -2200, 100);
         assert_eq!(env.clip, original);
     }
 
@@ -1183,9 +1192,12 @@ mod tests {
         let original = env.clip;
         feed(&mut eng, &mut env, -10, 10); // init in Left, near the right edge
         feed(&mut eng, &mut env, -5, -1); // push up: confined to Left
+        feed(&mut eng, &mut env, -3, 0); // slide along the top row, clip kept
         feed(&mut eng, &mut env, -2, -1);
 
-        let ev = feed(&mut eng, &mut env, 0, 5);
+        // Still on the top row: the hook sees the unclamped point past the
+        // right edge even while the clip holds (measured on Windows).
+        let ev = feed(&mut eng, &mut env, 0, 0);
         assert!(ev.handled, "the crossing into Right must still happen");
         assert_eq!(env.pos.x(), 0, "landed on Right's first column");
         assert_eq!(env.clip, Rect::new(0, 0, 3840, 2160));

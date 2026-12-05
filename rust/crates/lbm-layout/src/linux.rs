@@ -258,15 +258,28 @@ pub fn populate<E>(
     monitors: &[LinuxMonitor],
     load: impl FnOnce(&mut Layout) -> Result<(), E>,
 ) -> Result<(), E> {
-    let fallback;
-    let monitors = if monitors.is_empty() {
-        fallback = [LinuxMonitor::fallback()];
-        &fallback[..]
-    } else {
-        monitors
-    };
+    populate_merged(layout, monitors, |_| {}, load)
+}
+
+/// [`populate`] with the remotes merged by `merge` once this machine's outputs are
+/// mapped, before the id (multi-PC, [`crate::remote::merge_remote`]).
+///
+/// The fallback output only when there is no monitor at all once the remotes are
+/// merged: a master whose only output is a panel shared with a remote, its input
+/// switched to the remote, still has that panel through the remote. A made-up local
+/// monitor would change the layout id, and with it the profile, at every switch.
+pub fn populate_merged<E>(
+    layout: &mut Layout,
+    monitors: &[LinuxMonitor],
+    merge: impl FnOnce(&mut Layout),
+    load: impl FnOnce(&mut Layout) -> Result<(), E>,
+) -> Result<(), E> {
     for monitor in monitors {
         add_monitor(layout, monitor);
+    }
+    merge(layout);
+    if layout.monitors().is_empty() {
+        add_monitor(layout, &LinuxMonitor::fallback());
     }
     layout.id = layout.compute_id();
     load(layout)?;

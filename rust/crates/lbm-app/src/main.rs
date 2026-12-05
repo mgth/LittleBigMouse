@@ -155,8 +155,12 @@ struct App {
     switching: Option<lbm_app::machines::Switch>,
     /// What became of the last switch, when it is worth saying.
     switch_note: Option<String>,
-    /// A `SetInputsSeparate` the agent has not answered: its request id.
-    separating: Option<u64>,
+    /// A `SetInputsSeparate` the agent has not answered: its request id, and the
+    /// monitor it was asked for.
+    separating: Option<(u64, String)>,
+    /// Why the agent refused the last `SetInputsSeparate`, and for which monitor: said
+    /// beside that monitor's checkbox.
+    separate_refused: Option<(String, String)>,
     /// The model sizes of each document in flight, by request id: what the agent holds
     /// once it answers it. An old agent compares the next document with those.
     held_pending: HashMap<u64, lbm_app::properties::Held>,
@@ -283,11 +287,13 @@ fn icons_root() -> Option<PathBuf> {
 /// put to the right of the others only once the store has said where the rest are.
 fn detect(
     remotes: &[lbm_app::machines::Remote],
+    panels: Option<lbm_layout::model::PanelMemory>,
 ) -> Option<(Box<Layout>, DisplayReports, lbm_app::properties::Detected)> {
     let mut layout = Layout::new(LayoutOptions::default());
     // What the agent's merge reads too: the ids its shared panels had, the panels whose
-    // inputs are kept apart. Read only, like the profile.
-    layout.panels = read_panel_memory();
+    // inputs are kept apart. As the agent says it, whose configuration may not be the
+    // default one; read only, like the profile, from an agent that does not say.
+    layout.panels = panels.unwrap_or_else(read_panel_memory);
     let mut reports = HashMap::new();
     // The model sizes before the store is applied, taken inside the remote path, where
     // the store is applied before the placement.
@@ -368,27 +374,26 @@ fn detect(
             })
             .is_ok()
         } else {
-            // `linux::populate`'s first half, fallback output included.
-            lbm_app::machines::build(
+            // The agent's `populate_merged`: the fallback output only when not even a
+            // remote shows a screen, unless no backend answers, when it stands for this
+            // machine's screens whatever the remotes show (the agent's
+            // `Discovery::populate_merged`).
+            let outputs = if backend.is_none() {
+                vec![lbm_layout::linux::LinuxMonitor::fallback()]
+            } else {
+                outputs
+            };
+            lbm_layout::linux::populate_merged(
                 &mut layout,
-                |layout| {
-                    if outputs.is_empty() {
-                        lbm_layout::linux::add_monitor(
-                            layout,
-                            &lbm_layout::linux::LinuxMonitor::fallback(),
-                        );
-                    }
-                    for output in &outputs {
-                        lbm_layout::linux::add_monitor(layout, output);
-                    }
-                },
-                remotes,
+                &outputs,
+                |layout| lbm_app::machines::merge(layout, remotes),
                 |layout| {
                     detected = Some(lbm_app::properties::Detected::of(layout));
                     read_stored(layout);
+                    Ok::<(), std::convert::Infallible>(())
                 },
-            );
-            true
+            )
+            .is_ok()
         }
     };
 
@@ -600,6 +605,7 @@ impl App {
             machines: Default::default(),
             switching: None,
             separating: None,
+            separate_refused: None,
             switch_note: None,
             held_pending: HashMap::new(),
             property_error: None,
@@ -756,8 +762,9 @@ impl App {
         let waker = ctx.clone();
         // The remotes as they are now: a change after this read invalidates it again.
         let remotes = self.machines.remotes.clone();
+        let panels = self.agent.panels.clone();
         std::thread::spawn(move || {
-            let Some((layout, reports, detected)) = detect(&remotes) else {
+            let Some((layout, reports, detected)) = detect(&remotes, panels) else {
                 let _ = found.send(Found::DetectionFailed { generation });
                 waker.request_repaint();
                 return;
@@ -1175,34 +1182,47 @@ impl App {
         let Some(panel) = self.agent.separable_panels.iter().find(|p| p.monitor == id) else {
             return;
         };
+        let separate = panel.separate;
+        // Splitting or merging changes the monitors, hence the layout: an edit not saved
+        // would be one of a layout the agent no longer has, kept only to be discarded.
+        let dirty = self.dirty();
         let enabled = !layout.is_virtual()
+            && !dirty
             && !self.refresh.pending()
             && !(self.outputs.changing() || self.topology_pending.is_some())
             && self.drag.is_none()
             && self.switching.is_none()
             && self.separating.is_none();
-        if let Some(separate) = lbm_ui::machines::inputs_separate(ui, panel.separate, enabled) {
+        let chosen = lbm_ui::machines::inputs_separate(ui, separate, enabled);
+        if dirty {
+            ui.small("Save or undo your edits before keeping the inputs apart or merging them.");
+        }
+        if let Some((_, why)) = self.separate_refused.as_ref().filter(|(m, _)| *m == id) {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+        }
+        if let Some(separate) = chosen {
             self.separate_inputs(&id, separate);
         }
     }
 
     /// Asks the agent to keep the inputs of `monitor`'s panel apart, or to merge them
     /// again. Nothing without an agent: the choice decides how the agent merges, which
-    /// no document can say.
+    /// no document can say. Nothing either while an edit is unsaved
+    /// ([`Self::inputs_separate`]).
     fn separate_inputs(&mut self, monitor: &str, separate: bool) {
+        if self.separating.is_some() || self.dirty() {
+            return;
+        }
         let (Some(layout), Some(requests)) = (self.layout.as_deref(), &self.requests) else {
             return;
         };
-        if self.separating.is_some() {
-            return;
-        }
         let request = lbm_app::machines::separate_request(&layout.id, monitor, separate);
         if requests
             .send((self.next_id, "SetInputsSeparate", request))
             .is_ok()
         {
-            self.switch_note = None;
-            self.separating = Some(self.next_id);
+            self.separate_refused = None;
+            self.separating = Some((self.next_id, monitor.to_owned()));
             self.next_id += 1;
         }
     }
@@ -1441,11 +1461,15 @@ impl App {
                 self.switched(result);
                 return;
             }
-            if self.separating == Some(*id) {
-                self.separating = None;
+            if self
+                .separating
+                .as_ref()
+                .is_some_and(|(asked, _)| asked == id)
+            {
+                let monitor = self.separating.take().map(|(_, m)| m).unwrap_or_default();
                 // Taken: the agent rebuilds, and the new layout comes as any rebuild's.
                 if let Err(why) = result {
-                    self.switch_note = Some(format!("Refused: {why}"));
+                    self.separate_refused = Some((monitor, format!("Refused: {why}")));
                 }
                 return;
             }
@@ -5639,12 +5663,66 @@ mod machines_tests {
             id: *id,
             result: Err("DEL4065_ABC123 is not shown by two machines".into()),
         });
-        assert!(app
-            .switch_note
-            .as_deref()
-            .is_some_and(|n| n.contains("not shown by two machines")));
-        let (_, nodes) = properties(&mut app);
+        let refusal = "Refused: DEL4065_ABC123 is not shown by two machines";
+        let (text, nodes) = properties(&mut app);
         assert!(!disabled(&nodes, "Keep inputs separate"));
+        assert!(text.contains(refusal), "beside the box: {text}");
+        // Said of that monitor only.
+        app.selected = layout_monitor_other_than(&app, &dell);
+        app.agent
+            .separable_panels
+            .push(lbm_app::machines::SeparablePanel {
+                monitor: app.selected.clone().unwrap(),
+                separate: false,
+            });
+        let (text, _) = properties(&mut app);
+        assert!(!text.contains(refusal), "{text}");
+    }
+
+    /// Any monitor of the app's layout but `id`.
+    fn layout_monitor_other_than(app: &App, id: &str) -> Option<String> {
+        let layout = app.layout.as_deref()?;
+        layout
+            .monitors()
+            .iter()
+            .find(|m| m.id != id)
+            .map(|m| m.id.clone())
+    }
+
+    /// Splitting or merging makes another layout: an unsaved edit would be one of a
+    /// layout the agent no longer has. Saved or undone first.
+    #[test]
+    fn an_unsaved_edit_keeps_the_inputs_as_they_are() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, mut incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Size;
+        app.selected = Some(dell.clone());
+        app.agent.separable_panels = vec![lbm_app::machines::SeparablePanel {
+            monitor: dell.clone(),
+            separate: false,
+        }];
+        let model = app
+            .layout
+            .as_deref()
+            .unwrap()
+            .monitor(&dell)
+            .unwrap()
+            .model
+            .clone();
+        app.layout.as_mut().unwrap().edit_model(&model, |size, _| {
+            size.set_left_border(size.borders().left + 1.0);
+        });
+        assert!(app.dirty());
+
+        let (text, nodes) = properties(&mut app);
+        assert!(disabled(&nodes, "Keep inputs separate"));
+        assert!(
+            text.contains("Save or undo your edits before keeping"),
+            "{text}"
+        );
+        app.separate_inputs(&dell, true);
+        assert!(methods(&mut incoming).is_empty());
     }
 
     #[test]

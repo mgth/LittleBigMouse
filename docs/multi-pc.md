@@ -249,7 +249,10 @@ On a remote (`lbm-hook/src/remote`):
   1872 x 1053 mm for a 70 x 39 cm panel. The rejected timing is kept beside the model
   (`MonitorModel::obsolete_size`): a Windows GDI size or a stored model size equal to
   it, either way round, is that same error (Windows reading the timing, an earlier
-  version saving it) and gives way to the corrected size.
+  version saving it) and gives way to the corrected size. Not a size this version
+  saved: it marks the model `EdidTimingChecked` when its detection rejects a timing,
+  and such a size applies whatever it is, on load as in a window's document (a
+  picture-by-picture half can measure exactly the rejected timing).
 - **Ids of a remote display** (`lbm_layout::remote`): its source is
   `{id on the remote}@{first 8 characters of the machine id}`, never one of this
   machine's ids. A display no monitor of the layout already shows becomes a monitor of
@@ -271,8 +274,12 @@ On a remote (`lbm-hook/src/remote`):
   `models.json`, `lbm_store::panel_memory`): what this machine remembers of the panels
   it shares, keyed by panel identity, else panel key. Read before the remotes are
   merged — the agent's rebuild and the app's own build both — since it decides which
-  monitors there are, hence the layout id; it belongs to no profile. The Windows
-  registry holds none of it: 5.x merged no remote, and v6 writes JSON only.
+  monitors there are, hence the layout id; it belongs to no profile. The window takes
+  it from the agent's state (`Panels`, as `panels.json` writes it), not from the
+  default configuration: the agent may read another (`--config-dir`), and two memories
+  would make two layouts that never agree. A record holding only members this version
+  does not know is kept by its writes. The Windows registry holds none of it: 5.x
+  merged no remote, and v6 writes JSON only.
   - **The id a shared panel had** (`Id`). A panel both machines show is named by this
     machine's input (the G80SD's `SAME035_…`, DisplayPort here). When the input switch
     takes that input off this machine, the panel is seen through the remote's input
@@ -281,20 +288,42 @@ On a remote (`lbm-hook/src/remote`):
     sources are on more than one machine is remembered, and a remote display that
     becomes a monitor of its own is named by it first, when no monitor holds it
     (`remote_monitor_id`). Not for a key two monitors of the layout share (twins: the
-    id would be the wrong one for one of them). This machine's own monitors are always
-    named by its detection: the panel first seen through the remote's input alone gets
-    this machine's name once both show it, and keeps that one from then on.
+    id would be the wrong one for one of them), nor for a remote display when another
+    of the same batch claims the same identity (two of the panel's inputs plugged into
+    the remote: each is named by its own input, whatever the remote's order). This
+    machine's own monitors are always named by its detection: the panel first seen
+    through the remote's input alone gets this machine's name once both show it, and
+    keeps that one from then on. The **model** that monitor had is remembered with the
+    id (`Model`), and the panel named by the id gets it back: the size calibrated while
+    this machine showed it stays, rather than the model of the remote input's product
+    code. A Linux master whose only output is that panel, its input switched away, has
+    no made-up `FALLBACK` output beside it (`linux::populate_merged`): the fallback is
+    added only when not even a remote shows a screen, or when no display backend
+    answers at all.
   - **Inputs kept apart** (`KeepInputsSeparate`, picture-by-picture). The G80SD can
     show both machines side by side: then each machine's input is half of the panel,
     and as one monitor with one active source the other half would have no zone. With
     the option, the merge attaches nothing to a panel of that key, by identity or by
     exact key (some monitors give every input one EDID): each input is a monitor of its
-    own, named by itself (never by the remembered id), placed, zoned and crossed on its
-    own. Set by `SetInputsSeparate` (capability `SeparateInputs`) on a monitor two
-    machines show, or on either half to merge them again; the state's
-    `SeparablePanels` lists the monitors it applies to, which the window shows a
-    "Keep inputs separate" box for. The choice changes the display signature, so the
-    settle loop rebuilds — under another layout id, a profile of its own.
+    own, placed, zoned and crossed on its own. The remote's input is named by its source
+    id, never by the remembered id nor the panel key: this machine's half holds the
+    panel's own id, and when this machine's input goes, the remote's half must not take
+    it. Each half has a model of its own (`{model}~{monitor id}`,
+    `split_model_code`), a copy of the whole panel's to start from: calibrating a half
+    leaves the whole panel's size, which the merged layout uses, alone; what compares a
+    model with the hardware (VCP) uses the panel's own code (`panel_model_code`).
+    The choice is stored under the monitor's panel key, and under its identity when no
+    other monitor of the layout has it: two units of one model sharing a placeholder
+    serial keep their own choice, and the halves of an input pair that matched by key
+    while only one EDID gave a model name still both see it. Either half merges them
+    again, whichever key it was stored under. Set by `SetInputsSeparate` (capability
+    `SeparateInputs`) on a monitor two machines show, or on either half to merge them
+    again; the state's `SeparablePanels` lists the monitors it applies to (not a panel
+    whose key another monitor reports too), which the window shows a "Keep inputs
+    separate" box for, disabled while an edit is unsaved: the new layout would leave
+    that edit behind. A refusal is said beside the box. The choice changes the display
+    signature, so the settle loop rebuilds — under another layout id, a profile of its
+    own.
 - **One profile file across a KVM switch**: a stored `ActiveSource` naming a source
   the layout does not hold now is ignored (the merge's choice stands), and a save keeps
   the stored sources of a monitor that the layout does not hold now when they remember
@@ -473,9 +502,10 @@ On a remote (`lbm-hook/src/remote`):
 - **`SetInputsSeparate { LayoutId, Monitor, Separate }`** (API, `SeparateInputs`): keeps
   the inputs of the panel `Monitor` shows apart, or merges them again ("Panel memory"
   above). Refused for another layout than the current one, for a monitor two machines
-  do not show when `Separate` is true, and for a panel without a key to remember it by.
-  Answered whether it changed anything; a change is stored at once and the layout
-  rebuilt by the settle loop. `SeparablePanels: [{ Monitor, Separate }]` in the state
+  do not show when `Separate` is true, for a panel whose key another monitor reports
+  too, for a panel without a key to remember it by, and when the choice cannot be
+  stored (nothing changes then). Answered whether it changed anything; a change is
+  stored first, then held, and the layout rebuilt by the settle loop. `SeparablePanels: [{ Monitor, Separate }]` in the state
   says which monitors of the current layout it applies to.
 
 ## Several remotes at once

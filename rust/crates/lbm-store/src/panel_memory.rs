@@ -16,33 +16,60 @@ use crate::layout_store::LayoutStore;
 
 /// The memory the store holds.
 pub fn read<S: LayoutStore>(store: &S) -> io::Result<PanelMemory> {
-    Ok(store
-        .read_panels()?
+    Ok(from_dtos(store.read_panels()?))
+}
+
+/// The memory these records say: a record this version finds nothing in is left out.
+pub fn from_dtos(panels: impl IntoIterator<Item = (String, PanelDto)>) -> PanelMemory {
+    panels
         .into_iter()
         .map(|(key, dto)| {
             let settings = PanelSettings {
                 id: dto.id.filter(|id| !id.is_empty()),
+                model: dto.model.filter(|model| !model.is_empty()),
                 keep_inputs_separate: dto.keep_inputs_separate.unwrap_or(false),
             };
             (key, settings)
         })
         .filter(|(_, settings)| !settings.is_empty())
-        .collect())
+        .collect()
 }
 
-/// Stores `memory` in place of what the store holds. The members of a panel this
-/// version does not know are kept; a panel `memory` no longer has is dropped.
-pub fn write<S: LayoutStore>(store: &S, memory: &PanelMemory) -> io::Result<()> {
-    let mut stored = store.read_panels().unwrap_or_default();
-    let panels: IndexMap<String, PanelDto> = memory
+/// `memory` as records, `stored` the ones it replaces: their members this version does
+/// not know are kept, and so is a record holding nothing else, which `memory` cannot
+/// know of (written by a later version). What this version knows of a panel `memory`
+/// no longer has is dropped.
+pub fn to_dtos(
+    memory: &PanelMemory,
+    mut stored: IndexMap<String, PanelDto>,
+) -> IndexMap<String, PanelDto> {
+    let mut panels: IndexMap<String, PanelDto> = memory
         .iter()
         .filter(|(_, settings)| !settings.is_empty())
         .map(|(key, settings)| {
             let mut dto = stored.swap_remove(key).unwrap_or_default();
             dto.id = settings.id.clone();
+            dto.model = settings.model.clone();
             dto.keep_inputs_separate = settings.keep_inputs_separate.then_some(true);
             (key.clone(), dto)
         })
         .collect();
-    store.write_panels(&panels)
+    for (key, dto) in stored {
+        if !dto.extra.is_empty() {
+            panels.insert(
+                key,
+                PanelDto {
+                    extra: dto.extra,
+                    ..PanelDto::default()
+                },
+            );
+        }
+    }
+    panels
+}
+
+/// Stores `memory` in place of what the store holds ([`to_dtos`]).
+pub fn write<S: LayoutStore>(store: &S, memory: &PanelMemory) -> io::Result<()> {
+    let stored = store.read_panels().unwrap_or_default();
+    store.write_panels(&to_dtos(memory, stored))
 }

@@ -438,6 +438,36 @@ fn load_stored_size_equal_to_the_rejected_edid_timing_keeps_the_detected_size() 
     }
 }
 
+/// A picture-by-picture half set to exactly the rejected timing's size, on purpose: the
+/// document the window sends, and the store the save writes, say it was checked, and
+/// it applies both when the agent applies the document and when the profile loads.
+#[test]
+fn a_size_set_to_the_rejected_edid_timing_on_purpose_applies() {
+    let mut edited = new_layout_with_obsolete_size(Some((300.0, 340.0)));
+    edited.edit_model(PNP, |size, _| {
+        size.set_fixed_aspect_ratio(false);
+        size.set_width(300.0);
+    });
+    let document = lbm_store::LayoutDocument::of(&edited);
+    assert_eq!(document.models[PNP].edid_timing_checked, Some(true));
+
+    let mut agent = new_layout_with_obsolete_size(Some((300.0, 340.0)));
+    document.apply(&mut agent);
+    let size = &model(&agent).physical_size;
+    assert_eq!((size.width(), size.height()), (300.0, 340.0), "applied");
+
+    let store = FakeStore::default();
+    store
+        .models
+        .borrow_mut()
+        .insert(PNP.to_owned(), document.models[PNP].clone());
+    let (_dir, mut persistence) = new_persistence(&store);
+    let mut loaded = new_layout_with_obsolete_size(Some((300.0, 340.0)));
+    persistence.load(&mut loaded).unwrap();
+    let size = &model(&loaded).physical_size;
+    assert_eq!((size.width(), size.height()), (300.0, 340.0), "loaded");
+}
+
 /// Any other stored size is the user's, calibrated or not, and applies.
 #[test]
 fn load_stored_size_other_than_the_rejected_edid_timing_still_applies() {

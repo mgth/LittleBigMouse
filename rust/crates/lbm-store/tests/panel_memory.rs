@@ -23,6 +23,7 @@ fn memory() -> PanelMemory {
         G80SD.to_owned(),
         PanelSettings {
             id: Some("SAME035_H1AK500000".to_owned()),
+            model: Some("SAME035".to_owned()),
             keep_inputs_separate: false,
         },
     );
@@ -30,6 +31,7 @@ fn memory() -> PanelMemory {
         DELL.to_owned(),
         PanelSettings {
             id: None,
+            model: None,
             keep_inputs_separate: true,
         },
     );
@@ -48,7 +50,7 @@ fn the_memory_is_written_beside_the_models_and_read_back() {
         json,
         serde_json::json!({
             DELL: { "KeepInputsSeparate": true },
-            G80SD: { "Id": "SAME035_H1AK500000" },
+            G80SD: { "Id": "SAME035_H1AK500000", "Model": "SAME035" },
         })
     );
     assert_eq!(panel_memory::read(&store).unwrap(), memory());
@@ -84,4 +86,31 @@ fn a_forgotten_panel_is_dropped_and_unknown_members_stay() {
     let dto = &panels[G80SD];
     assert_eq!(dto.id.as_deref(), Some("SAME035_H1AK500000"));
     assert_eq!(dto.extra.get("Later"), Some(&serde_json::json!(3)));
+}
+
+#[test]
+fn a_record_of_members_this_version_does_not_know_outlives_a_write() {
+    let dir = temp_dir();
+    let store = JsonLayoutStore::new(dir.path());
+    fs::write(
+        dir.path().join("panels.json"),
+        format!(r#"{{ "{G80SD}": {{ "Later": 3 }}, "{DELL}": {{ "Id": "X", "Later": 4 }} }}"#),
+    )
+    .unwrap();
+    let mut memory = panel_memory::read(&store).unwrap();
+    assert!(
+        !memory.contains_key(G80SD),
+        "nothing this version knows of it"
+    );
+    memory.remove(DELL);
+    panel_memory::write(&store, &memory).unwrap();
+
+    let panels = store.read_panels().unwrap();
+    assert_eq!(
+        panels[G80SD].extra.get("Later"),
+        Some(&serde_json::json!(3))
+    );
+    let dell = &panels[DELL];
+    assert_eq!(dell.id, None, "what this version knew of it is forgotten");
+    assert_eq!(dell.extra.get("Later"), Some(&serde_json::json!(4)));
 }

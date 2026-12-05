@@ -424,6 +424,10 @@ impl<W: AgentWorld> Agent<W> {
             ),
             input_switch_failures: self.input_failures.current(),
             separable_panels: self.world.separable_panels(),
+            panels: self
+                .world
+                .known_panels()
+                .map(|memory| lbm_store::panel_memory::to_dtos(&memory, Default::default())),
             driven_machine: self.driven_machine.clone(),
             injection_blocked: self.injection_blocked.clone(),
             driven_by: self.driven_by.clone(),

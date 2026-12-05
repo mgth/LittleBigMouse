@@ -501,6 +501,13 @@ pub struct Snapshot {
     /// (`SetInputsSeparate`), and whether they are. Additive; absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub separable_panels: Vec<SeparablePanel>,
+    /// The panel memory the agent builds its layout with (`panels.json` of its own
+    /// configuration, docs/multi-pc.md, "Panel memory"), as the store writes it. The
+    /// window builds the same layout to edit it, and must read the same memory: the
+    /// agent's configuration may not be the window's (`--config-dir`). `None` until the
+    /// agent read it, and from an agent that does not send it. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panels: Option<indexmap::IndexMap<String, lbm_store::PanelDto>>,
     /// The other machine that receives the mouse and the keyboard now, by the name it
     /// goes by here (multi-PC mode, this machine its master); `None` when this machine
     /// does. Follows the pointer across the border. Additive.

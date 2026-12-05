@@ -3969,8 +3969,8 @@ fn a_panels_inputs_kept_apart_make_a_monitor_each_until_merged_again() {
     );
     assert_ne!(world.display_signature(), before, "a rebuild follows");
     world.rebuild_layout();
-    // The laptop's half is named as this machine would name that input: by its panel
-    // key on Linux, by its Windows id on Windows.
+    // The laptop's half is named by its source, which no input of this machine's
+    // gives: the name stays when this machine's input goes.
     let hdmi_there = lbm_layout::remote::remote_source_id(laptop_id, "HDMI-1");
     let half_there = world
         .layout()
@@ -3981,7 +3981,7 @@ fn a_panels_inputs_kept_apart_make_a_monitor_each_until_merged_again() {
         .expect("the laptop's input is a monitor of its own")
         .id
         .clone();
-    assert!(half_there.starts_with("SAME031"), "{half_there}");
+    assert_eq!(half_there, hdmi_there);
     let mut apart = [
         SHARED_DELL.to_owned(),
         G80SD_HERE.to_owned(),
@@ -4003,6 +4003,35 @@ fn a_panels_inputs_kept_apart_make_a_monitor_each_until_merged_again() {
     );
     world.rebuild_layout();
     assert_eq!(monitor_ids(&world), [SHARED_DELL, G80SD_HERE]);
+}
+
+/// The choice cannot be stored: refused, and nothing changes, neither what the state
+/// says nor the layout the next rebuild makes, which the window, reading what is
+/// stored, would never agree with.
+#[test]
+fn a_choice_that_cannot_be_stored_is_refused_and_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("config").join("panels.json")).unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    let layout_id = world.layout_id().unwrap();
+    let before = world.display_signature();
+
+    let refused = world.set_inputs_separate(&layout_id, G80SD_HERE, true);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        world.separable_panels(),
+        [lbm_agent::api::SeparablePanel {
+            monitor: G80SD_HERE.into(),
+            separate: false
+        }]
+    );
+    assert_eq!(world.display_signature(), before);
 }
 
 /// `SetInputsSeparate` over the API: the state offers the G80SD both machines show, the
@@ -4040,6 +4069,21 @@ async fn keeping_a_panels_inputs_apart_gives_the_remotes_half_its_zone() {
         json!([{ "Monitor": G80SD_HERE, "Separate": false }]),
         "{together}"
     );
+    // The memory the layout is built with goes to the window, which builds the same
+    // layout and may not read the same configuration.
+    let remembered = |state: &serde_json::Value, member: &str| -> Vec<serde_json::Value> {
+        state["Panels"]
+            .as_object()
+            .into_iter()
+            .flat_map(|panels| panels.values())
+            .map(|panel| panel[member].clone())
+            .collect()
+    };
+    assert_eq!(
+        remembered(&together, "Id"),
+        [json!(G80SD_HERE)],
+        "{together}"
+    );
     let on_the_laptop = |zones: &str| -> usize {
         let mut layout = lbm_zones::ZonesLayout::from_xml(zones).unwrap();
         layout.set_remote_enterable(true);
@@ -4070,6 +4114,10 @@ async fn keeping_a_panels_inputs_apart_gives_the_remotes_half_its_zone() {
     assert_eq!(
         apart["SeparablePanels"].as_array().unwrap().len(),
         2,
+        "{apart}"
+    );
+    assert!(
+        remembered(&apart, "KeepInputsSeparate").contains(&json!(true)),
         "{apart}"
     );
     // Another layout, off until enabled: the user's Start runs it.

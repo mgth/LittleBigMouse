@@ -275,6 +275,16 @@ pub fn switch_failure_text(
     text
 }
 
+/// The panel memory the agent builds its layout with, from its state
+/// (`Snapshot::panels`): `None` from an agent that does not send it, which keeps it in
+/// the default configuration the window reads otherwise.
+pub fn panel_memory(snapshot: &Value) -> Option<lbm_layout::model::PanelMemory> {
+    let panels = snapshot.get("Panels").filter(|p| p.is_object())?;
+    let panels: std::collections::BTreeMap<String, lbm_store::PanelDto> =
+        serde_json::from_value(panels.clone()).ok()?;
+    Some(lbm_store::panel_memory::from_dtos(panels))
+}
+
 /// Merges `remotes` into a layout that holds this machine's monitors and nothing else
 /// yet (`lbm_display::peer::merge_peer`, in the order given).
 pub fn merge(layout: &mut Layout, remotes: &[Remote]) {
@@ -637,6 +647,35 @@ mod tests {
             separate_request("L", "M", true),
             json!({"LayoutId": "L", "Monitor": "M", "Separate": true})
         );
+    }
+
+    /// The memory the agent builds its layout with, as its state says: what the window
+    /// builds the same layout with, whichever configuration the agent reads.
+    #[test]
+    fn the_panel_memory_comes_from_the_agents_state() {
+        let memory = panel_memory(&json!({"Panels": {
+            "SAM/13:Odyssey G80SD_H1AK500000": {
+                "Id": "SAME035_H1AK500000", "Model": "SAME035", "KeepInputsSeparate": true,
+            },
+            "NOTHING": {"Later": 1},
+        }}))
+        .expect("said");
+        assert_eq!(
+            memory.into_iter().collect::<Vec<_>>(),
+            [(
+                "SAM/13:Odyssey G80SD_H1AK500000".to_owned(),
+                lbm_layout::model::PanelSettings {
+                    id: Some("SAME035_H1AK500000".into()),
+                    model: Some("SAME035".into()),
+                    keep_inputs_separate: true,
+                }
+            )]
+        );
+        assert_eq!(
+            panel_memory(&json!({"Panels": {}})),
+            Some(Default::default())
+        );
+        assert_eq!(panel_memory(&json!({})), None, "an agent that does not say");
     }
 
     #[test]

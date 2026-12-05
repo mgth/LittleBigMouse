@@ -71,6 +71,9 @@ pub struct Conversation {
     /// The monitors whose inputs can be kept apart, and whether they are, as the agent
     /// says in its state.
     pub separable_panels: Vec<crate::machines::SeparablePanel>,
+    /// The panel memory the agent builds its layout with, as its state says: `None`
+    /// from an agent that does not say.
+    pub panels: Option<lbm_layout::model::PanelMemory>,
     /// The other sharing tools the agent found running, as its state says.
     pub sharing: Vec<lbm_ipc::sharing::Running>,
     /// Whether anything has been heard from the agent yet.
@@ -231,6 +234,7 @@ impl Conversation {
         self.shortcut_unavailable = snapshot["ShortcutUnavailable"].as_str().map(str::to_owned);
         self.switch_failures = crate::machines::switch_failures(snapshot);
         self.separable_panels = crate::machines::separable_panels(snapshot);
+        self.panels = crate::machines::panel_memory(snapshot);
         // Absent from an older agent's state, and when there are none.
         self.sharing = serde_json::from_value(snapshot["InputSharing"].clone()).unwrap_or_default();
         // Through `update`, not written straight onto the state: the rule that ends a
@@ -290,6 +294,25 @@ mod tests {
         assert_eq!(state.engine, lbm_ui::Engine::Stopped);
         assert!(lbm_ui::can(&state, lbm_ui::Press::Start));
         assert!(lbm_ui::can(&state, lbm_ui::Press::Live));
+    }
+
+    /// The panel memory the agent builds its layout with is kept from its state: the
+    /// window builds the same layout with it.
+    #[test]
+    fn the_agents_panel_memory_is_kept_from_its_state() {
+        let mut agent = Conversation::after([(2, "Subscribe")]);
+        let mut state = lbm_ui::State::default();
+        let mut said = snapshot("Stopped", true);
+        said["Panels"] = json!({ "DEL4065_ABC123": { "KeepInputsSeparate": true } });
+        agent.said(
+            Message::Answer {
+                id: 2,
+                result: Ok(said),
+            },
+            &mut state,
+        );
+        let panels = agent.panels.expect("kept");
+        assert!(panels["DEL4065_ABC123"].keep_inputs_separate);
     }
 
     /// And an answer whose request nobody recorded must not be read as a state: that is

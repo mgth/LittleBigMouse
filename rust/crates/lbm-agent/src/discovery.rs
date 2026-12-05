@@ -51,6 +51,20 @@ impl Discovery {
         layout: &mut Layout,
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.populate_merged(layout, |_| {}, load)
+    }
+
+    /// [`Self::populate`] with the remotes merged by `merge` once this machine's
+    /// displays are mapped, before the id and the load. On Linux before the fallback
+    /// output too, which a panel only a remote shows now makes needless when the
+    /// backend says there is no output (`lbm_layout::linux::populate_merged`); without
+    /// a backend, the fallback output is this machine's screen, as without remotes.
+    pub fn populate_merged(
+        &self,
+        layout: &mut Layout,
+        merge: impl FnOnce(&mut Layout),
+        load: impl FnOnce(&mut Layout) -> io::Result<()>,
+    ) -> io::Result<()> {
         match self {
             #[cfg(windows)]
             Discovery::Windows => {
@@ -59,10 +73,18 @@ impl Discovery {
                     layout,
                     lbm_display::windows::thread_dpi_awareness(),
                     &tree.layout_input(),
-                    load,
+                    |layout| {
+                        merge(layout);
+                        load(layout)
+                    },
                 )
             }
-            _ => lbm_layout::linux::populate(layout, &self.outputs(), load),
+            // Nothing answers: this machine's screens are not known, not absent, and the
+            // fallback output stands for them whatever the remotes show.
+            Discovery::Fallback => {
+                lbm_layout::linux::populate_merged(layout, &[LinuxMonitor::fallback()], merge, load)
+            }
+            _ => lbm_layout::linux::populate_merged(layout, &self.outputs(), merge, load),
         }
     }
 

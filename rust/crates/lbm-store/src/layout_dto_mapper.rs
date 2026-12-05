@@ -162,11 +162,15 @@ pub fn apply_layout(
 /// C# `Apply(PhysicalMonitorModel, ModelDto)`: a model's stored size, borders and name.
 pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     let marked = dto.intrinsic_size == Some(true);
-    // A stored size that is the EDID timing this detection rejects is an earlier
-    // version's detection saved with the model, not a size the user set: it gives way
-    // to the current detection, as no stored size would (`MonitorModel::obsolete_size`).
-    // Any other stored size is applied, a calibrated one first among them.
+    // A stored size that is the EDID timing this detection rejects, saved by a version
+    // that did not check for it, is that version's detection saved with the model, not a
+    // size the user set: it gives way to the current detection, as no stored size would
+    // (`MonitorModel::obsolete_size`). Any other stored size is applied, a calibrated
+    // one first among them, and so is any size a version that checks saved: the user
+    // may set that very size (#849 review).
+    let checked = dto.edid_timing_checked == Some(true);
     let obsolete = match (dto.width, dto.height) {
+        _ if checked => false,
         (Some(w), Some(h)) => layout
             .model(pnp_code)
             .is_some_and(|m| m.is_obsolete_size(w, h)),
@@ -634,6 +638,9 @@ pub fn to_model_dto(model: &MonitorModel) -> ModelDto {
         // migration is still undecided and that the user has not changed: it stays
         // unmarked, so the next detection that can decide still migrates it.
         intrinsic_size: (!is_unresolved(model)).then_some(true),
+        // Whatever this size is, it is not an unchecked EDID timing's. Said only of a
+        // model whose detection rejects one, the only one it matters for.
+        edid_timing_checked: model.obsolete_size.is_some().then_some(true),
         ..Default::default()
     }
 }

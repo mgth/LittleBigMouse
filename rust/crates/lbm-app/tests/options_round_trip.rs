@@ -414,7 +414,10 @@ fn a_missing_excluded_file_is_unread_and_stays_missing() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Excluded.txt");
 
-    assert_eq!(lbm_app::settings::read_excluded(file.clone()), None);
+    assert_eq!(
+        lbm_app::settings::read_excluded(file.clone(), dir.path()),
+        None
+    );
     assert!(
         !file.exists(),
         "reading an absent excluded list created it: this window creates nothing"
@@ -433,7 +436,7 @@ fn an_excluded_file_is_read_the_way_the_daemon_reads_it() {
     )
     .unwrap();
 
-    let list = lbm_app::settings::read_excluded(file).expect("the file is there");
+    let list = lbm_app::settings::read_excluded(file, dir.path()).expect("the file is there");
     assert_eq!(
         list,
         vec![

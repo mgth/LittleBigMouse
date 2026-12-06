@@ -62,16 +62,19 @@ impl Backend {
     }
 
     /// C# `ILinuxMonitorSource.Query`: the outputs now, EDIDs read from sysfs. A source
-    /// that stopped answering gives none.
+    /// that stopped answering is an error (C# gives none): this machine's outputs are
+    /// then unknown, which the layout and the display signature tell from a report of
+    /// none (`lbm_layout::linux::reported_or_fallback`).
     pub fn query(self) -> Result<Vec<LinuxMonitor>, KScreenError> {
         match self {
             Backend::KScreen => match kscreen::run_kscreen_doctor() {
                 Some(json) => kscreen::parse(&json, &drm::read_all()),
-                None => Ok(Vec::new()),
+                None => Err(KScreenError::NoAnswer("kscreen-doctor")),
             },
-            Backend::XRandR => Ok(xrandr::run_xrandr()
-                .map(|stdout| xrandr::parse(&stdout, &drm::read_all()))
-                .unwrap_or_default()),
+            Backend::XRandR => match xrandr::run_xrandr() {
+                Some(stdout) => Ok(xrandr::parse(&stdout, &drm::read_all())),
+                None => Err(KScreenError::NoAnswer("xrandr")),
+            },
         }
     }
 }

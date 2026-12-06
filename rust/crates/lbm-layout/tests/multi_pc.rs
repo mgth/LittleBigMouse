@@ -1611,6 +1611,25 @@ fn a_half_kept_apart_keeps_its_model_while_the_other_machine_is_away() {
         layout.monitor(shared_id()).unwrap().model,
         lbm_layout::model::split_model_code("DEL4065", shared_id())
     );
+
+    // Nor does a scale or a place saved on it: the layout of the half is another
+    // profile than the whole panel's, though the monitor is the same one by its id.
+    let mut whole = Layout::new(design_options());
+    lbm_layout::linux::populate_merged(
+        &mut whole,
+        &[output(
+            "DP-1",
+            0.0,
+            2560.0,
+            1440.0,
+            edid("DEL", "4065", "ABC123", 597.0, 336.0),
+        )],
+        |_| {},
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    assert_eq!(whole.id, shared_id());
+    assert_eq!(layout.id, format!("{}~apart", shared_id()));
 }
 
 /// A master with no output of its own, two screens of a remote shown and nothing placed
@@ -1670,4 +1689,129 @@ fn the_fallback_output_comes_when_nothing_is_on_a_desktop_or_nothing_answers() {
         monitor_ids(&unknown),
         ["FALLBACK".to_owned(), "SAME031_H1AK500000".to_owned()]
     );
+}
+
+/// Twins reporting one panel key on both machines, one of them split before the other
+/// was connected: the choice, stored under that key, cannot say which of them it was
+/// made for, and both pairs merge as they do without it, rather than both split (#849
+/// review).
+#[test]
+fn twins_of_one_key_on_both_machines_merge_whatever_was_chosen_for_that_key() {
+    let dell = |connector: &str, x: f64| {
+        output(
+            connector,
+            x,
+            2560.0,
+            1440.0,
+            edid("DEL", "4065", "ABC123", 597.0, 336.0),
+        )
+    };
+    let build = |kept_apart: bool| {
+        let mut layout = Layout::new(design_options());
+        if kept_apart {
+            layout.set_keep_inputs_separate(shared_id(), true);
+        }
+        lbm_layout::linux::populate_merged(
+            &mut layout,
+            &[dell("DP-1", 0.0), dell("DP-3", 2560.0)],
+            |layout| {
+                merge_remote(
+                    layout,
+                    LAPTOP,
+                    "laptop",
+                    &[
+                        remote("A", "HDMI-1", Some(shared_id()), 0, 1920, 1080),
+                        remote("B", "HDMI-2", Some(shared_id()), 1920, 1920, 1080),
+                    ],
+                )
+            },
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        let mut monitors: Vec<(String, Vec<String>, String)> = layout
+            .monitors()
+            .iter()
+            .map(|m| (m.id.clone(), m.sources.clone(), m.model.clone()))
+            .collect();
+        monitors.sort();
+        monitors
+    };
+    let merged = build(false);
+    assert!(
+        merged.iter().any(|(_, sources, _)| sources.len() == 2),
+        "{merged:?}"
+    );
+    assert_eq!(build(true), merged);
+}
+
+/// A panel learnt through three inputs, two of them shown when its inputs are kept
+/// apart: the third is kept apart with them, so that its half, when it comes back, is
+/// one whose choice can be cleared rather than one merged again with no choice of its
+/// own (#849 review).
+#[test]
+fn keeping_a_panel_apart_takes_the_inputs_learnt_for_it_that_are_away() {
+    let mut layout = with_laptop();
+    let id = shared_id().to_owned();
+    for key in [shared_id(), "DEL4066_ABC123"] {
+        layout.panels.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some(id.clone()),
+                model: Some("DEL4065".to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    // Learnt for another panel: not this one's.
+    layout.panels.insert(
+        "LEN40A1_8".to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("LEN40A1_8".to_owned()),
+            ..Default::default()
+        },
+    );
+    let monitor = layout.monitor(&id).unwrap().clone();
+    let memory = lbm_layout::model::with_inputs_separate(&layout.panels, &layout, &monitor, true);
+    let third = memory.get("DEL4066_ABC123").expect("kept");
+    assert!(third.keep_inputs_separate);
+    assert!(third.inputs.contains(&"DEL4066_ABC123".to_owned()));
+    assert!(third.inputs.contains(&id));
+    assert!(!memory["LEN40A1_8"].keep_inputs_separate);
+
+    // Merged again from either, all three are.
+    let merged = lbm_layout::model::with_inputs_separate(&memory, &layout, &monitor, false);
+    assert!(
+        merged.values().all(|s| !s.keep_inputs_separate),
+        "{merged:?}"
+    );
+}
+
+/// Two inputs learnt for one panel, both on the remote now and none here: the id they
+/// both remember is taken by neither, whichever the remote lists first, rather than by
+/// the first one (#849 review).
+#[test]
+fn a_remembered_id_two_inputs_would_take_goes_to_neither() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    for key in ["DEL4065_ABC123", "DEL4066_ABC123"] {
+        memory.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some("DEL4067_ABC123".to_owned()),
+                model: Some("DEL4067".to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    let a = remote("A", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080);
+    let b = remote("B", "HDMI-2", Some("DEL4066_ABC123"), 1920, 1920, 1080);
+    let mut seen = Vec::new();
+    for displays in [[a.clone(), b.clone()], [b, a]] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        let ids = monitor_ids(&layout);
+        assert!(!ids.contains(&"DEL4067_ABC123".to_owned()), "{ids:?}");
+        seen.push(ids);
+    }
+    assert_eq!(seen[0], seen[1]);
 }

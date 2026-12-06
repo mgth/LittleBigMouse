@@ -112,6 +112,12 @@ pub trait AgentWorld: World {
         None
     }
 
+    /// The excluded-processes file the agent reads and writes (`Snapshot::excluded_file`);
+    /// `None` for a world that keeps it in no file.
+    fn excluded_file(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// The panels whose input to read after a rebuild (`input_switch::reads`); none by
     /// default.
     fn input_reads(&self, _publishing: bool) -> Vec<crate::input_switch::InputRead> {
@@ -314,6 +320,34 @@ pub struct SystemWorld<S, P> {
     /// not store: written again at the next rebuild until it is, or a restart that
     /// only sees the panel through another input would rename it.
     panels_unsaved: bool,
+    /// Whether [`Self::panels`] holds what the store holds: false until a read of it
+    /// succeeds. Until then the memory is only what the rebuilds learnt, and the store
+    /// is read again at every rebuild: once it can be, what it holds comes back, with
+    /// what was learnt meanwhile laid over it, rather than written over by the little
+    /// the agent knew.
+    panels_read: bool,
+}
+
+/// `path` from the root, against this process's working directory when relative, as
+/// it stands for this process: what another process (the window) can be told.
+fn absolute(path: &std::path::Path) -> std::path::PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// What the rebuilds learnt of the panels while the store could not be read, laid over
+/// what it holds once it can: the ids and models learnt replace the stored ones, and
+/// whatever else is stored of a panel (its inputs kept apart, which cannot be chosen
+/// while the store is unreadable) stays.
+fn learnt_over(stored: &mut PanelMemory, learnt: PanelMemory) {
+    for (key, settings) in learnt {
+        let entry = stored.entry(key).or_default();
+        if settings.id.is_some() {
+            entry.id = settings.id;
+        }
+        if settings.model.is_some() {
+            entry.model = settings.model;
+        }
+    }
 }
 
 /// The two places the wallpaper lives.
@@ -340,21 +374,31 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             switching: Vec::new(),
             panels: None,
             panels_unsaved: false,
+            panels_read: false,
         }
     }
 
-    /// The panel memory, read from the store the first time. A store that cannot be
-    /// read gives none: the merge then does what a first run does.
+    /// The panel memory, read from the store until a read succeeds. A store that
+    /// cannot be read gives what the rebuilds learnt meanwhile, none at first: the
+    /// merge then does what a first run does. Once it can be read, the ids and models
+    /// learnt meanwhile are laid over what it holds ([`learnt_over`]).
     fn panel_memory(&mut self) -> &mut PanelMemory {
-        let store = self.persistence.store();
-        self.panels
-            .get_or_insert_with(|| match lbm_store::panel_memory::read(store) {
-                Ok(memory) => memory,
-                Err(error) => {
-                    eprintln!("[lbm-agent] could not read the panel memory: {error}");
-                    PanelMemory::new()
+        if !self.panels_read {
+            match lbm_store::panel_memory::read(self.persistence.store()) {
+                Ok(mut stored) => {
+                    if let Some(learnt) = self.panels.take() {
+                        learnt_over(&mut stored, learnt);
+                    }
+                    self.panels = Some(stored);
+                    self.panels_read = true;
                 }
-            })
+                Err(error) if self.panels.is_none() => {
+                    eprintln!("[lbm-agent] could not read the panel memory: {error}");
+                }
+                Err(_) => {}
+            }
+        }
+        self.panels.get_or_insert_with(PanelMemory::new)
     }
 
     /// Stores the panel memory; left to store again ([`Self::panels_unsaved`]) when it
@@ -487,27 +531,30 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
 
 impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
     /// This machine's signature, followed, while remotes are merged, by a hash of
-    /// their screens: a remote linking, leaving or changing its screens has to be a
-    /// change here, or the settle loop would take the rebuild for one with nothing to
-    /// do. Unchanged when there is no remote, so nothing is rebuilt on that account.
+    /// their screens, and, while panels are kept apart, by a hash of which: a remote
+    /// linking, leaving or changing its screens, or a panel split or merged again, has
+    /// to be a change here, or the settle loop would take the rebuild for one with
+    /// nothing to do. Plain when there is neither, so nothing is rebuilt on that
+    /// account.
     fn display_signature(&mut self) -> String {
-        let local = self.discovery.signature();
-        if self.remotes.is_empty() {
-            return local;
+        let mut signature = self.discovery.signature();
+        if !self.remotes.is_empty() {
+            let remotes = serde_json::to_string(&self.remotes).unwrap_or_default();
+            signature.push_str(&format!(
+                "|remotes:{}",
+                lbm_ipc::protocol::fingerprint(&remotes)
+            ));
         }
-        let remotes = serde_json::to_string(&self.remotes).unwrap_or_default();
-        // The panels kept apart decide which monitors the merge makes: choosing it is a
-        // change of the displays as the layout sees them.
+        // The panels kept apart decide which monitors the layout makes, with or
+        // without a remote: a half kept apart has its own model even while the other
+        // machine is away, so merging it again from the half still here is a change of
+        // the displays as the layout sees them, though no output moved.
         let separate: Vec<&str> = self
             .panel_memory()
             .iter()
             .filter(|(_, s)| s.keep_inputs_separate)
             .map(|(key, _)| key.as_str())
             .collect();
-        let mut signature = format!(
-            "{local}|remotes:{}",
-            lbm_ipc::protocol::fingerprint(&remotes)
-        );
         if !separate.is_empty() {
             let separate = separate.join("\n");
             signature.push_str(&format!(
@@ -683,11 +730,14 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         self.panels.clone()
     }
 
+    /// Absolute: a window started from another working directory than this agent
+    /// would read another configuration through a relative `--config-dir`.
     fn config_dir(&self) -> Option<std::path::PathBuf> {
-        self.persistence
-            .store()
-            .directory()
-            .map(std::path::Path::to_path_buf)
+        self.persistence.store().directory().map(absolute)
+    }
+
+    fn excluded_file(&self) -> Option<std::path::PathBuf> {
+        Some(absolute(&self.persistence.excluded_list_file()))
     }
 
     fn set_active_source(

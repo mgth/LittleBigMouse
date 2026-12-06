@@ -214,11 +214,14 @@ pub fn end_preview() -> (&'static str, Value) {
 ///
 /// The parser is reused rather than reimplemented: what comes out of it is what the
 /// daemon is handed, so the list the user edits and the list that filters are one list.
-pub fn read_excluded(file: std::path::PathBuf) -> Option<Vec<String>> {
+pub fn read_excluded(
+    file: std::path::PathBuf,
+    config_dir: &std::path::Path,
+) -> Option<Vec<String>> {
     if !file.is_file() {
         return None;
     }
-    let store = lbm_store::JsonLayoutStore::new(lbm_store::lbm_paths::config_dir());
+    let store = lbm_store::JsonLayoutStore::new(config_dir);
     let at = file.clone();
     let mut persistence = lbm_store::ExcludedListPersistence::new(move || at.clone());
     let mut list = Vec::new();

@@ -490,6 +490,50 @@ fn a_size_saved_through_an_input_without_a_rejected_timing_applies_through_one_w
     assert_eq!((size.width(), size.height()), (300.0, 340.0));
 }
 
+/// An old size, saved before sizes were checked against a rejected timing, loaded
+/// through an input that rejects none and saved again unchanged: nothing checked it, and
+/// an input that rejects that very size still gives it way to its detection (#849
+/// review); edited, it is the user's and applies through any input.
+#[test]
+fn an_old_size_saved_again_unchanged_is_not_said_checked() {
+    let store = FakeStore::default();
+    store.models.borrow_mut().insert(
+        PNP.to_owned(),
+        ModelDto {
+            width: Some(300.0),
+            height: Some(340.0),
+            intrinsic_size: Some(true),
+            ..ModelDto::default()
+        },
+    );
+    let (_dir, mut persistence) = new_persistence(&store);
+    let mut through_dp = new_layout_with_obsolete_size(None);
+    persistence.load(&mut through_dp).unwrap();
+    assert_eq!(model(&through_dp).physical_size.width(), 300.0);
+    let saved = lbm_store::layout_dto_mapper::to_model_dto(model(&through_dp));
+    assert_eq!(saved.edid_timing_checked, None, "nothing checked it");
+
+    store.models.borrow_mut().insert(PNP.to_owned(), saved);
+    let mut through_hdmi = new_layout_with_obsolete_size(Some((300.0, 340.0)));
+    persistence.load(&mut through_hdmi).unwrap();
+    assert_eq!(model(&through_hdmi).physical_size.width(), 600.0);
+    // Through an input that rejects a timing it was checked against: said so.
+    assert_eq!(
+        lbm_store::layout_dto_mapper::to_model_dto(model(&through_hdmi)).edid_timing_checked,
+        Some(true)
+    );
+
+    // Edited, it is the user's.
+    through_dp.edit_model(PNP, |size, _| {
+        size.set_fixed_aspect_ratio(false);
+        size.set_width(301.0);
+    });
+    assert_eq!(
+        lbm_store::layout_dto_mapper::to_model_dto(model(&through_dp)).edid_timing_checked,
+        Some(true)
+    );
+}
+
 /// A panel whose inputs were just kept apart: its half has no model of its own stored
 /// yet, and starts from the whole panel's calibration (borders, name), not from the
 /// detection; once saved, its own record is the one read (#849 review).
@@ -543,6 +587,39 @@ fn a_half_just_kept_apart_starts_from_the_whole_panels_calibration() {
     );
     persistence.load(&mut layout).unwrap();
     assert_eq!(model(&layout).physical_size.width(), 300.0);
+}
+
+/// The same, through an input reporting another product code than the one the whole
+/// panel was calibrated under (DisplayPort and HDMI often do): the model remembered for
+/// the panel is the one it starts from (#849 review).
+#[test]
+fn a_half_through_another_product_code_starts_from_the_remembered_panel_model() {
+    let mut layout = new_layout();
+    let mut shown = monitor(&layout).clone();
+    shown.panel_key = Some("TST1234_1".to_owned());
+    layout.add_or_update_monitor(shown);
+    layout.set_keep_inputs_separate("TST1234_1", true);
+    layout.panels.get_mut("TST1234_1").unwrap().model = Some("DPC0001".to_owned());
+    layout.split_models_of_separate_inputs();
+
+    let store = FakeStore::default();
+    store.models.borrow_mut().insert(
+        "DPC0001".to_owned(),
+        ModelDto {
+            width: Some(600.0),
+            height: Some(340.0),
+            pnp_name: Some("Calibrated".to_owned()),
+            intrinsic_size: Some(true),
+            edid_timing_checked: Some(true),
+            ..ModelDto::default()
+        },
+    );
+    let (_dir, mut persistence) = new_persistence(&store);
+    persistence.load(&mut layout).unwrap();
+    assert_eq!(
+        model(&layout).pnp_device_name.as_deref(),
+        Some("Calibrated")
+    );
 }
 
 /// Any other stored size is the user's, calibrated or not, and applies.

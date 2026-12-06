@@ -88,7 +88,9 @@ pub fn set_keep_inputs_separate(memory: &mut PanelMemory, key: &str, separate: b
 ///
 /// Kept apart under the panel key of each of its inputs ([`Layout::input_keys`]), each
 /// recording all of them: a panel two machines show is one monitor with a source per
-/// machine when the choice is made, and every input it has is there to be read.
+/// machine when the choice is made. With them, the keys learnt for the panel before
+/// (remembered with its id) that no monitor shows now: an input away when the choice
+/// is made is kept apart too, and its half can merge the panel again when it returns.
 ///
 /// Merged again under those keys, and under every key any of them recorded: either
 /// half undoes the split, whichever halves are seen then. A choice stored under one of
@@ -100,8 +102,30 @@ pub fn with_inputs_separate(
     separate: bool,
 ) -> PanelMemory {
     let mut memory = memory.clone();
-    let keys = layout.input_keys(monitor);
+    let mut keys = layout.input_keys(monitor);
     if separate {
+        // The inputs learnt for this panel before and not plugged in now (a third
+        // input, a machine away): remembered under their own keys with the id the panel
+        // has, and no other monitor showing them. Left out, such an input would merge
+        // the panel back on its return, with no choice left to clear on its half.
+        let others: Vec<String> = layout
+            .monitors()
+            .iter()
+            .filter(|m| m.id != monitor.id)
+            .flat_map(|m| layout.input_keys(m))
+            .collect();
+        let learnt: Vec<String> = memory
+            .iter()
+            .filter(|(key, settings)| {
+                settings.id.as_deref() == Some(monitor.id.as_str())
+                    && !is_panel_identity(key)
+                    && !keys.contains(key)
+                    && !others.contains(key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.extend(learnt);
+        keys.sort();
         for key in &keys {
             let entry = memory.entry(key.clone()).or_default();
             entry.keep_inputs_separate = true;
@@ -126,6 +150,13 @@ pub fn with_inputs_separate(
         }
     }
     memory
+}
+
+/// Whether a key of the memory is a [`super::panel_identity`] rather than a
+/// [`super::panel_key`]: an identity has `/` after the three letters of the
+/// manufacturer, where a panel key has its product code or `_`.
+fn is_panel_identity(key: &str) -> bool {
+    key.get(3..4) == Some("/")
 }
 
 /// The code of the model a half of a panel kept apart is calibrated under: the model
@@ -196,11 +227,38 @@ impl Layout {
     }
 
     /// Whether the user wants the inputs of `monitor`'s panel kept apart: any of its
-    /// inputs is.
+    /// inputs is, and that input's key names one panel ([`Self::key_is_ambiguous`]).
     pub fn keeps_inputs_separate(&self, monitor: &Monitor) -> bool {
-        self.input_keys(monitor)
-            .iter()
-            .any(|key| keeps_inputs_separate(&self.panels, Some(key)))
+        self.input_keys(monitor).iter().any(|key| {
+            keeps_inputs_separate(&self.panels, Some(key)) && !self.key_is_ambiguous(key)
+        })
+    }
+
+    /// Whether two monitors show the panel key `key` through one machine: twins
+    /// reporting one serial, which a choice stored under that key cannot tell apart. The
+    /// two halves of a panel kept apart show it through a machine each.
+    pub fn key_is_ambiguous(&self, key: &str) -> bool {
+        let mut seen: Vec<Option<&str>> = Vec::new();
+        for monitor in &self.monitors {
+            if !self.input_keys(monitor).iter().any(|k| k == key) {
+                continue;
+            }
+            let mut hosts: Vec<Option<&str>> = monitor
+                .sources
+                .iter()
+                .filter_map(|id| self.source(id))
+                .map(|s| s.source.host.as_deref())
+                .collect();
+            hosts.sort_unstable();
+            hosts.dedup();
+            for host in hosts {
+                if seen.contains(&host) {
+                    return true;
+                }
+                seen.push(host);
+            }
+        }
+        false
     }
 
     /// [`set_keep_inputs_separate`] of the layout's memory.
@@ -267,10 +325,36 @@ impl Layout {
                 pnp_code: code.to_owned(),
                 detected_size: None,
                 unresolved_stored_size: None,
+                unchecked_stored_size: None,
                 ..whole.unwrap_or_else(|| MonitorModel::new(code))
             });
             self.monitors[i].model = code;
         }
+    }
+
+    /// The model codes a half of a panel kept apart starts from while it has no
+    /// calibration of its own stored: the whole panel's, as this input reports it, then
+    /// as remembered for the panel under any of its inputs ([`PanelSettings::model`]),
+    /// which another input reporting another product code (DisplayPort and HDMI often
+    /// do) gave it. Nothing for a monitor that is not such a half.
+    pub fn whole_panel_models(&self, monitor: &Monitor) -> Vec<String> {
+        let panel = panel_model_code(&monitor.model);
+        if panel == monitor.model {
+            return Vec::new();
+        }
+        let mut codes = vec![panel.to_owned()];
+        let remembered = self
+            .input_keys(monitor)
+            .into_iter()
+            .chain(self.input_identities(monitor))
+            .filter_map(|key| self.panels.get(&key)?.model.clone());
+        for code in remembered {
+            let code = panel_model_code(&code).to_owned();
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        codes
     }
 
     /// Whether the monitor's sources are on more than one machine: a panel two

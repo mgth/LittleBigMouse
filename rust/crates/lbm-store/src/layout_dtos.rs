@@ -421,8 +421,10 @@ pub struct ModelDto {
     /// user set it or that version detected it, and it is applied even when it equals
     /// the rejected timing (a picture-by-picture half can), whichever input of the panel
     /// loads it. Written on every model, the detection's of the input that saved it
-    /// rejecting no timing or not. Absent on a size an earlier version may have taken
-    /// from that timing, which then gives way to the detection. Not in C#.
+    /// rejecting no timing or not, but one whose size is still an old stored one no
+    /// detection has checked (`MonitorModel::unchecked_stored_size`). Absent on a size
+    /// an earlier version may have taken from that timing, which then gives way to the
+    /// detection. Not in C#.
     ///
     /// [`MonitorModel::obsolete_size`]: lbm_layout::model::MonitorModel::obsolete_size
     #[serde(skip_serializing_if = "Option::is_none")]

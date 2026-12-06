@@ -148,6 +148,11 @@ pub enum Request {
     Hello {
         #[serde(rename = "Client", default)]
         client: String,
+        /// What the frontend does that an older one of the same [`PROTOCOL`] does not,
+        /// as [`CAPABILITIES`] says of the agent: `SeparateInputs`, the window builds a
+        /// layout with other machines by this agent's rules. Absent from an older one.
+        #[serde(rename = "Capabilities", default)]
+        capabilities: Vec<String>,
     },
     /// The agent's state now.
     Snapshot,
@@ -514,6 +519,11 @@ pub struct Snapshot {
     /// send them back. `None` from an agent whose store keeps no files. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
+    /// The excluded-processes file the agent reads and writes (`--data-dir` moves it):
+    /// the window reads the list it edits from there, or an edit would send another
+    /// list over the agent's. Absolute, as [`Self::config_dir`] is. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_file: Option<String>,
     /// The other machine that receives the mouse and the keyboard now, by the name it
     /// goes by here (multi-PC mode, this machine its master); `None` when this machine
     /// does. Follows the pointer across the border. Additive.

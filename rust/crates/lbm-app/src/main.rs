@@ -165,10 +165,12 @@ struct App {
     /// Why the agent refused the last `SetInputsSeparate`, and for which monitor: said
     /// beside that monitor's checkbox.
     separate_refused: Option<(String, String)>,
-    /// The panel memory the agent's state said when a `SetInputsSeparate` was sent:
-    /// until its state says another, the change is not made yet, and the refresh is
-    /// held ([`lbm_app::refresh::Refresh::hold`]) so that nothing is edited meanwhile.
-    separate_from: Option<Option<lbm_layout::model::PanelMemory>>,
+    /// The panel memory and the layout revision the agent's state said when a
+    /// `SetInputsSeparate` was sent: until its state says another memory *and* another
+    /// layout (the rebuild the change sets off), the change is not made yet, and the
+    /// refresh is held ([`lbm_app::refresh::Refresh::hold`]) so that nothing is edited
+    /// meanwhile.
+    separate_from: Option<SeparateFrom>,
     /// The model sizes of each document in flight, by request id: what the agent holds
     /// once it answers it. An old agent compares the next document with those.
     held_pending: HashMap<u64, lbm_app::properties::Held>,
@@ -287,12 +289,14 @@ fn icons_root() -> Option<PathBuf> {
 /// The layout comes back whole rather than reduced to its screens, because the window
 /// keeps it: a drag writes a position into it and [`screens_of`] reads the result.
 ///
-/// **Two orders, and the second is the agent's.** Without remotes this is what it has
-/// always been: `populate` with no loader, then the store over the placed result. With
-/// remotes it is [`lbm_app::machines::build`] — this machine's monitors, the remotes
-/// merged, the id, the store, then the placement — because the layout id must be the
-/// one the agent computes over the same monitors, and a remote monitor never placed is
-/// put to the right of the others only once the store has said where the rest are.
+/// **The agent's order, always**: this machine's monitors, the remotes merged (with
+/// remotes, [`lbm_app::machines::build`] on Windows), the id, the store, then the
+/// placement. The layout id must be the one the agent computes over the same monitors;
+/// a remote monitor never placed is put to the right of the others only once the store
+/// has said where the rest are; and a monitor whose stored calibration changes its
+/// width (a half of a panel kept apart) has its neighbours placed from that width, as
+/// the agent places them. The store used to be read after the placement without
+/// remotes, which put a neighbour of such a half 300 mm further than the agent did.
 fn detect(
     remotes: &[lbm_app::machines::Remote],
     panels: Option<lbm_layout::model::PanelMemory>,
@@ -304,8 +308,9 @@ fn detect(
     // agent that does not say.
     layout.panels = panels.unwrap_or_else(|| read_panel_memory(config_dir));
     let mut reports = HashMap::new();
-    // The model sizes before the store is applied, taken inside the remote path, where
-    // the store is applied before the placement.
+    // The model sizes before the store is applied, taken by the loader, which applies
+    // it before the placement.
+    #[cfg(windows)]
     let mut detected = None;
 
     #[cfg(windows)]
@@ -322,11 +327,18 @@ fn detect(
                 }
                 let monitors = tree.layout_input();
                 if remotes.is_empty() {
+                    // The store before the placement, as the agent loads it: a half of a
+                    // panel kept apart has its own calibrated width, and placing its
+                    // neighbours from the detected one left a gap the agent does not have.
                     lbm_layout::windows::populate(
                         &mut layout,
                         lbm_display::windows::thread_dpi_awareness(),
                         &monitors,
-                        |_| Ok::<(), std::convert::Infallible>(()),
+                        |layout| {
+                            detected = Some(lbm_app::properties::Detected::of(layout));
+                            read_stored(layout, config_dir);
+                            Ok::<(), std::convert::Infallible>(())
+                        },
                     )
                     .is_ok()
                 } else {
@@ -376,33 +388,10 @@ fn detect(
                 lbm_app::properties::report(&report),
             );
         }
-        if remotes.is_empty() {
-            // No loader: nothing is read from the store and nothing is written to it.
-            // The window shows the screens as they are, not as a saved profile arranges
-            // them.
-            lbm_layout::linux::populate(&mut layout, &outputs, |_| {
-                Ok::<(), std::convert::Infallible>(())
-            })
-            .is_ok()
-        } else {
-            // The agent's `populate_merged`: the fallback output only when no source
-            // is on a desktop once the remotes are merged, unless no backend answers,
-            // when it stands for this machine's screens whatever the remotes show (the
-            // agent's `Discovery::populate_merged`).
-            let outputs = lbm_layout::linux::reported_or_fallback(reported);
-            lbm_layout::linux::populate_merged(
-                &mut layout,
-                &outputs,
-                |layout| lbm_app::machines::merge(layout, remotes),
-                |layout| {
-                    detected = Some(lbm_app::properties::Detected::of(layout));
-                    read_stored(layout, config_dir);
-                    Ok::<(), std::convert::Infallible>(())
-                },
-            )
-            .is_ok()
-        }
+        Some(build_linux(&mut layout, reported, remotes, config_dir))
     };
+    #[cfg(not(windows))]
+    let (built, detected) = (built.is_some(), built);
 
     if !built {
         return None;
@@ -417,6 +406,38 @@ fn detect(
     };
     let detected = detected.with_loaded(&layout);
     Some((Box::new(layout), reports, detected))
+}
+
+/// This machine's outputs as a backend reported them (`None` when none answered or the
+/// one that did failed) and the remotes' screens, built into `layout` as the agent's
+/// `populate_merged` builds them, with the store at `config_dir`: the model sizes as
+/// detected, before the store applies.
+///
+/// The store before the placement, whether or not remotes are merged: a half of a panel
+/// kept apart has its own calibrated width, and placing its neighbours from the
+/// detected one left a gap the agent does not have. The fallback output when no source
+/// is on a desktop once the remotes are merged, or when no backend answers
+/// (`reported_or_fallback`, as the agent's `Discovery` does).
+#[cfg(not(windows))]
+fn build_linux(
+    layout: &mut Layout,
+    reported: Option<Vec<lbm_layout::linux::LinuxMonitor>>,
+    remotes: &[lbm_app::machines::Remote],
+    config_dir: &std::path::Path,
+) -> lbm_app::properties::Detected {
+    let outputs = lbm_layout::linux::reported_or_fallback(reported);
+    let mut detected = None;
+    let Ok(()) = lbm_layout::linux::populate_merged(
+        layout,
+        &outputs,
+        |layout| lbm_app::machines::merge(layout, remotes),
+        |layout| {
+            detected = Some(lbm_app::properties::Detected::of(layout));
+            read_stored(layout, config_dir);
+            Ok::<(), std::convert::Infallible>(())
+        },
+    );
+    detected.expect("populate_merged loads once")
 }
 
 /// The panel memory the agent keeps (`panels.json`), read: nothing when it cannot be.
@@ -672,6 +693,11 @@ impl App {
         }
     }
 
+    /// Whether anything is edited and not saved: the layout, or the wallpaper.
+    fn unsaved(&self) -> bool {
+        self.dirty() || self.wallpaper.dirty()
+    }
+
     fn dirty(&self) -> bool {
         match (&self.layout, &self.saved) {
             (Some(layout), Some(reference)) => !reference.holds(layout),
@@ -723,7 +749,8 @@ impl App {
                 self.switching = None;
                 self.separating = None;
                 self.separate_from = None;
-                self.refresh.release(false);
+                // Whatever became of a change asked before: read again what the layout is.
+                self.refresh.release(true);
                 if self.machines.offered {
                     self.machines_request("Peers", serde_json::json!({}));
                 }
@@ -751,7 +778,10 @@ impl App {
                 self.switching = None;
                 self.separating = None;
                 self.separate_from = None;
-                self.refresh.release(false);
+                // The change may have been made, or half made: the layout shown is not
+                // known to be the one the system has, and is read again rather than
+                // edited (#849 review).
+                self.refresh.release(true);
                 self.held_pending.clear();
                 self.state = lbm_ui::State::default();
                 self.previewed = None;
@@ -774,6 +804,15 @@ impl App {
             .config_dir
             .clone()
             .unwrap_or_else(lbm_store::lbm_paths::config_dir)
+    }
+
+    /// The excluded-processes file this window reads: the agent's, as it says, else the
+    /// default one.
+    fn excluded_file(&self) -> std::path::PathBuf {
+        self.agent
+            .excluded_file
+            .clone()
+            .unwrap_or_else(lbm_store::layout_persistence::default_excluded_list_file)
     }
 
     /// Why the layout with other machines cannot be read here: the agent running
@@ -810,6 +849,7 @@ impl App {
         let remotes = self.machines.remotes.clone();
         let panels = self.agent.panels.clone();
         let config_dir = self.config_dir();
+        let excluded_file = self.excluded_file();
         std::thread::spawn(move || {
             let Some((layout, reports, detected)) = detect(&remotes, panels, &config_dir) else {
                 let _ = found.send(Found::DetectionFailed { generation });
@@ -822,9 +862,7 @@ impl App {
                     layout,
                     reports,
                     detected,
-                    excluded: lbm_app::settings::read_excluded(
-                        lbm_store::layout_persistence::default_excluded_list_file(),
-                    ),
+                    excluded: lbm_app::settings::read_excluded(excluded_file, &config_dir),
                 })
                 .is_err()
             {
@@ -1232,7 +1270,7 @@ impl App {
         let separate = panel.separate;
         // Splitting or merging changes the monitors, hence the layout: an edit not saved
         // would be one of a layout the agent no longer has, kept only to be discarded.
-        let dirty = self.dirty();
+        let dirty = self.unsaved();
         let enabled = !layout.is_virtual()
             && !dirty
             && !self.refresh.pending()
@@ -1257,7 +1295,7 @@ impl App {
     /// no document can say. Nothing either while an edit is unsaved
     /// ([`Self::inputs_separate`]).
     fn separate_inputs(&mut self, monitor: &str, separate: bool) {
-        if self.separating.is_some() || self.dirty() {
+        if self.separating.is_some() || self.unsaved() {
             return;
         }
         let (Some(layout), Some(requests)) = (self.layout.as_deref(), &self.requests) else {
@@ -1270,7 +1308,10 @@ impl App {
         {
             self.separate_refused = None;
             self.separating = Some((self.next_id, monitor.to_owned()));
-            self.separate_from = Some(self.agent.panels.clone());
+            self.separate_from = Some(SeparateFrom {
+                panels: self.agent.panels.clone(),
+                layout: self.agent.layout.clone(),
+            });
             // From the request to the rebuilt layout: an edit made meanwhile would be one
             // of the layout the agent is replacing (#849 review).
             self.refresh.hold();
@@ -1572,13 +1613,14 @@ impl App {
                 lbm_ui::Effect::EndPreview => self.end_preview(),
             }
         }
-        // The change of a panel's inputs is in the agent's state: the read that follows
-        // builds the layout with it, and adopting that read ends the wait for edits.
+        // The change of a panel's inputs is in the agent's state, and so is the layout
+        // it rebuilt with it: the read that follows builds that layout, and adopting it
+        // ends the wait for edits. The memory alone is said before the rebuild, and a
+        // read then would be of the layout the agent is replacing (#849 review).
         if self.separating.is_none()
-            && self
-                .separate_from
-                .as_ref()
-                .is_some_and(|before| *before != self.agent.panels)
+            && self.separate_from.as_ref().is_some_and(|before| {
+                before.panels != self.agent.panels && before.layout != self.agent.layout
+            })
         {
             self.separate_from = None;
             self.refresh.release(true);
@@ -3443,7 +3485,11 @@ impl eframe::App for App {
         if self.refresh.pending() {
             egui::Panel::top("display-change").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if self.dirty() {
+                    if let Some(why) = self.merge_rules_mismatch() {
+                        // No reload can help, edits or not: the agent must be restarted,
+                        // and the edits stay until it is (#849 review).
+                        ui.label(why);
+                    } else if self.dirty() {
                         ui.label("Displays changed or the agent reconnected. Your unsaved edits are kept until you reload.");
                         if ui.add_enabled(self.detecting.is_none(), egui::Button::new("Discard edits and reload screens")).clicked() {
                             self.read_displays(&ctx, true);
@@ -4980,6 +5026,13 @@ mod lifecycle_tests {
     }
 }
 
+/// What the agent's state said when a `SetInputsSeparate` was sent
+/// (`App::separate_from`).
+struct SeparateFrom {
+    panels: Option<lbm_layout::model::PanelMemory>,
+    layout: Option<lbm_app::refresh::Stamp>,
+}
+
 /// The multi-PC mode in the window (docs/multi-pc.md, lot 7): what the window asks, what
 /// it shows of another machine's monitors, and what it keeps away from them.
 #[cfg(test)]
@@ -4989,6 +5042,79 @@ mod machines_tests {
     use serde_json::json;
 
     const LAPTOP: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    /// A monitor whose stored model is narrower than detected (a half of a panel kept
+    /// apart, calibrated, its other machine away): its neighbour is placed against the
+    /// stored width, as the agent places it, not the detected one. The window used to
+    /// place first and read the store after, which left a gap the agent did not have,
+    /// and a save from that map stored it (#849 review).
+    #[cfg(not(windows))]
+    #[test]
+    fn the_window_places_its_monitors_from_their_stored_sizes_as_the_agent_does() {
+        use lbm_layout::linux::LinuxMonitor;
+
+        let left = LinuxMonitor {
+            connector_name: "DP-1".into(),
+            ..LinuxMonitor::fallback()
+        };
+        let right = LinuxMonitor {
+            connector_name: "DP-2".into(),
+            logical_x: left.logical_width,
+            primary: false,
+            ..left.clone()
+        };
+        let outputs = vec![left, right];
+        // The gap between the two monitors' left edges: the left one's width.
+        let step = |layout: &Layout| {
+            let mut xs: Vec<f64> = layout
+                .monitors()
+                .iter()
+                .map(|m| layout.depth_projection(m).unwrap().x)
+                .collect();
+            xs.sort_by(f64::total_cmp);
+            assert_eq!(xs.len(), 2);
+            xs[1] - xs[0]
+        };
+        let left_model = |layout: &Layout| {
+            layout
+                .monitors()
+                .iter()
+                .min_by(|a, b| {
+                    let x = |m| layout.depth_projection(m).unwrap().x;
+                    x(a).total_cmp(&x(b))
+                })
+                .unwrap()
+                .model
+                .clone()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut detected = Layout::new(LayoutOptions::default());
+        build_linux(&mut detected, Some(outputs.clone()), &[], dir.path());
+        let width = step(&detected);
+        assert!(width > 400.0, "{width}");
+
+        let store = lbm_store::JsonLayoutStore::new(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            store.models_path(),
+            json!({ left_model(&detected): {
+                "Width": width / 2.0, "Height": 296.0,
+                "IntrinsicSize": true, "EdidTimingChecked": true
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut layout = Layout::new(LayoutOptions::default());
+        build_linux(&mut layout, Some(outputs), &[], dir.path());
+        // The stored width, framed in the fallback's 20 mm borders.
+        assert_eq!(
+            step(&layout),
+            width / 2.0 + 40.0,
+            "the neighbour placed from the detected width"
+        );
+    }
 
     /// This machine: a Dell on DP-1 at the origin.
     fn desk() -> lbm_layout::linux::LinuxMonitor {
@@ -5814,6 +5940,21 @@ mod machines_tests {
             monitor: dell.clone(),
             separate: false,
         }];
+        let layout_id = app.layout.as_ref().unwrap().id.clone();
+        let state = |revision: u64, kept: bool| {
+            let panels = if kept {
+                json!({"DEL4065_ABC123": {"KeepInputsSeparate": true, "Inputs": ["DEL4065_ABC123"]}})
+            } else {
+                json!({})
+            };
+            Message::State(json!({
+                "LayoutId": layout_id, "LayoutRevision": revision, "Panels": panels,
+            }))
+        };
+        app.agent_said(state(1, false));
+        if let Some(generation) = app.refresh.begin(false) {
+            app.refresh.complete(generation, &layout_id);
+        }
         assert!(!app.refresh.pending());
 
         app.separate_inputs(&dell, true);
@@ -5828,16 +5969,42 @@ mod machines_tests {
         assert!(app.refresh.pending(), "answered, not rebuilt yet");
         assert_eq!(app.refresh.begin(false), None, "no read of the old layout");
 
-        let layout_id = app.layout.as_ref().unwrap().id.clone();
-        app.agent_said(Message::State(json!({
-            "LayoutId": layout_id, "LayoutRevision": 1,
-            "Panels": {"DEL4065_ABC123": {"KeepInputsSeparate": true, "Inputs": ["DEL4065_ABC123"]}},
-        })));
+        // The choice stored, the layout not rebuilt with it yet.
+        app.agent_said(state(1, true));
+        assert_eq!(
+            app.refresh.begin(false),
+            None,
+            "the memory alone comes before the rebuild"
+        );
+
+        app.agent_said(state(2, true));
         assert!(app.refresh.pending());
         assert!(
             app.refresh.begin(false).is_some(),
             "the read with the choice"
         );
+
+        // Gone after the answer: whatever the agent did, the layout is read again
+        // rather than edited.
+        let layout = desk_and_laptop(true);
+        let (mut app, mut incoming) = app_with(layout);
+        app.separate_inputs(&dell, true);
+        let id = methods(&mut incoming)[0].0;
+        app.agent_said(Message::Answer {
+            id,
+            result: Ok(serde_json::Value::Bool(true)),
+        });
+        app.session_event(lbm_app::session::Event::Disconnected("gone".into()));
+        assert!(app.refresh.pending(), "read again");
+        assert!(app.refresh.begin(false).is_some());
+
+        // A wallpaper edit not applied: the choice waits for it, as for a layout edit.
+        let layout = desk_and_laptop(true);
+        let (mut app, mut incoming) = app_with(layout);
+        app.wallpaper.draft = Some(Default::default());
+        assert!(app.wallpaper.dirty());
+        app.separate_inputs(&dell, true);
+        assert!(methods(&mut incoming).is_empty());
 
         // Refused: nothing held.
         let layout = desk_and_laptop(true);

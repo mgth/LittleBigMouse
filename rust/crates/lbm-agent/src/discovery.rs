@@ -8,6 +8,9 @@ use lbm_display::linux::{display_signature, Backend};
 use lbm_layout::linux::LinuxMonitor;
 use lbm_layout::model::Layout;
 
+/// [`Discovery::signature`] when no backend answers: no output's connector name.
+pub const UNANSWERED: &str = "?unanswered";
+
 /// How the agent finds the displays.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Discovery {
@@ -35,12 +38,17 @@ impl Discovery {
         Backend::detect().map_or(Discovery::Fallback, Discovery::Linux)
     }
 
-    /// A cheap fingerprint of the display configuration (C# `DisplaySignature`).
+    /// A cheap fingerprint of the display configuration (C# `DisplaySignature`). A
+    /// backend that does not answer is [`UNANSWERED`], not the signature of no output:
+    /// the layout it gives (the fallback output) is another than a report of none
+    /// gives, and the change between the two has to be one the settle loop rebuilds on.
     pub fn signature(&self) -> String {
         match self {
             #[cfg(windows)]
             Discovery::Windows => lbm_display::windows::current_display_signature(),
-            _ => display_signature(&self.outputs()),
+            _ => self
+                .reported()
+                .map_or_else(|| UNANSWERED.to_owned(), |o| display_signature(&o)),
         }
     }
 
@@ -171,5 +179,14 @@ mod tests {
             Discovery::Fallback.signature()
         );
         assert!(Discovery::Fallback.outputs().is_empty());
+    }
+
+    /// No backend answering and a backend reporting no output build other layouts (the
+    /// fallback output, or none): their signatures differ, or the settle loop would see
+    /// nothing to rebuild between them (#849 review).
+    #[test]
+    fn an_unanswered_backend_is_told_from_a_report_of_no_output() {
+        assert_eq!(Discovery::Fallback.signature(), UNANSWERED);
+        assert_eq!(Discovery::Given(&[]).signature(), "");
     }
 }

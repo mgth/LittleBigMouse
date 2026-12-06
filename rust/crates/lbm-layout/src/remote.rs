@@ -115,26 +115,32 @@ pub fn remote_source_id(machine_id: &str, display_id: &str) -> String {
 ///
 /// [`PanelSettings::id`]: crate::model::PanelSettings::id
 pub fn remote_monitor_id(layout: &Layout, source_id: &str, display: &RemoteMonitor) -> String {
-    remote_monitor_name(layout, source_id, display, &Claim::alone()).0
+    let claim = Claim::alone(layout, display);
+    remote_monitor_name(layout, source_id, display, &claim).0
 }
 
 /// What the rest of a remote's batch says of one of its displays, before it is named.
-struct Claim<'a> {
+struct Claim {
+    /// The user keeps this display's input apart from the panel's others, and nothing
+    /// makes that choice ambiguous ([`display_kept_apart`]).
+    apart: bool,
     /// No other display of the batch gives its panel key.
     key_unique: bool,
     /// No other display of the batch that could join a monitor by identity gives its
     /// identity.
     identity_unique: bool,
     /// The ids the other displays of the batch are named by themselves (their
-    /// `local_id`, their panel key): a remembered id is never taken from them, or which
-    /// of two displays gets which id would follow the remote's order.
-    reserved: Vec<&'a str>,
+    /// `local_id`, their panel key), and the remembered ids two displays of the batch
+    /// would take: a remembered id is never taken from them, or which of two displays
+    /// gets which id would follow the remote's order.
+    reserved: Vec<String>,
 }
 
-impl Claim<'_> {
+impl Claim {
     /// A display alone in its batch.
-    fn alone() -> Self {
+    fn alone(layout: &Layout, display: &RemoteMonitor) -> Self {
         Claim {
+            apart: display_kept_apart(layout, display, std::slice::from_ref(display)),
             key_unique: true,
             identity_unique: true,
             reserved: Vec::new(),
@@ -157,21 +163,12 @@ fn remote_monitor_name(
     display: &RemoteMonitor,
     claim: &Claim,
 ) -> (String, Option<String>) {
-    if display_kept_apart(layout, display) {
+    if claim.apart {
         return (source_id.to_owned(), None);
     }
-    let free = |id: &str| layout.monitor(id).is_none() && !claim.reserved.contains(&id);
-    let remembered = [
-        display.panel_key.as_deref().filter(|_| claim.key_unique),
-        display
-            .panel_identity
-            .as_deref()
-            .filter(|_| claim.identity_unique),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|key| layout.panel_settings(Some(key)))
-    .find(|s| s.id.as_deref().is_some_and(free));
+    let free = |id: &str| layout.monitor(id).is_none() && !claim.reserved.iter().any(|r| r == id);
+    let remembered = remembered(layout, display, claim.key_unique, claim.identity_unique)
+        .find(|s| s.id.as_deref().is_some_and(free));
     if let Some(settings) = remembered {
         let id = settings.id.clone().unwrap_or_default();
         return (id, settings.model.clone());
@@ -183,9 +180,50 @@ fn remote_monitor_name(
     (id, None)
 }
 
-/// Whether the user keeps apart the remote display's input of its panel.
-fn display_kept_apart(layout: &Layout, display: &RemoteMonitor) -> bool {
-    keeps_inputs_separate(&layout.panels, display.panel_key.as_deref())
+/// What is remembered of the display's panel, by its panel key first, then by its
+/// identity, each only when `key_unique`, `identity_unique` (`Claim`).
+fn remembered<'l>(
+    layout: &'l Layout,
+    display: &RemoteMonitor,
+    key_unique: bool,
+    identity_unique: bool,
+) -> impl Iterator<Item = &'l crate::model::PanelSettings> {
+    [
+        display.panel_key.clone().filter(|_| key_unique),
+        display.panel_identity.clone().filter(|_| identity_unique),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(move |key| layout.panels.get(&key))
+}
+
+/// Whether the user keeps apart the remote display's input of its panel, and that
+/// choice says which panel: its panel key is given by no other display of the `batch`
+/// and no other monitor of this machine. Twins reporting one key on both machines
+/// would otherwise both split, a choice made for one of them; they merge as they do
+/// without it (#849 review).
+fn display_kept_apart(layout: &Layout, display: &RemoteMonitor, batch: &[RemoteMonitor]) -> bool {
+    let Some(key) = display.panel_key.as_deref() else {
+        return false;
+    };
+    if !keeps_inputs_separate(&layout.panels, Some(key)) {
+        return false;
+    }
+    let in_batch = batch
+        .iter()
+        .filter(|d| d.panel_key.as_deref() == Some(key))
+        .count();
+    let here = layout
+        .monitors()
+        .iter()
+        .filter(|m| m.panel_key.as_deref() == Some(key))
+        .filter(|m| {
+            m.sources
+                .iter()
+                .any(|s| layout.source(s).is_some_and(|s| s.source.host.is_none()))
+        })
+        .count();
+    in_batch <= 1 && here <= 1
 }
 
 /// Merges one remote machine's displays into `layout`: a shared panel gains a source,
@@ -209,34 +247,40 @@ pub fn merge_remote(
     // input of exact key must give the panel back when that input comes. The sources
     // themselves stay, settings and all, until they are attached again below.
     let detached = detach_shared(layout, machine_id);
+    // Decided before anything is attached, on the batch and this machine's monitors.
+    let apart: Vec<bool> = displays
+        .iter()
+        .map(|display| display_kept_apart(layout, display, displays))
+        .collect();
     // The exact panel keys of the whole batch first, then the rest in the remote's
     // order: two of the remote's displays may share a panel identity (two inputs of one
     // panel plugged into it), and the one whose key is a local monitor's must get that
     // monitor whichever the remote lists first.
     let exact: Vec<bool> = displays
         .iter()
-        .map(|display| attach_shared(layout, machine_id, machine_name, display, EXACT_KEY))
+        .zip(&apart)
+        .map(|(display, &apart)| {
+            !apart && attach_shared(layout, machine_id, machine_name, display, EXACT_KEY)
+        })
         .collect();
-    let rest: Vec<&RemoteMonitor> = displays
+    let rest: Vec<(&RemoteMonitor, bool)> = displays
         .iter()
         .zip(exact)
-        .filter(|(_, done)| !done)
-        .map(|(display, _)| display)
+        .zip(&apart)
+        .filter(|((_, done), _)| !done)
+        .map(|((display, _), &apart)| (display, apart))
         .collect();
     // A display kept apart joins nothing and takes no remembered id: it claims nothing
     // either, and leaves another display the match it would otherwise make ambiguous.
-    let open: Vec<bool> = displays
-        .iter()
-        .map(|display| !display_kept_apart(layout, display))
-        .collect();
+    let open: Vec<bool> = apart.iter().map(|apart| !apart).collect();
     let rest_open: Vec<&RemoteMonitor> = rest
         .iter()
-        .copied()
-        .filter(|display| !display_kept_apart(layout, display))
+        .filter(|(_, apart)| !apart)
+        .map(|(display, _)| *display)
         .collect();
-    let claims: Vec<Claim> = rest
+    let mut claims: Vec<Claim> = rest
         .iter()
-        .map(|&display| {
+        .map(|&(display, apart)| {
             let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
             let others = || {
                 rest_open
@@ -255,15 +299,47 @@ pub fn merge_remote(
                     open && !std::ptr::eq(other, display)
                         && same(&other.panel_key, &display.panel_key)
                 });
-            let reserved = others().flat_map(|other| own_ids(other)).collect();
+            let reserved = others()
+                .flat_map(|other| own_ids(other))
+                .map(str::to_owned)
+                .collect();
             Claim {
+                apart,
                 key_unique,
                 identity_unique,
                 reserved,
             }
         })
         .collect();
-    for (display, claim) in rest.iter().zip(&claims) {
+    // A remembered id two displays of the batch would take, each through a key of its
+    // own (two exact keys that were both learnt for one panel, neither shown here now):
+    // which of them gets it would follow the remote's order. Neither does.
+    let wanted: Vec<Option<String>> = rest
+        .iter()
+        .zip(&claims)
+        .map(|(&(display, _), claim)| {
+            if claim.apart {
+                return None;
+            }
+            remembered(layout, display, claim.key_unique, claim.identity_unique)
+                .find_map(|s| s.id.clone())
+        })
+        .collect();
+    let contested: Vec<String> = wanted
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            let id = id.as_ref()?;
+            wanted[i + 1..]
+                .iter()
+                .any(|other| other.as_ref() == Some(id))
+                .then(|| id.clone())
+        })
+        .collect();
+    for claim in &mut claims {
+        claim.reserved.extend(contested.iter().cloned());
+    }
+    for ((display, _), claim) in rest.iter().zip(&claims) {
         add_remote_monitor(layout, machine_id, machine_name, display, claim);
     }
     // A monitor whose active source went elsewhere shows one of its own again.
@@ -338,9 +414,11 @@ fn panel_match(monitor: &Monitor, display: &RemoteMonitor) -> u8 {
 /// either: rather a monitor of its own, which the user sees and places, than a source
 /// on the wrong screen.
 ///
-/// Never for a panel whose inputs the user keeps apart ([`Layout::keeps_inputs_separate`]):
-/// in picture-by-picture each machine's input shows half of the panel, and as one
-/// monitor with one active source the other half would have no zone.
+/// Never for a panel whose inputs the user keeps apart: its callers do not ask for a
+/// display kept apart ([`display_kept_apart`]), and no monitor kept apart
+/// ([`Layout::keeps_inputs_separate`]) is a candidate. In picture-by-picture each
+/// machine's input shows half of the panel, and as one monitor with one active source
+/// the other half would have no zone.
 fn attach_shared(
     layout: &mut Layout,
     machine_id: &str,
@@ -348,9 +426,6 @@ fn attach_shared(
     display: &RemoteMonitor,
     min_rank: u8,
 ) -> bool {
-    if display_kept_apart(layout, display) {
-        return false;
-    }
     let source_id = remote_source_id(machine_id, &display.id);
     let candidates: Vec<(u8, &Monitor)> = layout
         .monitors()
@@ -401,7 +476,7 @@ fn add_remote_monitor(
     claim: &Claim,
 ) {
     let min_rank = if claim.identity_unique { 1 } else { EXACT_KEY };
-    if attach_shared(layout, machine_id, machine_name, display, min_rank) {
+    if !claim.apart && attach_shared(layout, machine_id, machine_name, display, min_rank) {
         return;
     }
     let source_id = remote_source_id(machine_id, &display.id);

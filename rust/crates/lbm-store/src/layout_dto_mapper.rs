@@ -133,25 +133,28 @@ pub fn apply_layout(
     let layout_options = stored.and_then(|l| l.options.as_ref());
     layout.edit_options(|o| apply_layout_options(o, layout_options));
 
-    let monitors: Vec<(String, String)> = layout
+    let monitors: Vec<(String, String, Vec<String>)> = layout
         .monitors()
         .iter()
-        .map(|m| (m.id.clone(), m.model.clone()))
+        .map(|m| (m.id.clone(), m.model.clone(), layout.whole_panel_models(m)))
         .collect();
-    for (_, model) in &monitors {
+    for (_, model, _) in &monitors {
         // The first load captures what the platform detected, before any store is
         // applied over it; a reload keeps it (see `MonitorModel::detected_size`).
         layout.capture_detected_size(model);
         // What a previous load found undecided is re-derived from this one's store.
         layout.set_unresolved_stored_size(model, None);
+        layout.set_unchecked_stored_size(model, None);
     }
-    for (id, model) in &monitors {
+    for (id, model, whole) in &monitors {
         // A half of a panel kept apart that has no model of its own stored yet (it was
-        // just split) starts from the whole panel's calibration, not from the detection:
-        // its own edits are stored under its own code from then on (#849 review).
+        // just split) starts from the whole panel's calibration, not from the detection,
+        // found by this input's product code or the one remembered for the panel
+        // (`Layout::whole_panel_models`): its own edits are stored under its own code
+        // from then on (#849 review).
         let dto = models
             .get(model)
-            .or_else(|| models.get(lbm_layout::model::panel_model_code(model)));
+            .or_else(|| whole.iter().find_map(|code| models.get(code)));
         if let Some(dto) = dto {
             apply_model(layout, model, dto);
         }
@@ -187,6 +190,14 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     } else {
         (dto.width, dto.height)
     };
+    // Unchecked it stays when this detection rejects no timing either: saved again
+    // unchanged, it must still give way through an input that rejects it.
+    let unchecked = !checked
+        && stored_width.is_some()
+        && stored_height.is_some()
+        && layout
+            .model(pnp_code)
+            .is_some_and(|m| m.obsolete_size.is_none());
     // Against what the platform detected, not the current size: a reload of the same
     // model, an agent applying a document over the profile it loaded, or a model shared
     // by several monitors applied once per monitor, would otherwise compare the stored
@@ -250,6 +261,12 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
             *name = Some(pnp_name.clone());
         }
     });
+    // The size as the store gave it, its orientation migration applied: what a save
+    // that changed nothing writes back.
+    let applied = layout
+        .model(pnp_code)
+        .map(|m| (m.physical_size.width(), m.physical_size.height()));
+    layout.set_unchecked_stored_size(pnp_code, applied.filter(|_| unchecked));
 }
 
 /// C# `Apply(PhysicalMonitor, MonitorDto)`: a monitor's stored placement, sources,
@@ -644,13 +661,24 @@ pub fn to_model_dto(model: &MonitorModel) -> ModelDto {
         // migration is still undecided and that the user has not changed: it stays
         // unmarked, so the next detection that can decide still migrates it.
         intrinsic_size: (!is_unresolved(model)).then_some(true),
-        // Whatever this size is, it is not an unchecked EDID timing's. Said of every
-        // model, not only of one whose detection rejects a timing now: a panel's model
-        // is loaded through each of its inputs (docs/multi-pc.md, "Panel memory"), and
-        // another input may reject the very size saved through this one (#849 review).
-        edid_timing_checked: Some(true),
+        // This size is not an unchecked EDID timing's: the user set it, or a detection
+        // gave it, or one that rejects a timing let it through. Said of every model, not
+        // only of one whose detection rejects a timing now: a panel's model is loaded
+        // through each of its inputs (docs/multi-pc.md, "Panel memory"), and another
+        // input may reject the very size saved through this one (#849 review). Except an
+        // old size no detection has checked yet, saved again unchanged: it stays
+        // unmarked, so an input that rejects it still takes it for that timing.
+        edid_timing_checked: (!is_unchecked(model)).then_some(true),
         ..Default::default()
     }
+}
+
+/// The size is still the stored one no detection has checked against an EDID timing
+/// ([`MonitorModel::unchecked_stored_size`]).
+fn is_unchecked(model: &MonitorModel) -> bool {
+    model
+        .unchecked_stored_size
+        .is_some_and(|(w, h)| w == model.physical_size.width() && h == model.physical_size.height())
 }
 
 /// C# `IsUnresolved`: the size is still the stored one its migration could not decide.

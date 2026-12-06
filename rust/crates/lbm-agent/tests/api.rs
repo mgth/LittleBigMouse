@@ -2004,6 +2004,32 @@ async fn next_overlay(
     .ok()
 }
 
+/// In the multi-PC mode, a window that does not say it builds the layout with other
+/// machines by this agent's rules (one installed before it, still open) is refused with
+/// why, rather than left waiting for a layout it never builds; one that says so, and
+/// any other frontend, is answered (#849 review).
+#[tokio::test]
+async fn an_older_window_is_refused_in_the_multi_pc_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut master = Master::start(&tmp, lbm_agent::discovery::Discovery::Fallback).await;
+    let _link = master.link_the_laptop().await;
+    let older = master
+        .frontend
+        .ask(json!({ "Method": "Hello", "Client": "lbm-app" }))
+        .await;
+    assert!(
+        older.to_string().contains("older than the agent"),
+        "{older}"
+    );
+    let current = master
+        .frontend
+        .ask(json!({ "Method": "Hello", "Client": "lbm-app", "Capabilities": ["SeparateInputs"] }))
+        .await;
+    assert_eq!(current["Result"]["Agent"], "lbm-agent", "{current}");
+    let other = master.frontend.ask(json!({ "Method": "Hello" })).await;
+    assert_eq!(other["Result"]["Agent"], "lbm-agent", "{other}");
+}
+
 #[tokio::test]
 async fn the_rulers_a_frontend_shows_on_a_remote_go_down_when_the_frontend_goes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4066,6 +4092,109 @@ fn a_learnt_id_that_could_not_be_stored_is_stored_at_a_later_rebuild() {
     );
 }
 
+/// A relative `--config-dir`: the window, started from another working directory, is
+/// told where it is from the root (#849 review).
+#[test]
+fn the_configuration_is_said_from_the_root() {
+    let world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(false)),
+        lbm_store::LayoutPersistence::with_excluded_list_file(
+            lbm_store::JsonLayoutStore::new("relative/config"),
+            lbm_agent::world::Platform::default(),
+            || std::path::PathBuf::from("relative/Excluded.txt"),
+        ),
+    );
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(world.config_dir(), Some(here.join("relative/config")));
+    assert_eq!(
+        world.excluded_file(),
+        Some(here.join("relative/Excluded.txt"))
+    );
+}
+
+/// `panels.json` unreadable when the agent starts, a panel learnt meanwhile, then the
+/// file readable again: what it held of another panel (its id, its inputs kept apart)
+/// comes back with what was learnt laid over it, rather than written over by the
+/// little the agent knew (#849 review).
+#[test]
+fn a_panel_memory_readable_again_is_not_written_over_by_what_was_learnt_meanwhile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let panels = config.join("panels.json");
+    let older = json!({
+        "OLD0001_7": { "Id": "OLD0001_7", "KeepInputsSeparate": true, "Inputs": ["OLD0001_7"] }
+    });
+    let aside = config.join("panels.aside");
+    std::fs::write(&aside, older.to_string()).unwrap();
+    // Unreadable: a directory where the file goes.
+    std::fs::create_dir_all(&panels).unwrap();
+
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    assert!(panels.is_dir(), "nothing written over what cannot be read");
+
+    std::fs::remove_dir(&panels).unwrap();
+    std::fs::rename(&aside, &panels).unwrap();
+    // The laptop gone: what was learnt is only in the agent's memory now.
+    world.set_remote_screens(Vec::new());
+    world.rebuild_layout();
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&panels).unwrap()).unwrap();
+    assert_eq!(stored["OLD0001_7"]["Id"], "OLD0001_7", "{stored}");
+    assert_eq!(stored["OLD0001_7"]["KeepInputsSeparate"], true, "{stored}");
+    assert!(
+        stored
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|panel| panel["Id"] == G80SD_HERE),
+        "what was learnt meanwhile: {stored}"
+    );
+}
+
+/// A panel split, then the laptop gone: the half still here keeps its own model. Merging
+/// it again from there moves no output and links no remote, yet it changes which model
+/// the layout uses, so it has to change the signature the settle loop rebuilds on, or
+/// the agent kept the half's model and its zone (#849 review).
+#[test]
+fn merging_a_panel_again_with_the_other_machine_away_is_a_change_of_the_displays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    let id = world.layout().unwrap().id.clone();
+    assert_eq!(world.set_inputs_separate(&id, G80SD_HERE, true), Ok(true));
+
+    world.set_remote_screens(Vec::new());
+    world.rebuild_layout();
+    let split = world.display_signature();
+    let id = world.layout().unwrap().id.clone();
+    let half = world
+        .layout()
+        .unwrap()
+        .monitors()
+        .iter()
+        .find(|m| m.id.starts_with("SAM"))
+        .map(|m| m.id.clone())
+        .expect("the G80SD's half");
+    assert_eq!(world.set_inputs_separate(&id, &half, false), Ok(true));
+    assert_ne!(
+        world.display_signature(),
+        split,
+        "the settle loop would see nothing to rebuild"
+    );
+}
+
 /// `SetInputsSeparate` over the API: the state offers the G80SD both machines show, the
 /// request keeps its inputs apart, the agent rebuilds on its own with a monitor per
 /// input and hands the engine the laptop's half as a zone of the laptop's.
@@ -4120,6 +4249,14 @@ async fn keeping_a_panels_inputs_apart_gives_the_remotes_half_its_zone() {
     assert!(together["ConfigDir"]
         .as_str()
         .is_some_and(|dir| dir.ends_with("config")));
+    // Where the excluded list is, `--data-dir` or not: the window edits that one.
+    assert_eq!(
+        together["ExcludedFile"]
+            .as_str()
+            .map(std::path::PathBuf::from),
+        Some(tmp.path().join("Excluded.txt")),
+        "{together}"
+    );
     let on_the_laptop = |zones: &str| -> usize {
         let mut layout = lbm_zones::ZonesLayout::from_xml(zones).unwrap();
         layout.set_remote_enterable(true);

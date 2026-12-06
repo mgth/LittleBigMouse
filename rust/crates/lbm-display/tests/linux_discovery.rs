@@ -7,7 +7,7 @@ use std::path::Path;
 
 use lbm_display::edid;
 use lbm_display::linux::drm::{self, EdidMap};
-use lbm_display::linux::{display_signature, kscreen, xrandr, KScreenError};
+use lbm_display::linux::{display_signature, kscreen, xrandr};
 use lbm_layout::linux::add_monitor;
 use lbm_layout::model::{Layout, LayoutOptions};
 
@@ -156,13 +156,11 @@ fn without_a_priority_one_output_the_primary_falls_back_as_in_csharp() {
         primary(&doc(r#""enabled": false"#, r#""enabled": true"#)),
         [false, true]
     );
-    // None enabled: C#'s `First(m => m.Enabled)` throws.
+    // None enabled: a report all the same, with no primary (C#'s
+    // `First(m => m.Enabled)` throws), not a backend that failed (#849 review).
     assert_eq!(
-        kscreen::parse(
-            &doc(r#""enabled": false"#, r#""enabled": false"#),
-            &EdidMap::default()
-        ),
-        Err(KScreenError::NoEnabledOutput)
+        primary(&doc(r#""enabled": false"#, r#""enabled": false"#)),
+        [false, false]
     );
     assert!(kscreen::parse("{}", &EdidMap::default())
         .unwrap()

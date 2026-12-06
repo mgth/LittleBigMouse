@@ -77,6 +77,11 @@ enum VcpEvent {
     },
 }
 
+/// Why a window older than this agent is refused while the multi-PC mode is on.
+pub const OLDER_WINDOW: &str = "This LittleBigMouse window is older than the agent running \
+     and builds the layout with the other machines differently: close it and open \
+     LittleBigMouse again.";
+
 /// The agent: the reconciler, the world it acts on, the hook it drives.
 pub struct Agent<W> {
     reconciler: Reconciler,
@@ -432,6 +437,10 @@ impl<W: AgentWorld> Agent<W> {
                 .world
                 .config_dir()
                 .map(|dir| dir.to_string_lossy().into_owned()),
+            excluded_file: self
+                .world
+                .excluded_file()
+                .map(|file| file.to_string_lossy().into_owned()),
             driven_machine: self.driven_machine.clone(),
             injection_blocked: self.injection_blocked.clone(),
             driven_by: self.driven_by.clone(),
@@ -478,12 +487,27 @@ impl<W: AgentWorld> Agent<W> {
         // must not have the report arrive before the acknowledgement it is waiting on.
         let mut report = None;
         let result = match request {
-            Request::Hello { .. } => Ok(serde_json::json!({
-                "Agent": "lbm-agent",
-                "Version": env!("CARGO_PKG_VERSION"),
-                "Protocol": api::PROTOCOL,
-                "Capabilities": api::CAPABILITIES,
-            })),
+            Request::Hello {
+                client,
+                capabilities,
+            } => {
+                if client == "lbm-app"
+                    && self.multi_pc_on
+                    && !capabilities.iter().any(|c| c == "SeparateInputs")
+                {
+                    // A window predating this agent's rules for the layout with other
+                    // machines builds another one, whose id never matches: it would wait
+                    // for it for ever. Told why instead (#849 review).
+                    Err(OLDER_WINDOW.to_owned())
+                } else {
+                    Ok(serde_json::json!({
+                        "Agent": "lbm-agent",
+                        "Version": env!("CARGO_PKG_VERSION"),
+                        "Protocol": api::PROTOCOL,
+                        "Capabilities": api::CAPABILITIES,
+                    }))
+                }
+            }
             Request::Snapshot => serde_json::to_value(self.snapshot()).map_err(|e| e.to_string()),
             Request::WallpaperSettings {
                 layout_id,

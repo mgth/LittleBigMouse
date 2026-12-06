@@ -45,6 +45,11 @@ impl<F: Fn() -> PathBuf> ExcludedListPersistence<F> {
         }
     }
 
+    /// The file the list is read from and written to, now.
+    pub fn file(&self) -> PathBuf {
+        (self.excluded_list_file)()
+    }
+
     /// C# `ExcludedListPersistence.AppliedDefaultsVersion`: the top-up version already
     /// applied, read from the store at load time and to be round-tripped into every
     /// global-options write (it is not part of the options model) so the one-time

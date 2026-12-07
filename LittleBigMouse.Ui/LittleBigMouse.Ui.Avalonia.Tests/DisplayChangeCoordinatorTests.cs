@@ -223,4 +223,155 @@ public sealed class DisplayChangeCoordinatorTests
 
         Assert.Equal(1, display.Rebuilds);
     }
+
+    // --- Incomplete builds (a wake where the device tree lags behind the desktop) ----------
+
+    static readonly DisplayChangeTimings FastRetry =
+        Fast with { IncompleteRetryMs = 1, IncompleteMaxRetries = 3 };
+
+    const string Primary = @"\\.\DISPLAY1";
+
+    // The real failure, replayed: three monitors woke up, the signature (EnumDisplayMonitors)
+    // already listed all three, but the device tree the layout is built from did not have the
+    // primary yet. The engine got a two-monitor layout with the primary missing — a wall in the
+    // middle of the desk — and because the three-monitor signature was recorded as built, every
+    // later display event settled to it and re-served the broken layout until a manual Refresh.
+    static DisplayChangeCoordinator Over(Display display, Queue<string[]> missingPerBuild, List<string>? log = null) => new(
+        display.Read,
+        () => display.Suspended,
+        display.Rebuild,
+        display.StartAsync,
+        display.ReconcileAsync,
+        FastRetry,
+        () => missingPerBuild.Count > 0 ? missingPerBuild.Dequeue() : [],
+        message => log?.Add(message));
+
+    [Fact]
+    public async Task ABuildMissingADesktopDisplayIsRebuiltUntilComplete()
+    {
+        var display = new Display { Signature = "three-monitors" };
+        var log = new List<string>();
+        var coordinator = Over(display, new([[Primary], [Primary]]), log);
+
+        await coordinator.NotifyAsync();
+
+        Assert.Equal(3, display.Rebuilds);
+        Assert.Equal(3, display.Starts);
+        Assert.Equal("three-monitors", coordinator.LastBuiltSignature);
+        Assert.Equal(2, log.Count);
+        Assert.Contains(Primary, log[0]);
+    }
+
+    [Fact]
+    public async Task AnIncompleteBuildIsNeverRecordedSoTheNextChangeRebuildsInsteadOfReServingIt()
+    {
+        // Retries exhausted and still short: the layout is the best we have and stays started,
+        // but the signature is left unrecorded. The next display event must rebuild, not take
+        // the idempotence shortcut back to the broken layout.
+        var display = new Display { Signature = "three-monitors" };
+        var stillMissing = new Queue<string[]>(Enumerable.Repeat(new[] { Primary }, 4));
+        var coordinator = Over(display, stillMissing);
+
+        await coordinator.NotifyAsync();
+
+        Assert.Equal(4, display.Rebuilds); // the build + 3 retries, then it gives up
+        Assert.Equal("", coordinator.LastBuiltSignature);
+
+        await coordinator.NotifyAsync();
+
+        Assert.Equal(5, display.Rebuilds);
+        Assert.Equal(0, display.Reconciles);
+        Assert.Equal("three-monitors", coordinator.LastBuiltSignature);
+    }
+
+    [Fact]
+    public async Task AConfigurationAlreadyGivenUpOnGetsOneBuildNotAnotherRoundOfRetries()
+    {
+        // A display the platform never models (some virtual display drivers): every build is
+        // short. Retrying it on every later display event — an HDR TV's power-save blinks fire
+        // them by the hundred — would multiply the layout generations #412 is about.
+        var display = new Display { Signature = "three-monitors" };
+        var neverCovered = new Queue<string[]>(Enumerable.Repeat(new[] { Primary }, 100));
+        var coordinator = Over(display, neverCovered);
+
+        await coordinator.NotifyAsync();
+        Assert.Equal(4, display.Rebuilds);
+
+        await coordinator.NotifyAsync();
+        Assert.Equal(5, display.Rebuilds);
+
+        // A different configuration is a fresh case and earns its retries again.
+        display.Signature = "two-monitors";
+        await coordinator.NotifyAsync();
+        Assert.Equal(9, display.Rebuilds);
+    }
+
+    [Fact]
+    public async Task ANewerChangeTakesOverAPendingRetry()
+    {
+        var display = new Display { Signature = "three-monitors" };
+        var missing = new Queue<string[]>([[Primary]]);
+        var checks = 0;
+        var coordinator = new DisplayChangeCoordinator(
+            display.Read,
+            () => display.Suspended,
+            display.Rebuild,
+            display.StartAsync,
+            display.ReconcileAsync,
+            Fast with { IncompleteRetryMs = 1000, IncompleteMaxRetries = 3 },
+            () =>
+            {
+                checks++;
+                return missing.Count > 0 ? missing.Dequeue() : [];
+            });
+
+        var first = coordinator.NotifyAsync();
+        while (checks == 0) await Task.Delay(1); // the short build has been checked
+        await coordinator.NotifyAsync(); // lands while the first one waits to retry
+        await first;
+
+        Assert.Equal(2, display.Rebuilds); // the short build, then the newer change's complete one
+        Assert.Equal("three-monitors", coordinator.LastBuiltSignature);
+    }
+
+    [Fact]
+    public async Task ADisplayGoingOffDropsAPendingRetry()
+    {
+        var display = new Display { Signature = "three-monitors" };
+        var missing = new Queue<string[]>(Enumerable.Repeat(new[] { Primary }, 10));
+        var checks = 0;
+        var coordinator = new DisplayChangeCoordinator(
+            display.Read,
+            () => display.Suspended,
+            display.Rebuild,
+            display.StartAsync,
+            display.ReconcileAsync,
+            Fast with { IncompleteRetryMs = 1000, IncompleteMaxRetries = 3 },
+            () =>
+            {
+                checks++;
+                return missing.Count > 0 ? missing.Dequeue() : [];
+            });
+
+        var pending = coordinator.NotifyAsync();
+        while (checks == 0) await Task.Delay(1);
+        display.Suspended = true;
+        await pending;
+
+        Assert.Equal(1, display.Rebuilds);
+        Assert.Equal("", coordinator.LastBuiltSignature);
+    }
+
+    [Fact]
+    public async Task RefreshAlsoRefusesToRecordAnIncompleteBuild()
+    {
+        var display = new Display { Signature = "three-monitors" };
+        var missing = new Queue<string[]>([[Primary]]);
+        var coordinator = Over(display, missing);
+
+        await coordinator.RefreshAsync();
+
+        Assert.Equal(2, display.Rebuilds);
+        Assert.Equal("three-monitors", coordinator.LastBuiltSignature);
+    }
 }

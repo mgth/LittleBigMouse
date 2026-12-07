@@ -1,5 +1,7 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using HLab.Sys.Windows.Monitors;
 using HLab.Sys.Windows.Monitors.Factory;
 using LittleBigMouse.DisplayLayout.Monitors;
@@ -64,6 +66,29 @@ public class WindowsLayoutFactory : ILayoutFactory, IDisposable
 
     /// <inheritdoc/>
     public string DisplaySignature() => MonitorDeviceHelper.DisplaySignature();
+
+    /// <inheritdoc/>
+    public IReadOnlyCollection<string> DisplaysMissingFrom(IMonitorsLayout layout)
+        => MissingFrom(layout, MonitorDeviceHelper.DesktopDisplayNames());
+
+    /// <summary>
+    /// The pure half of <see cref="DisplaysMissingFrom"/>: the desktop display names (GDI
+    /// <c>\\.\DISPLAYn</c>) with no source in <paramref name="layout"/> that can become a zone.
+    /// </summary>
+    internal static IReadOnlyList<string> MissingFrom(IMonitorsLayout layout, IEnumerable<string> desktopNames)
+    {
+        // A source only becomes a zone when it is its monitor's active source and attached to
+        // the desktop (ZonesLayoutFactory), so that is what "covered" has to mean here too.
+        // Excluded monitors still count as covered: they are in the model, deliberately zoneless.
+        var covered = layout.PhysicalSources
+            .Where(s => s == s.Monitor.ActiveSource && s.Source.AttachedToDesktop)
+            .Select(s => s.Source.DisplayName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return desktopNames
+            .Where(name => !covered.Contains(name))
+            .ToList();
+    }
 
     public void UpdateWallpaper(MonitorsLayout layout)
     {

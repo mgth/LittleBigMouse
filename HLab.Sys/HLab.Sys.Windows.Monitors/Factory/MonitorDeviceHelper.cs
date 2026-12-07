@@ -660,6 +660,26 @@ public static class MonitorDeviceHelper
         return string.Join("|", parts);
     }
 
+    /// <summary>
+    /// GDI device names (<c>\\.\DISPLAYn</c>) of every monitor currently part of the desktop,
+    /// read the same cheap way as <see cref="DisplaySignature"/>. This is the ground truth a
+    /// freshly built layout is checked against: the device tree it is built from can lag behind
+    /// it for a moment after a wake.
+    /// </summary>
+    public static IReadOnlyList<string> DesktopDisplayNames()
+    {
+        var names = new List<string>();
+        EnumDisplayMonitors(0, 0,
+            (nint hMonitor, nint hdcMonitor, ref WinDef.Rect lprcMonitor, nint dwData) =>
+            {
+                var mi = new MonitorInfoEx();
+                if (!GetMonitorInfo(hMonitor, ref mi)) return true;
+                names.Add(new string(mi.DeviceName).TrimEnd('\0'));
+                return true;
+            }, 0);
+        return names;
+    }
+
     public static DisplayDevice GetDisplayDevices()
     {
         var root = DeviceFactory.BuildDisplayDeviceAndChildren(null, new WinGdi.DisplayDevice()

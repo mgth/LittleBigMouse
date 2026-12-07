@@ -285,21 +285,48 @@ public sealed class DisplayChangeCoordinatorTests
     }
 
     [Fact]
+    public async Task AConfigurationAlreadyGivenUpOnGetsOneBuildNotAnotherRoundOfRetries()
+    {
+        // A display the platform never models (some virtual display drivers): every build is
+        // short. Retrying it on every later display event — an HDR TV's power-save blinks fire
+        // them by the hundred — would multiply the layout generations #412 is about.
+        var display = new Display { Signature = "three-monitors" };
+        var neverCovered = new Queue<string[]>(Enumerable.Repeat(new[] { Primary }, 100));
+        var coordinator = Over(display, neverCovered);
+
+        await coordinator.NotifyAsync();
+        Assert.Equal(4, display.Rebuilds);
+
+        await coordinator.NotifyAsync();
+        Assert.Equal(5, display.Rebuilds);
+
+        // A different configuration is a fresh case and earns its retries again.
+        display.Signature = "two-monitors";
+        await coordinator.NotifyAsync();
+        Assert.Equal(9, display.Rebuilds);
+    }
+
+    [Fact]
     public async Task ANewerChangeTakesOverAPendingRetry()
     {
         var display = new Display { Signature = "three-monitors" };
         var missing = new Queue<string[]>([[Primary]]);
+        var checks = 0;
         var coordinator = new DisplayChangeCoordinator(
             display.Read,
             () => display.Suspended,
             display.Rebuild,
             display.StartAsync,
             display.ReconcileAsync,
-            Fast with { IncompleteRetryMs = 200, IncompleteMaxRetries = 3 },
-            () => missing.Count > 0 ? missing.Dequeue() : []);
+            Fast with { IncompleteRetryMs = 1000, IncompleteMaxRetries = 3 },
+            () =>
+            {
+                checks++;
+                return missing.Count > 0 ? missing.Dequeue() : [];
+            });
 
         var first = coordinator.NotifyAsync();
-        while (display.Rebuilds == 0) await Task.Delay(1);
+        while (checks == 0) await Task.Delay(1); // the short build has been checked
         await coordinator.NotifyAsync(); // lands while the first one waits to retry
         await first;
 
@@ -312,17 +339,22 @@ public sealed class DisplayChangeCoordinatorTests
     {
         var display = new Display { Signature = "three-monitors" };
         var missing = new Queue<string[]>(Enumerable.Repeat(new[] { Primary }, 10));
+        var checks = 0;
         var coordinator = new DisplayChangeCoordinator(
             display.Read,
             () => display.Suspended,
             display.Rebuild,
             display.StartAsync,
             display.ReconcileAsync,
-            Fast with { IncompleteRetryMs = 200, IncompleteMaxRetries = 3 },
-            () => missing.Count > 0 ? missing.Dequeue() : []);
+            Fast with { IncompleteRetryMs = 1000, IncompleteMaxRetries = 3 },
+            () =>
+            {
+                checks++;
+                return missing.Count > 0 ? missing.Dequeue() : [];
+            });
 
         var pending = coordinator.NotifyAsync();
-        while (display.Rebuilds == 0) await Task.Delay(1);
+        while (checks == 0) await Task.Delay(1);
         display.Suspended = true;
         await pending;
 

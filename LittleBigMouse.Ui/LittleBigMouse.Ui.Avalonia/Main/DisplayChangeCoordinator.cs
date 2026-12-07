@@ -119,6 +119,13 @@ public sealed class DisplayChangeCoordinator
     public int RebuildCount { get; private set; }
 
     /// <summary>
+    /// Signature of a configuration whose builds stayed incomplete through every retry. When it
+    /// settles again it gets one more build, not another round of retries: a display the platform
+    /// never models must not turn every later display event into a retry storm (#412).
+    /// </summary>
+    string _gaveUpOn = "";
+
+    /// <summary>
     /// A display change was reported. Returns once this particular notification has been
     /// resolved — by rebuilding, by reconciling, or by being superseded by a newer one.
     /// </summary>
@@ -159,7 +166,8 @@ public sealed class DisplayChangeCoordinator
             return;
         }
 
-        await RebuildUntilCompleteAsync(signature, gen);
+        await RebuildUntilCompleteAsync(
+            signature, gen, signature == _gaveUpOn ? 0 : _timings.IncompleteMaxRetries);
     }
 
     /// <summary>
@@ -172,7 +180,10 @@ public sealed class DisplayChangeCoordinator
         // Display off: nothing to rebuild against, the daemon's Resumed event reconciles.
         if (_isSuspended()) return;
 
-        await RebuildUntilCompleteAsync(_readSignature(), Volatile.Read(ref _generation));
+        // A generation of its own, so a retry still pending from an earlier change stands down
+        // instead of running alongside this one.
+        var gen = Interlocked.Increment(ref _generation);
+        await RebuildUntilCompleteAsync(_readSignature(), gen, _timings.IncompleteMaxRetries);
     }
 
     /// <summary>
@@ -183,7 +194,7 @@ public sealed class DisplayChangeCoordinator
     /// notification takes over, the display goes off, or the retries run out. Even then it is
     /// left unrecorded, so the next display event rebuilds rather than re-serving it.
     /// </summary>
-    async Task RebuildUntilCompleteAsync(string signature, int gen)
+    async Task RebuildUntilCompleteAsync(string signature, int gen, int maxRetries)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -194,14 +205,22 @@ public sealed class DisplayChangeCoordinator
             LastBuiltSignature = missing.Count == 0 ? signature : "";
             await _startIfEnabledAsync();
 
-            if (missing.Count == 0) return;
+            if (missing.Count == 0)
+            {
+                _gaveUpOn = "";
+                return;
+            }
 
-            _log($"Layout built without {string.Join(", ", missing)}, though the desktop has "
-                 + (attempt < _timings.IncompleteMaxRetries
-                     ? $"it: rebuilding in {_timings.IncompleteRetryMs} ms (retry {attempt + 1}/{_timings.IncompleteMaxRetries})."
-                     : "it: giving up for now, the next display change rebuilds."));
+            if (attempt >= maxRetries)
+            {
+                _gaveUpOn = signature;
+                _log($"Layout built without {string.Join(", ", missing)}, though the desktop has it: "
+                     + "giving up for now, the next display change rebuilds once.");
+                return;
+            }
 
-            if (attempt >= _timings.IncompleteMaxRetries) return;
+            _log($"Layout built without {string.Join(", ", missing)}, though the desktop has it: "
+                 + $"rebuilding in {_timings.IncompleteRetryMs} ms (retry {attempt + 1}/{maxRetries}).");
 
             await Task.Delay(_timings.IncompleteRetryMs);
             if (gen != Volatile.Read(ref _generation)) return; // a newer change took over

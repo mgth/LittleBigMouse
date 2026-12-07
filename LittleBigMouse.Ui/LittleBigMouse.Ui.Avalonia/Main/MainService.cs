@@ -107,7 +107,11 @@ public class MainService : ReactiveModel, IMainService
             () => _engine.Suspended,
             UpdateLayout,
             _engine.ReconcileFreshLayoutAsync,
-            _engine.EnsureHookedAsync);
+            _engine.EnsureHookedAsync,
+            missingDisplays: () => MonitorsLayout is { IsVirtual: false } layout
+                ? layoutFactory.DisplaysMissingFrom(layout)
+                : [],
+            log: message => BootLog(message));
 
         _windows = new MainWindowManager(mvvmService, mainViewModelLocator);
         _windows.DisposeWith(this);

@@ -105,9 +105,12 @@ pub fn with_inputs_separate(
     let mut keys = layout.input_keys(monitor);
     if separate {
         // The inputs learnt for this panel before and not plugged in now (a third
-        // input, a machine away): remembered under their own keys with the id the panel
-        // has, and no other monitor showing them. Left out, such an input would merge
-        // the panel back on its return, with no choice left to clear on its half.
+        // input, a machine away), no other monitor showing them: remembered under their
+        // own keys with the id the panel has, or with another id the panel had, through
+        // an input whose product code this machine's no longer is — their key then tells
+        // the same manufacturer and serial as one of the panel's inputs (#849 review).
+        // Left out, such an input would merge the panel back on its return, with no
+        // choice left to clear on its half.
         let others: Vec<String> = layout
             .monitors()
             .iter()
@@ -117,7 +120,9 @@ pub fn with_inputs_separate(
         let learnt: Vec<String> = memory
             .iter()
             .filter(|(key, settings)| {
-                settings.id.as_deref() == Some(monitor.id.as_str())
+                let of_this_panel = settings.id.as_deref() == Some(monitor.id.as_str())
+                    || (settings.id.is_some() && keys.iter().any(|shown| same_serial(shown, key)));
+                of_this_panel
                     && !is_panel_identity(key)
                     && !keys.contains(key)
                     && !others.contains(key)
@@ -150,6 +155,16 @@ pub fn with_inputs_separate(
         }
     }
     memory
+}
+
+/// Whether two panel keys ([`super::panel_key`]) tell one manufacturer and one serial,
+/// whatever their product codes: two inputs of one panel, which may report a product
+/// code each (DisplayPort and HDMI often do).
+fn same_serial(a: &str, b: &str) -> bool {
+    fn split(key: &str) -> Option<(&str, &str)> {
+        Some((key.get(..3)?, key.split_once('_')?.1))
+    }
+    matches!((split(a), split(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Whether a key of the memory is a [`super::panel_identity`] rather than a
@@ -229,8 +244,19 @@ impl Layout {
     /// Whether the user wants the inputs of `monitor`'s panel kept apart: any of its
     /// inputs is, and that input's key names one panel ([`Self::key_is_ambiguous`]).
     pub fn keeps_inputs_separate(&self, monitor: &Monitor) -> bool {
+        self.keeps_inputs_separate_besides(monitor, &[])
+    }
+
+    /// [`Self::keeps_inputs_separate`], `twins` ambiguous too: the panel keys two
+    /// displays of a remote's batch give, before the batch is in the layout. Twins on
+    /// the other machine make the key name no one panel there either, and a local monitor
+    /// split on that account would take no remote input when it would without the choice
+    /// (#849 review).
+    pub fn keeps_inputs_separate_besides(&self, monitor: &Monitor, twins: &[String]) -> bool {
         self.input_keys(monitor).iter().any(|key| {
-            keeps_inputs_separate(&self.panels, Some(key)) && !self.key_is_ambiguous(key)
+            keeps_inputs_separate(&self.panels, Some(key))
+                && !twins.contains(key)
+                && !self.key_is_ambiguous(key)
         })
     }
 
@@ -333,21 +359,25 @@ impl Layout {
     }
 
     /// The model codes a half of a panel kept apart starts from while it has no
-    /// calibration of its own stored: the whole panel's, as this input reports it, then
-    /// as remembered for the panel under any of its inputs ([`PanelSettings::model`]),
-    /// which another input reporting another product code (DisplayPort and HDMI often
-    /// do) gave it. Nothing for a monitor that is not such a half.
+    /// calibration of its own stored, in order: the whole panel's as remembered under
+    /// any of its inputs ([`PanelSettings::model`]) — the one the merged panel was
+    /// calibrated under, which another input reporting another product code (DisplayPort
+    /// and HDMI often do) gave it — then the whole panel's as this input reports it.
+    /// The remembered one first: this input's own product code may have an older
+    /// calibration stored, from before the panel was merged, which the merged panel's
+    /// replaced (#849 review). Nothing for a monitor that is not such a half.
     pub fn whole_panel_models(&self, monitor: &Monitor) -> Vec<String> {
         let panel = panel_model_code(&monitor.model);
         if panel == monitor.model {
             return Vec::new();
         }
-        let mut codes = vec![panel.to_owned()];
+        let mut codes: Vec<String> = Vec::new();
         let remembered = self
             .input_keys(monitor)
             .into_iter()
             .chain(self.input_identities(monitor))
-            .filter_map(|key| self.panels.get(&key)?.model.clone());
+            .filter_map(|key| self.panels.get(&key)?.model.clone())
+            .chain(std::iter::once(panel.to_owned()));
         for code in remembered {
             let code = panel_model_code(&code).to_owned();
             if !codes.contains(&code) {

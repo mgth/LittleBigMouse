@@ -141,8 +141,11 @@ fn unanswered_preferences_accumulate_and_only_the_latest_answer_clears_them() {
 
     let mut pending = PendingOptions::default();
     assert!(pending.is_empty());
-    pending.add(save_options(&base, &minimized, None).1);
-    pending.add(save_options(&minimized, &both, Some(&["game.exe".to_owned()])).1);
+    pending.add(save_options(&base, &minimized, None).1, Some("/a"));
+    pending.add(
+        save_options(&minimized, &both, Some(&["game.exe".to_owned()])).1,
+        Some("/a"),
+    );
     let (method, request) = pending.request().unwrap();
     assert_eq!(method, "SaveOptions");
     assert_eq!(
@@ -166,7 +169,17 @@ fn unanswered_preferences_accumulate_and_only_the_latest_answer_clears_them() {
     pending.disconnected();
     pending.answered(7);
     assert!(!pending.is_empty(), "that connection's ids are gone");
+    assert!(!pending.connected_to(Some("/a")), "the same configuration");
     pending.sent(3);
     pending.answered(3);
+    assert!(pending.is_empty());
+
+    // Changes made over one agent configuration are not written into another's: the
+    // excluded list of one data directory replayed into another (#849 review).
+    pending.add(
+        save_options(&base, &minimized, Some(&["a.exe".to_owned()])).1,
+        Some("/a"),
+    );
+    assert!(pending.connected_to(Some("/b")));
     assert!(pending.is_empty());
 }

@@ -217,6 +217,11 @@ pub struct Agent<W> {
     multi_pc_on: bool,
     /// The machines linked in the last `Peers` state: a new one is a moment to look.
     linked: Vec<String>,
+    /// The windows that greeted the agent without [`api::CAPABILITIES`]'
+    /// `SeparateInputs`: older than its rules for the layout with other machines. Let in
+    /// while the multi-PC mode is off, and refused from the moment it is on, the mode
+    /// turned on after they greeted included (#849 review).
+    older_windows: Vec<api::Client>,
 }
 
 impl<W: AgentWorld> Agent<W> {
@@ -290,6 +295,7 @@ impl<W: AgentWorld> Agent<W> {
             sharing_exits: None,
             multi_pc_on: false,
             linked: Vec::new(),
+            older_windows: Vec::new(),
         }
     }
 
@@ -486,15 +492,20 @@ impl<W: AgentWorld> Agent<W> {
         // Held until the answer has gone out: a frontend that asks and then listens
         // must not have the report arrive before the acknowledgement it is waiting on.
         let mut report = None;
+        let older = self.older_windows.iter().any(|w| w.is(&client));
         let result = match request {
             Request::Hello {
-                client,
+                client: name,
                 capabilities,
             } => {
-                if client == "lbm-app"
-                    && self.multi_pc_on
-                    && !capabilities.iter().any(|c| c == "SeparateInputs")
-                {
+                let older_now =
+                    name == "lbm-app" && !capabilities.iter().any(|c| c == "SeparateInputs");
+                if older_now && !older {
+                    self.older_windows.push(client.clone());
+                } else if !older_now {
+                    self.older_windows.retain(|w| !w.is(&client));
+                }
+                if older_now && self.multi_pc_on {
                     // A window predating this agent's rules for the layout with other
                     // machines builds another one, whose id never matches: it would wait
                     // for it for ever. Told why instead (#849 review).
@@ -508,6 +519,10 @@ impl<W: AgentWorld> Agent<W> {
                     }))
                 }
             }
+            // Whatever an older window asks while the mode is on, the mode turned on
+            // after it greeted the agent included: it would act on a layout it cannot
+            // make (#849 review).
+            _ if older && self.multi_pc_on => Err(OLDER_WINDOW.to_owned()),
             Request::Snapshot => serde_json::to_value(self.snapshot()).map_err(|e| e.to_string()),
             Request::WallpaperSettings {
                 layout_id,
@@ -1326,6 +1341,13 @@ impl<W: AgentWorld> Agent<W> {
             (self.multi_pc_on, &self.linked),
             (state.enabled, &linked),
         );
+        if state.enabled && !self.multi_pc_on && !self.older_windows.is_empty() {
+            // Their layout is no longer the agent's: no state they would build another
+            // one from, and their requests refused with why ([`OLDER_WINDOW`]).
+            eprintln!("[lbm-agent] multi-PC on: an older window connected is no longer served");
+            let older = &self.older_windows;
+            self.subscribers.retain(|s| !older.iter().any(|w| w.is(s)));
+        }
         self.multi_pc_on = state.enabled;
         self.linked = linked;
         if let Some(why) = moment {
@@ -1505,6 +1527,7 @@ impl<W: AgentWorld> Agent<W> {
     /// tray reconnecting, must not end somebody else's preview.
     fn left(&mut self, client: &api::Client) {
         self.subscribers.retain(|s| !s.is(client));
+        self.older_windows.retain(|w| !w.is(client));
         let machines: Vec<String> = self
             .overlay_owners
             .iter()

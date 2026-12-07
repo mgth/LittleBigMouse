@@ -911,6 +911,26 @@ mod tests {
         }
     }
 
+    /// The shared panel still on this desktop, showing the other machine's input: its
+    /// zone, the layout's only one, is the other machine's. A move on it enters that
+    /// machine, though the cursor never leaves this desktop (#849 review).
+    const PEER_ONLY: &str = concat!(
+        r#"<ZonesLayout Algorithm="Strait"><MainZones>"#,
+        r#"<Zone Id="0" Name="There" Host="abcd" HostX="0" HostY="0"><PixelsBounds><Rect Left="0" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#,
+        r#"</MainZones></ZonesLayout>"#,
+    );
+
+    #[test]
+    fn a_layout_of_a_peers_zone_only_is_entered_from_this_desktop() {
+        let mut rig = Rig::with(true, PEER_ONLY);
+        assert_eq!(rig.nudge(5, 0), Some(Verdict::Swallow));
+        assert!(rig.master.is_remote(), "the pointer went over");
+        assert!(
+            matches!(rig.sent().first(), Some(Wire::Enter { .. })),
+            "no Enter"
+        );
+    }
+
     #[test]
     fn without_a_client_the_hook_routes_as_it_always_did() {
         let mut rig = Rig::new(false);

@@ -33,6 +33,7 @@ fn size() -> Size {
         locked: false,
         per_monitor_borders: true,
         model: "Monitor".into(),
+        kept_apart: false,
     }
 }
 fn focus(h: &mut Harness, label: &str) {

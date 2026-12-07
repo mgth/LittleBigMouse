@@ -257,7 +257,10 @@ On a remote (`lbm-hook/src/remote`):
   which may reject that very size. Except an old unmarked size saved back unchanged
   through an input that rejects no timing either (`MonitorModel::unchecked_stored_size`):
   nothing has checked it, and it stays unmarked, so the input that rejects it still
-  takes it for that timing. A save that changes nothing then writes what 5.x wrote.
+  takes it for that timing. Any input loading it leaves it unmarked, one that rejects
+  another timing included: a detection checks a size against its own rejected timing
+  only. Only an edit makes it the user's; a document that brings no model (a placement
+  edit) leaves it as it was. A save that changes nothing then writes what 5.x wrote.
 - **Ids of a remote display** (`lbm_layout::remote`): its source is
   `{id on the remote}@{first 8 characters of the machine id}`, never one of this
   machine's ids. A display no monitor of the layout already shows becomes a monitor of
@@ -285,7 +288,10 @@ On a remote (`lbm-hook/src/remote`):
   would make two layouts that never agree. It reads the profile and the models it
   edits from the agent's configuration too (`ConfigDir` in the state, from the root
   whatever `--config-dir` said), and the excluded list from the agent's file
-  (`ExcludedFile`, which `--data-dir` moves). A record holding only members this
+  (`ExcludedFile`, which `--data-dir` moves) — read, never written: the defaults
+  top-up and the `options.json` it records are the agent's. Reconnected to an agent on
+  another configuration, an unsaved edit is not kept as one of its profile, and
+  settings changes not yet answered are not replayed into it. A record holding only members this
   version does not know is kept by its writes, and a `panels.json` that is there but
   cannot be read or parsed is never written over: the agent goes on with what the
   rebuilds learn, says so, and reads it again at every rebuild until it can; what it
@@ -308,7 +314,8 @@ On a remote (`lbm-hook/src/remote`):
     the remote: each is named by its own input, whatever the remote's order), nor an id
     another display of the batch is named by itself, nor one two displays of the batch
     would take through keys of their own (two inputs learnt for one panel, both on the
-    remote now). A display kept apart claims nothing. A write of what was learnt that fails is tried again at the next rebuild.
+    remote now — every id a display could take counts, not only its first choice). A
+    display kept apart claims nothing. A write of what was learnt that fails is tried again at the next rebuild.
     This
     machine's own monitors are always named by its detection: the panel first seen
     through the remote's input alone gets this machine's name once both show it, and
@@ -319,11 +326,15 @@ On a remote (`lbm-hook/src/remote`):
     no made-up `FALLBACK` output beside it (`linux::populate_merged`): the fallback is
     added only when no source is on a desktop once the remotes are merged, or when no
     display backend answers or the one that did fails (`linux::reported_or_fallback`,
-    which the agent and the window both use). Its remote monitors are still placed side
+    which the agent and the window both use, each reading through the backend that
+    answers at that read, `lbm_display::linux::report_now`, never one chosen once at
+    start). Its remote monitors are still placed side
     by side, there being no local desktop to place them from, and the hook is told this
     desktop is empty (a 0 x 0 `Desktop`), not left with the last one it was told of; it
     runs a layout of the remote's zones only, which the routing puts in play once the
-    remote is connected and drivable. A backend that does not answer (the command fails
+    remote is connected and drivable; a Windows master still attached to the panel that
+    shows the remote's input enters that zone from its own desktop
+    (`crossing::locate`). A backend that does not answer (the command fails
     or times out) is an error, not a report of no output, and the display signature
     says so (`?unanswered`): the agent and the window add the fallback output then, and
     the change between the two is one the agent rebuilds on. A report whose outputs are
@@ -340,20 +351,29 @@ On a remote (`lbm-hook/src/remote`):
     `split_model_code`), starting from the whole panel's calibration as stored (until a
     half has one of its own), found by the input's product code or the model remembered
     for the panel (`Layout::whole_panel_models`: DisplayPort and HDMI may give two),
+    the remembered one first — the input's own product code may hold an older
+    calibration from before the panel was merged —
     rather than from the detection: calibrating a half leaves the whole panel's size,
     which the merged layout uses, alone, also while the other machine is away and the
     panel still in picture-by-picture; what compares a model with the hardware (VCP)
-    uses the panel's own code (`panel_model_code`). Its layout is another profile too:
+    uses the panel's own code (`panel_model_code`), and so do the labels (the PnP code
+    in the monitor information and Location; the Size panel says the size and bezels
+    are this input's). Its layout is another profile too:
     a half is `{id}~apart` in the layout id (`Layout::compute_id`), so a scale or a
     place saved on it, the other machine away, is not the whole panel's once merged.
     The choice is stored under the panel key of each of the panel's inputs, each
     recording all of them (`Inputs`): the panel is one monitor with a source per
     machine when the choice is made, and the keys learnt for it before that no monitor
-    shows now (an input away) join them. Never under the identity: two units of one
+    shows now (an input away) join them, those learnt under an id the panel had before
+    included (same manufacturer and serial in the key). Never under the identity: two units of one
     model sharing a placeholder serial would both be split, the second one connected
     later included. A key two monitors show through one machine, or two displays of a
     batch give (twins reporting one key on both machines), applies no choice: they
-    merge as without it (`Layout::key_is_ambiguous`). Either half merges them again,
+    merge as without it (`Layout::key_is_ambiguous`, and the batch's twins while it is
+    merged), the local monitor of that key taking one of them as without the choice;
+    the remotes are merged before the halves are split and the id computed, on Windows
+    as on Linux. `SeparablePanels` does not say such a panel kept apart, and its choice
+    cannot be cleared through it. Either half merges them again,
     under every key recorded, whichever halves are seen then. Set by `SetInputsSeparate` (capability
     `SeparateInputs`) on a monitor two machines show, or on either half to merge them
     again; the state's `SeparablePanels` lists the monitors it applies to (not a panel
@@ -365,13 +385,16 @@ On a remote (`lbm-hook/src/remote`):
     builds the new one; the agent gone meanwhile, the layout is read again. A refusal is
     said beside the box. The choice changes the display signature, with remotes or
     without (a half keeps its model while the other machine is away), so the settle
-    loop rebuilds — under another layout id, a profile of its own. A window connected to
+    loop rebuilds — under another layout id, a profile of its own. So does a panel kept
+    apart replaced by another on the same connector (the signature then holds the local
+    panel keys), and a panel memory readable again after a failed read. A window connected to
     an agent that predates `SeparateInputs` builds a layout with other machines by other
     rules than the agent's: it says so (restart the agent), unsaved edits or not, rather
     than wait for layouts that never agree. The other way round, the window says
     `SeparateInputs` in its `Hello` (`Capabilities`), and an agent in the multi-PC mode
     refuses an `lbm-app` that does not, with why (close it and open LittleBigMouse
-    again).
+    again) — also one that greeted it before the mode was turned on: from then its
+    requests are refused and it is sent no state.
 - **One profile file across a KVM switch**: a stored `ActiveSource` naming a source
   the layout does not hold now is ignored (the merge's choice stands), and a save keeps
   the stored sources of a monitor that the layout does not hold now when they remember

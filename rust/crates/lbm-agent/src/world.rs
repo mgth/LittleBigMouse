@@ -537,7 +537,7 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
     /// nothing to do. Plain when there is neither, so nothing is rebuilt on that
     /// account.
     fn display_signature(&mut self) -> String {
-        let mut signature = self.discovery.signature();
+        let (mut signature, local_panels) = self.discovery.signature_and_panels();
         if !self.remotes.is_empty() {
             let remotes = serde_json::to_string(&self.remotes).unwrap_or_default();
             signature.push_str(&format!(
@@ -555,12 +555,22 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
             .filter(|(_, s)| s.keep_inputs_separate)
             .map(|(key, _)| key.as_str())
             .collect();
+        // With the panels this machine shows: a separated panel replaced by another
+        // on the same connector and at the same geometry leaves the outputs as they
+        // were, and the layout made of them is another one (#849 review).
         if !separate.is_empty() {
-            let separate = separate.join("\n");
+            let separate = format!("{}\n|\n{}", separate.join("\n"), local_panels.join("\n"));
             signature.push_str(&format!(
                 "|separate:{}",
                 lbm_ipc::protocol::fingerprint(&separate)
             ));
+        }
+        // A panel memory that could not be read yet: the layout was made without what
+        // it holds, and the read that succeeds at last brings ids and models back
+        // which make another one (#849 review). The rebuild the change of signature
+        // asks for is the one that uses them.
+        if !self.panels_read {
+            signature.push_str("|panels-unread");
         }
         signature
     }
@@ -675,6 +685,21 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         }
         let (layout, shown) = (layout.clone(), shown.clone());
         let before = self.panel_memory().clone();
+        // A choice stored under a key that twins share applies to neither of them (the
+        // layout merges them as without it): clearing it through one of them would
+        // clear the other's, made while it was alone (#849 review).
+        if !separate {
+            let chosen: Vec<String> = layout
+                .input_keys(&shown)
+                .into_iter()
+                .filter(|key| lbm_layout::model::keeps_inputs_separate(&before, Some(key)))
+                .collect();
+            if !chosen.is_empty() && chosen.iter().all(|key| layout.key_is_ambiguous(key)) {
+                return Err(format!(
+                    "another screen reports the same panel as {monitor}: the choice made for it cannot be told from theirs"
+                ));
+            }
+        }
         let after = lbm_layout::model::with_inputs_separate(&before, &layout, &shown, separate);
         if after == before {
             return Ok(false);
@@ -714,9 +739,12 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
                 if keys.is_empty() {
                     return None;
                 }
-                let separate = keys
-                    .iter()
-                    .any(|key| lbm_layout::model::keeps_inputs_separate(memory, Some(key)));
+                // The rule the layout is built by: a choice under a key twins share
+                // splits neither (`Layout::keeps_inputs_separate`, #849 review).
+                let separate = keys.iter().any(|key| {
+                    lbm_layout::model::keeps_inputs_separate(memory, Some(key))
+                        && !layout.key_is_ambiguous(key)
+                });
                 let offered = separate || (layout.spans_machines(m) && !ambiguous_panel(layout, m));
                 offered.then(|| crate::api::SeparablePanel {
                     monitor: m.id.clone(),
@@ -975,7 +1003,12 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
 
     fn display_outputs(&mut self) -> Result<lbm_ipc::displays::Outputs, String> {
         match self.discovery {
-            Discovery::Linux(backend) => backend.connected_outputs().map(crate::displays::outputs),
+            Discovery::Linux(_) | Discovery::LinuxNow => self
+                .discovery
+                .backend()
+                .ok_or_else(|| "No display backend answers.".to_owned())?
+                .connected_outputs()
+                .map(crate::displays::outputs),
             #[cfg(windows)]
             Discovery::Windows => lbm_display::windows::topology::connected_outputs()
                 .and_then(crate::displays::windows),
@@ -990,8 +1023,12 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         signature: &str,
     ) -> Result<lbm_ipc::displays::Outputs, String> {
         match self.discovery {
-            Discovery::Linux(backend) => {
+            Discovery::Linux(_) | Discovery::LinuxNow => {
                 use lbm_display::linux::topology::{self, Change};
+                let backend = self
+                    .discovery
+                    .backend()
+                    .ok_or_else(|| "No display backend answers.".to_owned())?;
                 let action = match change {
                     lbm_ipc::displays::Change::Primary => Change::Primary,
                     lbm_ipc::displays::Change::Attach => Change::Attach,
@@ -1071,7 +1108,7 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         // The backend this world was built on, never one detected afresh: a world over
         // described or fallback outputs — every test's — has no compositor to move, and
         // detecting one here would hand it the developer's real outputs.
-        let Discovery::Linux(backend) = self.discovery else {
+        let Some(backend) = self.discovery.backend() else {
             return Err("no display backend to apply through".to_owned());
         };
         let gaps = &self.gaps;

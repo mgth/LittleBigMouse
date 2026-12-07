@@ -12,6 +12,7 @@ fn size() -> Size {
         locked: false,
         per_monitor_borders: true,
         model: "Panel model".into(),
+        kept_apart: false,
     }
 }
 

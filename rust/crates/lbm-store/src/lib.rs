@@ -74,7 +74,7 @@ pub mod wallpaper_settings;
 #[cfg(windows)]
 pub mod windows_registry;
 
-pub use excluded_list_persistence::ExcludedListPersistence;
+pub use excluded_list_persistence::{read_excluded_list, ExcludedListPersistence};
 pub use json_layout_store::JsonLayoutStore;
 pub use layout_document::LayoutDocument;
 pub use layout_dtos::{

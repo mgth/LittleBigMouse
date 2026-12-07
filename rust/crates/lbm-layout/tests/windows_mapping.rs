@@ -752,3 +752,70 @@ fn ordinal_ignore_case_orders_display_names() {
         Ordering::Equal
     );
 }
+
+/// One local input of a panel, two displays of a remote reporting its key (twins there):
+/// the choice stored under that key names no one panel, and the agent's Windows build
+/// merges as without it — the remotes merged before the halves are split and the id
+/// computed, as the window builds it — rather than split the local input and suffix the
+/// id with `~apart` (#849 review).
+#[test]
+fn twins_on_the_remote_merge_on_windows_whatever_was_chosen_for_their_key() {
+    use lbm_layout::remote::{merge_remote, RemoteMonitor};
+    use lbm_layout::windows::populate_merged;
+
+    let local = Snapshot::new(
+        Some(edid(597.0, 336.0)),
+        size(2560.0, 1440.0),
+        0,
+        size(597.0, 336.0),
+        size(2560.0, 1440.0),
+        size(96.0, 96.0),
+    )
+    .build();
+    let key = local.edid.as_ref().unwrap().panel_key().unwrap();
+    let twin = |id: &str, x: i32| RemoteMonitor {
+        id: id.to_owned(),
+        connector: id.to_owned(),
+        name: id.to_owned(),
+        panel_key: Some(key.clone()),
+        pnp_code: Some("SAM1234".to_owned()),
+        x,
+        width: 2560,
+        height: 1440,
+        scale: 1.0,
+        attached: true,
+        width_mm: 597.0,
+        height_mm: 336.0,
+        ..RemoteMonitor::default()
+    };
+    let twins = [twin("A", 0), twin("B", 2560)];
+    let build = |kept_apart: bool| {
+        let mut layout = Layout::new(LayoutOptions::default());
+        if kept_apart {
+            layout.set_keep_inputs_separate(&key, true);
+        }
+        populate_merged(
+            &mut layout,
+            DpiAwareness::PerMonitorAware,
+            std::slice::from_ref(&local),
+            |layout| merge_remote(layout, "laptop-id", "laptop", &twins),
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        let mut monitors: Vec<(String, Vec<String>, String)> = layout
+            .monitors()
+            .iter()
+            .map(|m| (m.id.clone(), m.sources.clone(), m.model.clone()))
+            .collect();
+        monitors.sort();
+        (layout.id.clone(), monitors)
+    };
+    let merged = build(false);
+    assert!(
+        merged.1.iter().any(|(_, sources, _)| sources.len() == 2),
+        "the local input takes one twin: {merged:?}"
+    );
+    let chosen = build(true);
+    assert!(!chosen.0.contains("~apart"), "{}", chosen.0);
+    assert_eq!(chosen, merged);
+}

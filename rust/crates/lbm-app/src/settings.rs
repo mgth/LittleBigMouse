@@ -44,13 +44,18 @@ pub fn save_options(
 pub struct PendingOptions {
     request: Option<Value>,
     sent: Option<u64>,
+    /// The agent configuration the changes were made over
+    /// (`crate::refresh::Stamp::store`).
+    store: Option<String>,
 }
 
 impl PendingOptions {
-    /// Adds the changes of one [`save_options`] request; the latest value of a field wins.
-    pub fn add(&mut self, extra: Value) {
+    /// Adds the changes of one [`save_options`] request, made over the agent
+    /// configuration `store`; the latest value of a field wins.
+    pub fn add(&mut self, extra: Value, store: Option<&str>) {
         let Some(request) = self.request.as_mut() else {
             self.request = Some(extra);
+            self.store = store.map(str::to_owned);
             return;
         };
         let Value::Object(extra) = extra else {
@@ -84,6 +89,19 @@ impl PendingOptions {
     /// The connection is gone, and its ids with it: what was in flight must go again.
     pub fn disconnected(&mut self) {
         self.sent = None;
+    }
+
+    /// Connected to an agent on the configuration `store`: changes made over another
+    /// one are dropped rather than written into this one — the excluded list of one
+    /// data directory replayed into another's (#849 review). Whether any were.
+    pub fn connected_to(&mut self, store: Option<&str>) -> bool {
+        if self.request.is_some() && self.store.is_some() && self.store.as_deref() != store {
+            self.request = None;
+            self.sent = None;
+            self.store = None;
+            return true;
+        }
+        false
     }
 
     /// The agent answered the latest request. A refusal is final and reported like any
@@ -200,33 +218,24 @@ pub fn end_preview() -> (&'static str, Value) {
 }
 
 /// The excluded list at `file`, through the agent's own parser — or `None` when there is
-/// no file.
+/// no file or it cannot be read.
 ///
-/// **The file is checked first, and that is the whole subtlety.**
-/// `ExcludedListPersistence::load` seeds the defaults and **writes** the file when it is
-/// missing (`excluded_list_persistence.rs`: "First run: seed the defaults and write the
-/// file the daemon reads"). Correct for the agent, which is the writer; a promise broken
-/// for a window that creates nothing. So the write path is never entered, and a missing
-/// file comes back as `None` — the agent will make it.
+/// **Read, never written, and that is the whole subtlety.** The agent owns the file and
+/// the defaults top-up recorded in the global options: its
+/// `ExcludedListPersistence::load` seeds a missing file and writes `options.json` when the
+/// top-up looks pending. A window going through that loader rewrote the agent's options
+/// at every refresh — `VcpControl`, `Priority`, unknown members gone, a removed default
+/// put back (#849 review). So the window only parses ([`lbm_store::read_excluded_list`]),
+/// and a missing file comes back as `None`: the agent will make it.
 ///
 /// `None` is not an empty list anywhere downstream: it is "not read", which is why
 /// [`save_options`] takes an `Option` and leaves the field out for it.
-///
-/// The parser is reused rather than reimplemented: what comes out of it is what the
-/// daemon is handed, so the list the user edits and the list that filters are one list.
-pub fn read_excluded(
-    file: std::path::PathBuf,
-    config_dir: &std::path::Path,
-) -> Option<Vec<String>> {
+pub fn read_excluded(file: std::path::PathBuf) -> Option<Vec<String>> {
     if !file.is_file() {
         return None;
     }
-    let store = lbm_store::JsonLayoutStore::new(config_dir);
-    let at = file.clone();
-    let mut persistence = lbm_store::ExcludedListPersistence::new(move || at.clone());
-    let mut list = Vec::new();
-    match persistence.load(&store, &mut list, None) {
-        Ok(()) => Some(list),
+    match lbm_store::read_excluded_list(&file) {
+        Ok(list) => Some(list),
         Err(error) => {
             eprintln!("[lbm-app] the excluded list could not be read: {error}");
             None

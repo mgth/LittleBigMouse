@@ -189,10 +189,16 @@ pub(crate) fn locate(
     inside_here: bool,
     driving: Option<&str>,
 ) -> Place {
-    if driving.is_none() && inside_here {
+    // Here, a point of this machine's desktop is this machine's — unless the zone there
+    // is another machine's: a panel this machine is still attached to, showing the other
+    // machine's input, is that machine's zone, and with no local zone at all the cursor
+    // never leaves this desktop to cross into it (#849 review: a Windows master whose
+    // only zone was a peer's sent no Enter).
+    let at = layout.host_point(pos);
+    if driving.is_none() && inside_here && !at.as_ref().is_some_and(|p| p.host.is_some()) {
         return Place::Local;
     }
-    match layout.host_point(pos) {
+    match at {
         Some(HostPoint { host: None, .. }) => Place::Local,
         Some(HostPoint {
             host: Some(there),

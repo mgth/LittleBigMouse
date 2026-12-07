@@ -21,8 +21,11 @@ pub enum Discovery {
     /// test's machine, when one fallback output without an EDID cannot say what is
     /// being tested (a panel two machines share is known by its EDID).
     Given(&'static [LinuxMonitor]),
-    /// The Linux backend that answered at start.
+    /// The Linux backend given, always the same one.
     Linux(Backend),
+    /// The Linux backend that answers at each read (`lbm_display::linux::report_now`),
+    /// as the window reads them: this machine's, outside tests.
+    LinuxNow,
     /// The Win32 device tree (the process is per-monitor DPI aware: see `main`).
     #[cfg(windows)]
     Windows,
@@ -30,12 +33,23 @@ pub enum Discovery {
 
 impl Discovery {
     /// This machine's: the Win32 tree on Windows, the first Linux backend that answers
-    /// elsewhere.
+    /// at each read elsewhere ([`Discovery::LinuxNow`]).
     pub fn detect() -> Self {
         #[cfg(windows)]
         return Discovery::Windows;
         #[cfg(not(windows))]
-        Backend::detect().map_or(Discovery::Fallback, Discovery::Linux)
+        Discovery::LinuxNow
+    }
+
+    /// The Linux backend to act through (a topology change, the outputs' actions): the
+    /// one given, or the one that answers now. `None` for described or fallback outputs
+    /// — every test's — which have no compositor to move.
+    pub fn backend(&self) -> Option<Backend> {
+        match self {
+            Discovery::Linux(backend) => Some(*backend),
+            Discovery::LinuxNow => Backend::detect(),
+            _ => None,
+        }
     }
 
     /// A cheap fingerprint of the display configuration (C# `DisplaySignature`). A
@@ -43,12 +57,34 @@ impl Discovery {
     /// the layout it gives (the fallback output) is another than a report of none
     /// gives, and the change between the two has to be one the settle loop rebuilds on.
     pub fn signature(&self) -> String {
+        self.signature_and_panels().0
+    }
+
+    /// [`Self::signature`], with the panel keys of this machine's outputs, from one
+    /// query of the system. The signature says where the outputs are, not which panel
+    /// each is: a panel replaced by another on the same connector at the same geometry
+    /// leaves it as it was, though which panels are kept apart may make another layout
+    /// of it (#849 review). The keys are those of the outputs that have one; none on
+    /// Windows, whose signature is not a query of the EDIDs (a panel replaced there
+    /// comes with a device arrival, which the topology reports).
+    pub fn signature_and_panels(&self) -> (String, Vec<String>) {
         match self {
             #[cfg(windows)]
-            Discovery::Windows => lbm_display::windows::current_display_signature(),
-            _ => self
-                .reported()
-                .map_or_else(|| UNANSWERED.to_owned(), |o| display_signature(&o)),
+            Discovery::Windows => (
+                lbm_display::windows::current_display_signature(),
+                Vec::new(),
+            ),
+            _ => match self.reported() {
+                Some(outputs) => {
+                    let mut keys: Vec<String> = outputs
+                        .iter()
+                        .filter_map(|o| o.edid.as_ref().and_then(|e| e.panel_key()))
+                        .collect();
+                    keys.sort();
+                    (display_signature(&outputs), keys)
+                }
+                None => (UNANSWERED.to_owned(), Vec::new()),
+            },
         }
     }
 
@@ -79,14 +115,12 @@ impl Discovery {
             #[cfg(windows)]
             Discovery::Windows => {
                 let tree = lbm_display::windows::discover().map_err(io::Error::other)?;
-                lbm_layout::windows::populate(
+                lbm_layout::windows::populate_merged(
                     layout,
                     lbm_display::windows::thread_dpi_awareness(),
                     &tree.layout_input(),
-                    |layout| {
-                        merge(layout);
-                        load(layout)
-                    },
+                    merge,
+                    load,
                 )
             }
             _ => lbm_layout::linux::populate_merged(
@@ -111,7 +145,7 @@ impl Discovery {
                     Vec::new()
                 }
             },
-            Discovery::Linux(_) => crate::peers::local::linux_displays(
+            Discovery::Linux(_) | Discovery::LinuxNow => crate::peers::local::linux_displays(
                 &self.outputs(),
                 &lbm_display::linux::drm::read_all(),
             ),
@@ -135,6 +169,7 @@ impl Discovery {
                 .query()
                 .map_err(|error| eprintln!("[lbm-agent] display discovery failed: {error}"))
                 .ok(),
+            Discovery::LinuxNow => lbm_display::linux::report_now().1,
             _ => None,
         }
     }
@@ -147,6 +182,7 @@ impl Discovery {
                 eprintln!("[lbm-agent] display discovery failed: {error}");
                 Vec::new()
             }),
+            Discovery::LinuxNow => lbm_display::linux::report_now().1.unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -157,6 +193,16 @@ mod tests {
     use lbm_layout::model::LayoutOptions;
 
     use super::*;
+
+    /// This machine's displays are read through the backend that answers at each read,
+    /// never one chosen once at start, which a resident agent would keep after it stopped
+    /// answering while a window opened later chose another (#849 review). Constructed
+    /// only: reading would ask the machine the test runs on.
+    #[cfg(not(windows))]
+    #[test]
+    fn this_machines_backend_is_the_one_that_answers_at_each_read() {
+        assert_eq!(Discovery::detect(), Discovery::LinuxNow);
+    }
 
     #[test]
     fn with_nothing_to_ask_the_layout_has_one_fallback_output() {

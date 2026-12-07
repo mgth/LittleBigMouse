@@ -2030,6 +2030,25 @@ async fn an_older_window_is_refused_in_the_multi_pc_mode() {
     assert_eq!(other["Result"]["Agent"], "lbm-agent", "{other}");
 }
 
+/// An older window that greeted the agent before the mode was on: let in then, refused
+/// from the moment it is turned on, with why (#849 review).
+#[tokio::test]
+async fn an_older_window_already_there_is_refused_once_the_multi_pc_mode_is_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut master = Master::start(&tmp, lbm_agent::discovery::Discovery::Fallback).await;
+    let older = master
+        .frontend
+        .ask(json!({ "Method": "Hello", "Client": "lbm-app" }))
+        .await;
+    assert_eq!(older["Result"]["Agent"], "lbm-agent", "mode off: {older}");
+    let _link = master.link_the_laptop().await;
+    let asked = master.frontend.ask(json!({ "Method": "Snapshot" })).await;
+    assert!(
+        asked.to_string().contains("older than the agent"),
+        "{asked}"
+    );
+}
+
 #[tokio::test]
 async fn the_rulers_a_frontend_shows_on_a_remote_go_down_when_the_frontend_goes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4138,9 +4157,17 @@ fn a_panel_memory_readable_again_is_not_written_over_by_what_was_learnt_meanwhil
     world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
     world.rebuild_layout();
     assert!(panels.is_dir(), "nothing written over what cannot be read");
+    let unread = world.display_signature();
 
     std::fs::remove_dir(&panels).unwrap();
     std::fs::rename(&aside, &panels).unwrap();
+    // The memory readable again brings back what the layout was made without: a change
+    // the settle loop has to rebuild on, though no output moved (#849 review).
+    assert_ne!(
+        world.display_signature(),
+        unread,
+        "the recovered memory goes unused"
+    );
     // The laptop gone: what was learnt is only in the agent's memory now.
     world.set_remote_screens(Vec::new());
     world.rebuild_layout();
@@ -4156,6 +4183,32 @@ fn a_panel_memory_readable_again_is_not_written_over_by_what_was_learnt_meanwhil
             .any(|panel| panel["Id"] == G80SD_HERE),
         "what was learnt meanwhile: {stored}"
     );
+}
+
+/// A panel memory unreadable, then readable again with an id and no choice of inputs
+/// kept apart: the ids it brings back make another layout, so the signature changes the
+/// moment it can be read, choice or no choice (#849 review).
+#[test]
+fn a_panel_memory_readable_again_is_a_change_of_the_displays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let panels = config.join("panels.json");
+    std::fs::create_dir_all(&panels).unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.rebuild_layout();
+    let unread = world.display_signature();
+    std::fs::remove_dir(&panels).unwrap();
+    std::fs::write(
+        &panels,
+        json!({ "OLD0001_7": { "Id": "OLD0001_7", "Model": "OLD0001" } }).to_string(),
+    )
+    .unwrap();
+    assert_ne!(world.display_signature(), unread);
 }
 
 /// A panel split, then the laptop gone: the half still here keeps its own model. Merging
@@ -4193,6 +4246,101 @@ fn merging_a_panel_again_with_the_other_machine_away_is_a_change_of_the_displays
         split,
         "the settle loop would see nothing to rebuild"
     );
+}
+
+/// A separated panel replaced by another of the same model, on the same connector and at
+/// the same geometry: the outputs are where they were, but the panel kept apart is gone,
+/// and the layout of the new one is another — the signature says so, or the settle loop
+/// would keep the old layout (#849 review).
+#[test]
+fn a_separated_panel_replaced_on_the_same_connector_is_a_change_of_the_displays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    let id = world.layout().unwrap().id.clone();
+    assert_eq!(world.set_inputs_separate(&id, G80SD_HERE, true), Ok(true));
+    world.set_remote_screens(Vec::new());
+    let before = world.display_signature();
+
+    let mut replaced = desk_with_g80sd(true).to_vec();
+    let g80sd = replaced.last_mut().unwrap().edid.as_mut().unwrap();
+    g80sd.serial_number = Some("ANOTHER0000001".to_owned());
+    g80sd.serial = Some("99999".to_owned());
+    let replaced: &'static [_] = Box::leak(replaced.into_boxed_slice());
+    let mut after = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(replaced),
+        persistence(dir),
+    );
+    assert_eq!(
+        lbm_display::linux::display_signature(replaced),
+        lbm_display::linux::display_signature(desk_with_g80sd(true)),
+        "the outputs alone do not tell the panels apart"
+    );
+    assert_ne!(after.display_signature(), before);
+}
+
+/// Twins of the G80SD on both machines, a choice stored under their shared key: the
+/// layout merges them as without it, and the API says so — neither is offered as kept
+/// apart, and the choice cannot be cleared through one of them, which would clear the
+/// one made for the panel while it was alone (#849 review).
+#[test]
+fn twins_on_both_machines_are_not_said_kept_apart_nor_cleared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let key = lbm_display::edid::parse("card0-DP-2", G80SD_DP)
+        .to_linux()
+        .panel_key()
+        .unwrap();
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("panels.json"),
+        json!({ key.clone(): { "KeepInputsSeparate": true, "Inputs": [key.clone()] } }).to_string(),
+    )
+    .unwrap();
+    let mut outputs = desk_with_g80sd(true).to_vec();
+    let mut twin = outputs.last().unwrap().clone();
+    twin.connector_name = "DP-3".to_owned();
+    twin.logical_x += 3840.0;
+    outputs.push(twin);
+    let outputs: &'static [_] = Box::leak(outputs.into_boxed_slice());
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(outputs),
+        persistence(dir),
+    );
+    world.set_remote_screens(vec![lbm_agent::peers::RemoteScreens {
+        machine_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".into(),
+        name: "laptop".into(),
+        displays: vec![
+            laptop_screen("DP-A", Some(G80SD_DP.to_vec()), 0),
+            laptop_screen("DP-B", Some(G80SD_DP.to_vec()), 3840),
+        ],
+    }]);
+    world.rebuild_layout();
+    let layout = world.layout().unwrap();
+    let merged: Vec<String> = layout
+        .monitors()
+        .iter()
+        .filter(|m| layout.spans_machines(m))
+        .map(|m| m.id.clone())
+        .collect();
+    assert_eq!(
+        merged.len(),
+        2,
+        "both twins merged: {:?}",
+        monitor_ids(&world)
+    );
+    assert!(
+        world.separable_panels().iter().all(|p| !p.separate),
+        "said kept apart"
+    );
+    let id = world.layout().unwrap().id.clone();
+    assert!(world.set_inputs_separate(&id, &merged[1], false).is_err());
 }
 
 /// `SetInputsSeparate` over the API: the state offers the G80SD both machines show, the

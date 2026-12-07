@@ -374,7 +374,10 @@ fn the_agent_answers_who_it_is_and_which_protocol() {
 
     let id = agent
         .outgoing
-        .ask("Hello", json!({ "Client": "lbm-app" }))
+        .ask(
+            "Hello",
+            json!({ "Client": "lbm-app", "Capabilities": [lbm_app::machines::SEPARATE_INPUTS] }),
+        )
         .unwrap();
     let hello = agent.answer(id).expect("Hello was refused");
 
@@ -643,7 +646,10 @@ fn a_pending_machine_is_accepted_by_its_fingerprint_and_its_screens_reach_the_ma
     for agent in [&mut laptop, &mut desk] {
         agent.ask_ok("Subscribe", json!({}));
     }
-    let hello = desk.ask_ok("Hello", json!({ "Client": "lbm-app" }));
+    let hello = desk.ask_ok(
+        "Hello",
+        json!({ "Client": "lbm-app", "Capabilities": [lbm_app::machines::SEPARATE_INPUTS] }),
+    );
     assert!(
         hello["Capabilities"]
             .as_array()

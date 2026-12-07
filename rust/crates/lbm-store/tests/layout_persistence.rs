@@ -523,6 +523,28 @@ fn an_old_size_saved_again_unchanged_is_not_said_checked() {
         Some(true)
     );
 
+    // Through an input that rejects another timing: checked against that one only, and
+    // still unchecked for the input that rejects it (#849 review).
+    store.models.borrow_mut().insert(
+        PNP.to_owned(),
+        lbm_store::layout_dto_mapper::to_model_dto(model(&through_dp)),
+    );
+    let mut through_other = new_layout_with_obsolete_size(Some((400.0, 340.0)));
+    persistence.load(&mut through_other).unwrap();
+    assert_eq!(model(&through_other).physical_size.width(), 300.0);
+    assert_eq!(
+        lbm_store::layout_dto_mapper::to_model_dto(model(&through_other)).edid_timing_checked,
+        None
+    );
+
+    // A document with no model, an edit of the placement only: the size it does not
+    // bring stays unchecked (#849 review).
+    lbm_store::layout_dto_mapper::apply_layout(&mut through_dp, None, &Default::default());
+    assert_eq!(
+        lbm_store::layout_dto_mapper::to_model_dto(model(&through_dp)).edid_timing_checked,
+        None
+    );
+
     // Edited, it is the user's.
     through_dp.edit_model(PNP, |size, _| {
         size.set_fixed_aspect_ratio(false);
@@ -620,6 +642,42 @@ fn a_half_through_another_product_code_starts_from_the_remembered_panel_model() 
         model(&layout).pnp_device_name.as_deref(),
         Some("Calibrated")
     );
+}
+
+/// Both product codes calibrated: this input's own holds an older calibration, from
+/// before the panel was merged; the merged panel's, remembered, is the one a new half
+/// starts from (#849 review).
+#[test]
+fn a_new_half_prefers_the_merged_calibration_over_its_own_codes_older_one() {
+    let mut layout = new_layout();
+    let mut shown = monitor(&layout).clone();
+    shown.panel_key = Some("TST1234_1".to_owned());
+    layout.add_or_update_monitor(shown);
+    layout.set_keep_inputs_separate("TST1234_1", true);
+    layout.panels.get_mut("TST1234_1").unwrap().model = Some("DPC0001".to_owned());
+    layout.split_models_of_separate_inputs();
+
+    let store = FakeStore::default();
+    let calibrated = |width, name: &str| ModelDto {
+        width: Some(width),
+        height: Some(340.0),
+        pnp_name: Some(name.to_owned()),
+        intrinsic_size: Some(true),
+        edid_timing_checked: Some(true),
+        ..ModelDto::default()
+    };
+    store
+        .models
+        .borrow_mut()
+        .insert(PNP.to_owned(), calibrated(600.0, "Older"));
+    store
+        .models
+        .borrow_mut()
+        .insert("DPC0001".to_owned(), calibrated(697.0, "Merged"));
+    let (_dir, mut persistence) = new_persistence(&store);
+    persistence.load(&mut layout).unwrap();
+    assert_eq!(model(&layout).pnp_device_name.as_deref(), Some("Merged"));
+    assert_eq!(model(&layout).physical_size.width(), 697.0);
 }
 
 /// Any other stored size is the user's, calibrated or not, and applies.

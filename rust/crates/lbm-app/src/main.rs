@@ -369,16 +369,11 @@ fn detect(
 
     #[cfg(not(windows))]
     let built = {
-        let backend = lbm_display::linux::Backend::detect();
-        // `None` when no backend answers or the one that does fails: this machine's
-        // screens are then unknown, and the fallback output stands for them
-        // (`linux::reported_or_fallback`, as the agent's `Discovery` does).
-        let reported = backend.and_then(|backend| {
-            backend
-                .query()
-                .map_err(|error| eprintln!("[lbm-app] display discovery failed: {error}"))
-                .ok()
-        });
+        // The backend that answers now and its report, as the agent reads them
+        // (`lbm_display::linux::report_now`): `None` when no backend answers or the one
+        // that does fails, when this machine's screens are unknown and the fallback
+        // output stands for them (`linux::reported_or_fallback`).
+        let (backend, reported) = lbm_display::linux::report_now();
         let outputs = reported.clone().unwrap_or_default();
         for output in &outputs {
             let mut report = lbm_display::linux::display_json(output);
@@ -532,7 +527,12 @@ fn details_of(
                 }
             }
             if let Some(model) = model {
-                rows.push(("pnp", model.pnp_code.clone()));
+                // The hardware's code: a half kept apart is calibrated under a key of
+                // its own, which is the store's business (#849 review).
+                rows.push((
+                    "pnp",
+                    lbm_layout::model::panel_model_code(&model.pnp_code).to_owned(),
+                ));
             }
             rows
         }
@@ -719,6 +719,14 @@ impl App {
                     .any(|c| c == lbm_app::machines::SEPARATE_INPUTS);
                 self.held_pending.clear();
                 self.pending_options.disconnected();
+                if self
+                    .pending_options
+                    .connected_to(lbm_app::refresh::store_of(&snapshot).as_deref())
+                {
+                    eprintln!(
+                        "[lbm-app] settings changed for another agent configuration were not sent"
+                    );
+                }
                 self.placement = Default::default();
                 self.topology_pending = None;
                 self.outputs = Default::default();
@@ -862,7 +870,7 @@ impl App {
                     layout,
                     reports,
                     detected,
-                    excluded: lbm_app::settings::read_excluded(excluded_file, &config_dir),
+                    excluded: lbm_app::settings::read_excluded(excluded_file),
                 })
                 .is_err()
             {
@@ -1496,7 +1504,8 @@ impl App {
             },
         );
         debug_assert_eq!(method, "SaveOptions");
-        self.pending_options.add(extra);
+        let store = self.refresh.store().map(str::to_owned);
+        self.pending_options.add(extra, store.as_deref());
         self.send_pending_options();
     }
 
@@ -2136,6 +2145,10 @@ impl App {
         self.retire_departed_file_choice();
         self.wallpaper_picking = false;
         self.wallpaper_choice_context = None;
+        if !self.wallpaper_editable() {
+            self.wallpaper.abandon_file_choice();
+            return;
+        }
         if !self.settings_open
             && matches!(self.view, View::Map | View::List)
             && self.mode == lbm_ui::mode::Mode::Wallpaper
@@ -2145,6 +2158,15 @@ impl App {
         {
             self.wallpaper_preview_requested = true;
         }
+    }
+
+    /// Whether the wallpaper draft takes edits now: not while the agent works on it, and
+    /// not while the layout is about to be read again (a panel's inputs kept apart or
+    /// merged, a display change): a draft edited then is made for monitors the next
+    /// read replaces, and is left dirty and stale on them (#849 review). File drops,
+    /// the file chooser's answer and the panorama framing all go through here.
+    fn wallpaper_editable(&self) -> bool {
+        !self.wallpaper.busy() && !self.refresh.pending()
     }
 
     fn wallpaper_panel(&mut self, ui: &mut egui::Ui) {
@@ -2210,7 +2232,10 @@ impl App {
             if let Some(machine) = &remote {
                 lbm_ui::machines::on_another_machine(ui, machine);
             }
-            let editable = !self.wallpaper.busy() && remote.is_none();
+            let editable = self.wallpaper_editable() && remote.is_none();
+            if self.refresh.pending() {
+                ui.label("Waiting for the screens to be read again before editing the wallpaper.");
+            }
             if let Some(settings) = &mut self.wallpaper.draft {
                 let before = settings.clone();
                 ui.add_enabled_ui(editable, |ui| {
@@ -3777,7 +3802,7 @@ impl eframe::App for App {
         lbm_ui::properties::paint_measurement_highlights(&ctx);
         self.resistance = section_editor;
         self.panorama_editor = panorama_editor;
-        if panorama_changed {
+        if panorama_changed && self.wallpaper_editable() {
             if let Some(settings) = &mut self.wallpaper.draft {
                 settings.span_placement = panorama_placement;
                 self.wallpaper.preview_generation += 1;
@@ -4892,6 +4917,8 @@ mod lifecycle_tests {
     #[test]
     fn choosing_an_image_requests_only_a_local_preview() {
         let mut app = App::with_config(egui::Context::default(), None);
+        // The screens read: a draft takes edits (`App::wallpaper_editable`).
+        app.refresh = Default::default();
         let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
         app.requests = Some(requests);
         app.mode = lbm_ui::mode::Mode::Wallpaper;
@@ -4930,6 +4957,8 @@ mod lifecycle_tests {
             LayoutWallpaperSettings, ScreenWallpaperKind, ScreenWallpaperSettings, WallpaperMode,
         };
         let mut app = App::with_config(egui::Context::default(), None);
+        // The screens read: a draft takes edits (`App::wallpaper_editable`).
+        app.refresh = Default::default();
         app.mode = lbm_ui::mode::Mode::Wallpaper;
         let mut draft = LayoutWallpaperSettings {
             mode: WallpaperMode::PerScreen,
@@ -6016,6 +6045,22 @@ mod machines_tests {
             result: Err("no".into()),
         });
         assert!(!app.refresh.pending());
+        assert!(app.wallpaper_editable());
+
+        // Accepted: the wallpaper draft takes no edit until the layout made with the
+        // choice is read, a file chosen meanwhile included (#849 review).
+        let layout = desk_and_laptop(true);
+        let (mut app, mut incoming) = app_with(layout);
+        app.separate_inputs(&dell, true);
+        let id = methods(&mut incoming)[0].0;
+        app.agent_said(Message::Answer {
+            id,
+            result: Ok(serde_json::Value::Bool(true)),
+        });
+        assert!(
+            !app.wallpaper_editable(),
+            "a draft for the layout being replaced"
+        );
     }
 
     /// An agent older than the rules this window builds a layout with other machines

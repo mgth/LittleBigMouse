@@ -144,7 +144,9 @@ pub fn apply_layout(
         layout.capture_detected_size(model);
         // What a previous load found undecided is re-derived from this one's store.
         layout.set_unresolved_stored_size(model, None);
-        layout.set_unchecked_stored_size(model, None);
+        // Not what is still unchecked: that is decided again by the model applied
+        // below, and a document that brings no model (an edit of the placement only)
+        // leaves the size as unchecked as it was (#849 review).
     }
     for (id, model, whole) in &monitors {
         // A half of a panel kept apart that has no model of its own stored yet (it was
@@ -190,14 +192,11 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     } else {
         (dto.width, dto.height)
     };
-    // Unchecked it stays when this detection rejects no timing either: saved again
-    // unchanged, it must still give way through an input that rejects it.
-    let unchecked = !checked
-        && stored_width.is_some()
-        && stored_height.is_some()
-        && layout
-            .model(pnp_code)
-            .is_some_and(|m| m.obsolete_size.is_none());
+    // Unchecked it stays, whatever this detection rejects: a detection checks it
+    // against its own rejected timing only, and another input of the panel may reject
+    // that very size (#849 review). Saved again unchanged, it must still give way
+    // through such an input; only an edit makes it the user's.
+    let unchecked = !checked && stored_width.is_some() && stored_height.is_some();
     // Against what the platform detected, not the current size: a reload of the same
     // model, an agent applying a document over the profile it loaded, or a model shared
     // by several monitors applied once per monitor, would otherwise compare the stored

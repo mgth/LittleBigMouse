@@ -1,7 +1,7 @@
 //! Map oriented measurements back to the shared model and the monitor border policy.
 use std::collections::HashMap;
 
-use lbm_layout::model::Layout;
+use lbm_layout::model::{panel_model_code, Layout};
 use lbm_ui::properties::{Edit, Location, Size};
 
 pub fn location(layout: &Layout, id: &str) -> Option<Location> {
@@ -21,7 +21,10 @@ pub fn size(layout: &Layout, id: &str) -> Option<Size> {
         physical: layout.physical_rotated(monitor)?,
         locked: model.physical_size.fixed_aspect_ratio(),
         per_monitor_borders: layout.options.per_monitor_borders(),
-        model: monitor.model.clone(),
+        // The hardware's code, never the key a half kept apart is calibrated under
+        // (#849 review): that one is for the store.
+        model: panel_model_code(&monitor.model).to_owned(),
+        kept_apart: panel_model_code(&monitor.model) != monitor.model,
     })
 }
 
@@ -358,7 +361,7 @@ pub fn monitor_info(layout: &Layout, id: &str) -> Option<lbm_ui::monitor_info::I
                     + 1)
                 .to_string()
             }),
-        pnp: model.pnp_code.clone(),
+        pnp: panel_model_code(&model.pnp_code).to_owned(),
         name: model.pnp_device_name.clone().unwrap_or_default(),
         connector: source
             .interface_name
@@ -388,4 +391,38 @@ pub fn monitor_info(layout: &Layout, id: &str) -> Option<lbm_ui::monitor_info::I
         primary: source.primary,
         excluded: m.excluded_from_layout,
     })
+}
+
+#[cfg(test)]
+mod label_tests {
+    use lbm_layout::linux::{LinuxEdid, LinuxMonitor};
+    use lbm_layout::model::{panel_model_code, Layout, LayoutOptions};
+
+    /// A half of a panel kept apart is calibrated under a key of its own; the labels say
+    /// the hardware's code, and that the size is this input's (#849 review).
+    #[test]
+    fn a_half_kept_apart_is_labelled_with_the_hardwares_code() {
+        let edid = LinuxEdid {
+            manufacturer_code: Some("DEL".into()),
+            product_code: Some("4065".into()),
+            serial_number: Some("ABC123".into()),
+            ..LinuxEdid::default()
+        };
+        let output = LinuxMonitor {
+            edid: Some(edid.clone()),
+            ..LinuxMonitor::fallback()
+        };
+        let mut layout = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(&mut layout, &[output], |_| Ok::<(), ()>(())).unwrap();
+        layout.set_keep_inputs_separate(&edid.panel_key().unwrap(), true);
+        layout.split_models_of_separate_inputs();
+        let monitor = &layout.monitors()[0];
+        assert_ne!(panel_model_code(&monitor.model), monitor.model, "split");
+
+        let info = super::monitor_info(&layout, &monitor.id).unwrap();
+        assert_eq!(info.pnp, "DEL4065");
+        let size = super::size(&layout, &monitor.id).unwrap();
+        assert_eq!(size.model, "DEL4065");
+        assert!(size.kept_apart);
+    }
 }

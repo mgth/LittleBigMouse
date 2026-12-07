@@ -1815,3 +1815,66 @@ fn a_remembered_id_two_inputs_would_take_goes_to_neither() {
     }
     assert_eq!(seen[0], seen[1]);
 }
+
+/// A display whose first remembered id it cannot have (another display's own id) goes on
+/// to its next, which another display remembers too: counted as contested all the same,
+/// whatever the remote's order (#849 review).
+#[test]
+fn a_remembered_id_a_display_would_reach_through_its_second_choice_is_contested_too() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    let mut remember = |key: &str, id: &str| {
+        memory.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some(id.to_owned()),
+                ..Default::default()
+            },
+        );
+    };
+    remember("DEL4065_A1", "DEL4066_B1");
+    remember("DEL/U2720Q/A1", "DEL4099_Z");
+    remember("DEL4066_B1", "DEL4099_Z");
+    let mut a = remote("A", "HDMI-1", Some("DEL4065_A1"), 0, 1920, 1080);
+    a.panel_identity = Some("DEL/U2720Q/A1".to_owned());
+    let b = remote("B", "HDMI-2", Some("DEL4066_B1"), 1920, 1920, 1080);
+    let mut seen = Vec::new();
+    for displays in [[a.clone(), b.clone()], [b, a]] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        let ids = monitor_ids(&layout);
+        assert!(!ids.contains(&"DEL4099_Z".to_owned()), "{ids:?}");
+        seen.push(ids);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// An input learnt while the panel had another id (this machine on another of its
+/// inputs, of another product code, since): still the panel's, by its manufacturer and
+/// serial, and kept apart with it, so that its half, when it comes back alone, has a
+/// choice to clear (#849 review).
+#[test]
+fn keeping_a_panel_apart_takes_an_input_learnt_under_an_id_it_had_before() {
+    let mut layout = with_laptop();
+    let id = shared_id().to_owned();
+    layout.panels.insert(
+        "DEL4067_ABC123".to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("DEL4067_ABC123".to_owned()),
+            model: Some("DEL4067".to_owned()),
+            ..Default::default()
+        },
+    );
+    // Another panel of the maker, another serial: not this one's.
+    layout.panels.insert(
+        "DEL4067_XYZ999".to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("DEL4067_XYZ999".to_owned()),
+            ..Default::default()
+        },
+    );
+    let monitor = layout.monitor(&id).unwrap().clone();
+    let memory = lbm_layout::model::with_inputs_separate(&layout.panels, &layout, &monitor, true);
+    assert!(memory["DEL4067_ABC123"].keep_inputs_separate, "{memory:?}");
+    assert!(!memory["DEL4067_XYZ999"].keep_inputs_separate);
+}

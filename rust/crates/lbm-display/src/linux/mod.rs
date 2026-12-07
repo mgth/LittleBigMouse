@@ -79,6 +79,35 @@ impl Backend {
     }
 }
 
+/// This machine's outputs as the first backend that answers **now** reports them, KScreen
+/// first ([`Backend::detect`]'s order), each tool run once: the backend, and its report —
+/// `None` when none answers or the one that does fails, when the outputs are not known
+/// (`lbm_layout::linux::reported_or_fallback`).
+///
+/// What the agent and the window both read the displays with, at every read: a backend
+/// chosen once at start would be kept by a resident agent after it stopped answering, or
+/// when another came up since, while a window opened later chose otherwise, and the two
+/// built different layouts of one desktop (#849 review).
+pub fn report_now() -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
+    if DesktopEnvironment::current().is_kde() {
+        if let Some(json) = kscreen::run_kscreen_doctor() {
+            let report = kscreen::parse(&json, &drm::read_all())
+                .map_err(|error| eprintln!("[lbm-display] kscreen-doctor's report: {error}"))
+                .ok();
+            return (Some(Backend::KScreen), report);
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+        if let Some(stdout) = xrandr::run_xrandr() {
+            return (
+                Some(Backend::XRandR),
+                Some(xrandr::parse(&stdout, &drm::read_all())),
+            );
+        }
+    }
+    (None, None)
+}
+
 /// C# `LinuxLayoutFactory.DisplaySignature`, over a query's outputs: what the
 /// compositor shows, in connector order — position, mode, scale, primary, enabled and
 /// reported size. Numbers are written in the invariant culture (C# uses the current

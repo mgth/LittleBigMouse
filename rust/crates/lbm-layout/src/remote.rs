@@ -247,6 +247,20 @@ pub fn merge_remote(
     // input of exact key must give the panel back when that input comes. The sources
     // themselves stay, settings and all, until they are attached again below.
     let detached = detach_shared(layout, machine_id);
+    // The panel keys two displays of the batch give: twins, which no choice stored
+    // under the key tells apart, here or there ([`Layout::keeps_inputs_separate_besides`]).
+    let mut twins: Vec<String> = Vec::new();
+    for (i, display) in displays.iter().enumerate() {
+        if let Some(key) = display.panel_key.as_ref() {
+            if displays[i + 1..]
+                .iter()
+                .any(|d| d.panel_key.as_ref() == Some(key))
+                && !twins.contains(key)
+            {
+                twins.push(key.clone());
+            }
+        }
+    }
     // Decided before anything is attached, on the batch and this machine's monitors.
     let apart: Vec<bool> = displays
         .iter()
@@ -260,7 +274,7 @@ pub fn merge_remote(
         .iter()
         .zip(&apart)
         .map(|(display, &apart)| {
-            !apart && attach_shared(layout, machine_id, machine_name, display, EXACT_KEY)
+            !apart && attach_shared(layout, machine_id, machine_name, display, EXACT_KEY, &twins)
         })
         .collect();
     let rest: Vec<(&RemoteMonitor, bool)> = displays
@@ -311,36 +325,43 @@ pub fn merge_remote(
             }
         })
         .collect();
-    // A remembered id two displays of the batch would take, each through a key of its
+    // A remembered id two displays of the batch could take, each through a key of its
     // own (two exact keys that were both learnt for one panel, neither shown here now):
-    // which of them gets it would follow the remote's order. Neither does.
-    let wanted: Vec<Option<String>> = rest
+    // which of them gets it would follow the remote's order. Neither does. Every id a
+    // display could take counts, not only its first choice: a first choice it cannot
+    // have (another display's own id, a monitor's) sends it to its next, which may be
+    // another display's (#849 review).
+    let wanted: Vec<Vec<String>> = rest
         .iter()
         .zip(&claims)
         .map(|(&(display, _), claim)| {
             if claim.apart {
-                return None;
+                return Vec::new();
             }
-            remembered(layout, display, claim.key_unique, claim.identity_unique)
-                .find_map(|s| s.id.clone())
+            let free =
+                |id: &str| layout.monitor(id).is_none() && !claim.reserved.iter().any(|r| r == id);
+            let mut ids: Vec<String> =
+                remembered(layout, display, claim.key_unique, claim.identity_unique)
+                    .filter_map(|s| s.id.clone())
+                    .filter(|id| free(id))
+                    .collect();
+            ids.dedup();
+            ids
         })
         .collect();
-    let contested: Vec<String> = wanted
-        .iter()
-        .enumerate()
-        .filter_map(|(i, id)| {
-            let id = id.as_ref()?;
-            wanted[i + 1..]
-                .iter()
-                .any(|other| other.as_ref() == Some(id))
-                .then(|| id.clone())
-        })
-        .collect();
+    let mut contested: Vec<String> = Vec::new();
+    for (i, ids) in wanted.iter().enumerate() {
+        for id in ids {
+            if wanted[i + 1..].iter().any(|other| other.contains(id)) && !contested.contains(id) {
+                contested.push(id.clone());
+            }
+        }
+    }
     for claim in &mut claims {
         claim.reserved.extend(contested.iter().cloned());
     }
     for ((display, _), claim) in rest.iter().zip(&claims) {
-        add_remote_monitor(layout, machine_id, machine_name, display, claim);
+        add_remote_monitor(layout, machine_id, machine_name, display, claim, &twins);
     }
     // A monitor whose active source went elsewhere shows one of its own again.
     for monitor_id in detached {
@@ -425,6 +446,7 @@ fn attach_shared(
     machine_name: &str,
     display: &RemoteMonitor,
     min_rank: u8,
+    twins: &[String],
 ) -> bool {
     let source_id = remote_source_id(machine_id, &display.id);
     let candidates: Vec<(u8, &Monitor)> = layout
@@ -438,7 +460,7 @@ fn attach_shared(
                         .is_some_and(|s| s.source.host.as_deref() == Some(machine_id))
             })
         })
-        .filter(|m| !layout.keeps_inputs_separate(m))
+        .filter(|m| !layout.keeps_inputs_separate_besides(m, twins))
         .map(|m| (panel_match(m, display), m))
         .filter(|&(rank, _)| rank >= min_rank.max(1))
         .collect();
@@ -474,9 +496,10 @@ fn add_remote_monitor(
     machine_name: &str,
     display: &RemoteMonitor,
     claim: &Claim,
+    twins: &[String],
 ) {
     let min_rank = if claim.identity_unique { 1 } else { EXACT_KEY };
-    if !claim.apart && attach_shared(layout, machine_id, machine_name, display, min_rank) {
+    if !claim.apart && attach_shared(layout, machine_id, machine_name, display, min_rank, twins) {
         return;
     }
     let source_id = remote_source_id(machine_id, &display.id);

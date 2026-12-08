@@ -561,6 +561,40 @@ async fn a_window_opened_later_learns_the_shortcut_could_not_be_armed() {
     assert_eq!(state["Result"]["ShortcutUnavailable"], Value::Null);
 }
 
+/// The hook says which backend came up once, as it starts — before any window is open.
+/// The state keeps it for the windows that come later, and forgets it with the hook
+/// that said it: the next one may have come up another way.
+#[tokio::test]
+async fn a_window_opened_later_learns_which_backend_the_hook_routes_with() {
+    use lbm_ipc::protocol::Backend;
+    let dir = tempfile::tempdir().unwrap();
+    let (hook_endpoint, api_endpoint) = endpoints(&dir);
+    let fake = FakeHook::bind(&hook_endpoint).unwrap();
+    fake.routes_with(Backend::Portal);
+
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, _listener) = listen(&api_endpoint);
+    tokio::spawn(async move {
+        let mut agent = Agent::new(Enabled(None), Timings::default(), hook, inputs).with_api(calls);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+
+    // Said before the agent listened: it hears it all the same.
+    let mut first = Frontend::connect(&api_endpoint).await;
+    first.ask(json!({ "Method": "Subscribe" })).await;
+    first.state(|s| s["InputBackend"] == "Portal").await;
+
+    let mut later = Frontend::connect(&api_endpoint).await;
+    let state = later.ask(json!({ "Method": "Subscribe" })).await;
+    assert_eq!(state["Result"]["InputBackend"], "Portal");
+
+    drop(fake);
+    later
+        .state(|s| s["HookConnected"] == false && s["InputBackend"].is_null())
+        .await;
+}
+
 #[tokio::test]
 async fn a_subscriber_hears_the_hook_and_what_it_saw() {
     let dir = tempfile::tempdir().unwrap();

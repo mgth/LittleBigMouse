@@ -238,6 +238,20 @@ struct App {
     /// the endpoint it was looking for, which belongs in a tooltip and not across the
     /// top of the window.
     without_agent: Option<(String, String)>,
+    /// The strip that says the hook came up on a fallback (`lbm_ui::backend`).
+    degraded_input: DegradedInput,
+}
+
+/// What this window keeps of the fallback strip.
+struct DegradedInput {
+    /// Whether this desktop has a notification setting the strip can open
+    /// (`lbm_app::notification_settings`). Asked once: it is a fact of the session.
+    notification_settings: bool,
+    /// The user asked not to be told again. Of this window, not a setting: the next
+    /// one says it again, to whoever opens it.
+    hidden: bool,
+    /// Why the desktop's settings did not open, when they did not.
+    error: Option<String>,
 }
 
 /// Where the icons are.
@@ -642,6 +656,11 @@ impl App {
             requests: None,
             next_id: 3,
             without_agent,
+            degraded_input: DegradedInput {
+                notification_settings: lbm_app::notification_settings::available(),
+                hidden: false,
+                error: None,
+            },
         }
     }
 
@@ -3290,6 +3309,33 @@ impl eframe::App for App {
                         self.send("Stop", serde_json::json!({}));
                     }
                 });
+            });
+        }
+
+        // Only what a hook this agent is driving said: with no agent there is nobody's
+        // word to repeat.
+        let fallback = self
+            .agent
+            .input_backend
+            .filter(|backend| backend.degraded())
+            .filter(|_| self.without_agent.is_none() && !self.degraded_input.hidden);
+        if let Some(backend) = fallback {
+            egui::Panel::top("degraded-input").show(ui, |ui| {
+                let asked = lbm_ui::backend::degraded(
+                    ui,
+                    backend,
+                    self.degraded_input.notification_settings,
+                );
+                match asked {
+                    Some(lbm_ui::backend::Asked::NotificationSettings) => {
+                        self.degraded_input.error = lbm_app::notification_settings::open().err();
+                    }
+                    Some(lbm_ui::backend::Asked::Hide) => self.degraded_input.hidden = true,
+                    None => {}
+                }
+                if let Some(error) = &self.degraded_input.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
             });
         }
 

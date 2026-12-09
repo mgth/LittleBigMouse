@@ -45,7 +45,9 @@ fn hook_event(message: Event) -> HookEvent {
         Event::ShortcutUnavailable { .. } => HookEvent::ShortcutUnavailable,
         Event::ShortcutAvailable { .. } => HookEvent::ShortcutAvailable,
         // The peers' state carries it; the reconciler has nothing to do about it.
-        Event::PointerLocked { .. } | Event::InjectionBlocked { .. } => HookEvent::Unknown,
+        Event::PointerLocked { .. }
+        | Event::InjectionBlocked { .. }
+        | Event::InputBackend { .. } => HookEvent::Unknown,
         // The handshake never comes through here: the connection answers it and
         // reports what it learned as `HookSignal::Greeted`. An event this version does
         // not know is one it has nothing to do about.
@@ -106,6 +108,8 @@ pub struct Agent<W> {
     shortcut: Option<String>,
     /// The shortcut the hook last said it could not arm, on this connection.
     shortcut_unavailable: Option<String>,
+    /// The backend the hook said it routes with, on this connection (Linux).
+    input_backend: Option<protocol::Backend>,
     /// Whether the hook was last told it belongs to this agent; `None` on a fresh
     /// connection, so a hook that just adopted us is always told.
     bound: Option<bool>,
@@ -243,6 +247,7 @@ impl<W: AgentWorld> Agent<W> {
             on_the_wire: None,
             shortcut: None,
             shortcut_unavailable: None,
+            input_backend: None,
             bound: None,
             excluded: None,
             desktop_told: None,
@@ -428,6 +433,7 @@ impl<W: AgentWorld> Agent<W> {
             driven_by: self.driven_by.clone(),
             pointer_locked: self.pointer_locked,
             input_sharing: self.input_sharing.clone(),
+            input_backend: self.input_backend,
         }
     }
 
@@ -1896,6 +1902,7 @@ impl<W: AgentWorld> Agent<W> {
                         self.hook_connected = true;
                         // A hook repeats this to whoever starts listening to it.
                         self.shortcut_unavailable = None;
+                        self.input_backend = None;
                         self.on_the_wire = None;
                         self.bound = None;
                         self.pointer_lock_sent = None;
@@ -1960,6 +1967,9 @@ impl<W: AgentWorld> Agent<W> {
                                 self.hook_zones.load_failed(*id);
                                 self.tell_peers_the_hook_zones();
                             }
+                            Event::InputBackend { backend } => {
+                                self.input_backend = Some(*backend);
+                            }
                             Event::PointerLocked { locked } => self.hook_locked(*locked),
                             Event::InjectionBlocked { block } => {
                                 if let Some(peers) = &mut self.peers {
@@ -1982,6 +1992,8 @@ impl<W: AgentWorld> Agent<W> {
                         self.hook_connected = false;
                         self.hook_greeted = false;
                         self.shortcut_unavailable = None;
+                        // This hook's backend died with it; the next one says its own.
+                        self.input_backend = None;
                         self.on_the_wire = None;
                         self.pointer_lock_sent = None;
                         self.drivable_sent = None;

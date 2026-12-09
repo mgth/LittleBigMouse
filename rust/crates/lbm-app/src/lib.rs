@@ -9,6 +9,7 @@ pub mod displays;
 pub mod image_picker;
 pub mod instance;
 pub mod machines;
+pub mod notification_settings;
 pub mod patterns;
 pub mod probe;
 pub mod properties;

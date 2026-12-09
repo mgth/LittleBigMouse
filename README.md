@@ -93,17 +93,15 @@ KDE Plasma 6 (Wayland); feedback from other desktops is very welcome on the
 paru -S littlebigmouse   # or: yay -S littlebigmouse
 ```
 
-That is the whole install. The package builds the Rust hook daemon and the Avalonia UI
-from the tagged sources, and lays down:
+That is the whole install. The package builds the window (`lbm-app`), the agent and the
+hook daemon from the tagged sources — all Rust — and lays down:
 
 - the app in `/usr/lib/littlebigmouse` with `littlebigmouse` on your `PATH`;
 - a desktop entry and the icon, so it shows up in your launcher;
 - a udev rule granting the `input` group write access to `/dev/uinput`.
 
-It depends on `dotnet-runtime-10.0` rather than bundling .NET, so runtime security
-updates come through pacman. `ddcutil`, `kscreen` and `argyllcms` are optional
-dependencies — install them for monitor brightness/contrast control, Plasma layout
-detection and colorimeter support respectively.
+`ddcutil` and `kscreen` are optional dependencies — install them for monitor
+brightness/contrast control and Plasma layout detection respectively.
 
 **One manual step remains**, because a package cannot add you to a group:
 
@@ -121,35 +119,32 @@ anything else.
 
 ### Other distributions — build from source
 
-- The **.NET 10 SDK** (the runtime alone is not enough to build) and the **Rust
-  toolchain** (`cargo`):
-  - Arch / CachyOS: `sudo pacman -S dotnet-sdk rust`
-  - other distros: [.NET SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and [rustup](https://rustup.rs)
+- The **Rust toolchain** (`cargo`) — that is all, the Linux build has no .NET part:
+  - Arch / CachyOS: `sudo pacman -S rust`
+  - other distros: [rustup](https://rustup.rs)
 - Access to `/dev/input` and `/dev/uinput` for the evdev backend: add yourself to the
   `input` group (`sudo usermod -aG input $USER`), then **log out and back in** — without
-  it the daemon silently falls back to the portal/X11 backend.
+  it the daemon falls back to the portal/X11 backend.
 
 ### Build and run
 
 ```bash
-git clone --recursive https://github.com/mgth/LittleBigMouse.git
+git clone https://github.com/mgth/LittleBigMouse.git
 cd LittleBigMouse
 ./run-lbm.sh
 ```
 
-`run-lbm.sh` builds the hook daemon (cargo) and the UI (dotnet), stages everything and
-relaunches the app. UI and daemon logs land in `/tmp/lbm-ui.log`. If you cloned without
-`--recursive`, run `git submodule update --init --recursive` first — the HLab projects
-are submodules.
+`run-lbm.sh` builds the Rust workspace (`cargo build --release` in `rust/`), stops any
+running Little Big Mouse and launches the window, `lbm-app`, from `rust/target/release`.
+The window starts the agent beside it (`lbm-agent`), which starts the hook daemon
+(`lbm-hook`). The window's output lands in `/tmp/lbm-app.log`; the agent keeps its own
+log. `./run-lbm.sh --no-launch` only builds, `-c Debug` uses the debug profile.
 
 ### Tests
 
 ```bash
-dotnet test LittleBigMouse.sln
 cargo test --manifest-path rust/Cargo.toml
 ```
-
-Both are what CI runs, before it builds anything for shipping.
 
 ## Usage
 

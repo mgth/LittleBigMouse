@@ -8,39 +8,42 @@ own directory (`arch/` for now).
 | `linux/littlebigmouse.desktop` | `/usr/share/applications/littlebigmouse.desktop` |
 | `linux/99-littlebigmouse-uinput.rules` | `/usr/lib/udev/rules.d/99-littlebigmouse-uinput.rules` |
 | `LittleBigMouse.Ui/LittleBigMouse.Ui.Avalonia/Assets/Icon/lbm_logo.svg` | `/usr/share/icons/hicolor/scalable/apps/littlebigmouse.svg` |
+| `LittleBigMouse.Ui/LittleBigMouse.Ui.Avalonia/Assets/` | `/usr/lib/littlebigmouse/icons/` (read by `lbm-app`) |
 
 ## Install layout
 
-Everything the app ships goes into a single directory:
+Everything the app ships goes into a single directory, laid out like the Windows
+installer's (`LittleBigMouse.Setup`):
 
 ```
 /usr/lib/littlebigmouse/
-    LittleBigMouse.Ui.Avalonia      app host (framework-dependent, net10.0)
-    lbm-agent                       resident process (Rust): profiles, engine, tray
-    lbm-hook                        routing daemon (Rust), driven by the agent
-    lbm-pattern                     native-Wayland test pattern viewer
-    *.dll, libSkiaSharp.so, ...
-/usr/bin/littlebigmouse -> ../lib/littlebigmouse/LittleBigMouse.Ui.Avalonia
+    lbm-app                         the window (Rust, egui)
+    lbm-agent                       resident process: profiles, engine, tray
+    lbm-hook                        routing daemon, driven by the agent
+    icons/                          the window's pictures (manufacturer logos, ...)
+/usr/bin/littlebigmouse -> ../lib/littlebigmouse/lbm-app
 ```
 
-This is not cosmetic: `AgentLauncher.Find` looks for `lbm-agent` next to
-`AppContext.BaseDirectory`, the agent looks for `lbm-hook` next to itself, and
-`WaylandPattern.FindHelper` does the same for `lbm-pattern`. None has a
-system-path fallback nor an environment override, so the four binaries must stay
-siblings.
+This is not cosmetic: `lbm-app` starts the `lbm-agent` beside it when none
+answers (`crates/lbm-app/src/session.rs`), the agent starts the `lbm-hook` beside
+itself and finds `lbm-app` there for the tray's Open (`crates/lbm-agent/src/supervise.rs`),
+and the window reads `icons/` beside itself (`icons_root`). None has a system-path
+fallback, so the three binaries must stay siblings. The test patterns and the
+screen overlays are `lbm-app` itself re-run with a host argument: there is no
+`lbm-pattern` to ship any more. The tray icons are compiled into the agent.
 
 The window is not resident (v6): it starts an agent when none answers and leaves
 when the user closes it. The agent is what stays — it owns the tray icon and its
 own XDG autostart entry, which it writes when the user asks for it, so the
 package installs no autostart entry of its own.
 
-The `/usr/bin` entry is a symlink rather than a wrapper script on purpose. The
-.NET app host resolves its own location through `/proc/self/exe`, which follows
-symlinks, so `AppContext.BaseDirectory` is still `/usr/lib/littlebigmouse/`.
-The agent writes its autostart entry with the path it was started from, so a
-session started through the symlink still points at a real binary.
+The `/usr/bin` entry is a symlink rather than a wrapper script on purpose. Rust's
+`std::env::current_exe()` reads `/proc/self/exe`, which resolves the symlink, so
+every "beside me" lookup above still sees `/usr/lib/littlebigmouse/`. The agent
+writes its autostart entry with the path it was started from, so a session
+started through the symlink still points at a real binary.
 
-Per-user state stays where `LbmPaths` puts it: `~/.config/LittleBigMouse/` and
+Per-user state stays in `~/.config/LittleBigMouse/` and
 `~/.local/share/LittleBigMouse/`.
 
 ## Arch Linux / AUR
@@ -77,19 +80,12 @@ makepkg -f            # or: extra-x86_64-build
 
 Notes:
 
-* The GitHub release tarball is **not** usable as a source: it does not carry the
-  `HLab.Core` / `HLab.Avalonia` submodules. The PKGBUILD clones the tag plus both
-  submodule repositories and wires them together in `prepare()`.
-* The package is framework-dependent (`depends=dotnet-runtime`), so .NET security
-  updates do not require a rebuild.
-* Nothing had ever run `dotnet publish` on this solution: the Layout and Vcp
-  plugins each copied an identical, unused `Assets/Icon/colors.xml` to the output,
-  which `dotnet publish` rejects with NETSDK1152 (`dotnet build`, which the Windows
-  CI uses, tolerates it). The `<Content>` items are gone from both csproj files;
-  `-p:ErrorOnDuplicatePublishOutputFiles=false` stays in the PKGBUILD as a guard.
-* The in-app updater downloads the Windows installer from the GitHub releases and
-  executes it, so it is disabled off Windows (`IApplicationUpdater.IsSupported`) —
-  a packaged application must not update itself behind the package manager's back.
+* Since v6 the package is Rust only: no .NET runtime, no HLab submodules. The
+  recipe clones the `lbm-<version>` tag (`docs/release-naming.md`) and builds the
+  three binaries of the workspace in `rust/`.
+* The window's GL context, keyboard map and display-server libraries are opened
+  at run time (`dlopen`), so they are listed in `depends` by hand: `ldd` and
+  namcap do not see them.
 
 ## Input permissions
 

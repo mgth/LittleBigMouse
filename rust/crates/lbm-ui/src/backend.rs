@@ -21,13 +21,15 @@ pub enum Asked {
 pub fn sentence(backend: Backend) -> Option<&'static str> {
     match backend {
         Backend::Portal => Some(
-            "Limited mode: LittleBigMouse cannot read the mice directly (no access to \
-             /dev/input and /dev/uinput), so it goes through the desktop's input-capture \
-             portal. The desktop announces every screen crossing with a notification.",
+            "Limited mode: LittleBigMouse is going through the desktop's input-capture \
+             portal instead of reading the mice directly. Missing access to /dev/input \
+             and /dev/uinput is one possible cause; having no mouse it can read directly \
+             is another. Plasma can raise a notification each time a capture starts.",
         ),
         Backend::X11 => Some(
-            "Limited mode: LittleBigMouse cannot read the mice directly (no access to \
-             /dev/input and /dev/uinput), so it runs on its X11 fallback.",
+            "Limited mode: LittleBigMouse is running on its X11 fallback instead of \
+             reading the mice directly. Missing access to /dev/input and /dev/uinput is \
+             one possible cause; having no mouse it can read directly is another.",
         ),
         Backend::Evdev | Backend::Unknown => None,
     }
@@ -44,9 +46,9 @@ pub fn degraded(ui: &mut egui::Ui, backend: Backend, notification_settings: bool
         if ui
             .button("How to fix")
             .on_hover_text(format!(
-                "Joining the `input` group gives LittleBigMouse the direct access it \
-                 needs; mind that it lets every program you run read all keyboard and \
-                 mouse events.\n{HELP_URL}"
+                "When the cause is permissions, joining the `input` group gives \
+                 LittleBigMouse the direct access it needs; mind that it lets every \
+                 program you run read all keyboard and mouse events.\n{HELP_URL}"
             ))
             .clicked()
         {

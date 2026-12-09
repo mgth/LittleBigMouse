@@ -250,8 +250,9 @@ struct DegradedInput {
     /// The user asked not to be told again. Of this window, not a setting: the next
     /// one says it again, to whoever opens it.
     hidden: bool,
-    /// Why the desktop's settings did not open, when they did not.
-    error: Option<String>,
+    /// Why the desktop's settings did not open, when they did not. Written from the
+    /// thread that waits for the launcher, too: it may fail after it started.
+    error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Where the icons are.
@@ -659,7 +660,7 @@ impl App {
             degraded_input: DegradedInput {
                 notification_settings: lbm_app::notification_settings::available(),
                 hidden: false,
-                error: None,
+                error: Default::default(),
             },
         }
     }
@@ -3328,12 +3329,22 @@ impl eframe::App for App {
                 );
                 match asked {
                     Some(lbm_ui::backend::Asked::NotificationSettings) => {
-                        self.degraded_input.error = lbm_app::notification_settings::open().err();
+                        let error = self.degraded_input.error.clone();
+                        *error.lock().unwrap() = None;
+                        let later = error.clone();
+                        let ctx = ui.ctx().clone();
+                        let opened = lbm_app::notification_settings::open(move |failed| {
+                            *later.lock().unwrap() = Some(failed);
+                            ctx.request_repaint();
+                        });
+                        if let Err(failed) = opened {
+                            *error.lock().unwrap() = Some(failed);
+                        }
                     }
                     Some(lbm_ui::backend::Asked::Hide) => self.degraded_input.hidden = true,
                     None => {}
                 }
-                if let Some(error) = &self.degraded_input.error {
+                if let Some(error) = self.degraded_input.error.lock().unwrap().as_deref() {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
             });

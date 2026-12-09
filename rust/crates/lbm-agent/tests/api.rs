@@ -581,9 +581,13 @@ async fn a_window_opened_later_learns_which_backend_the_hook_routes_with() {
     });
 
     // Said before the agent listened: it hears it all the same.
+    // The agent may have heard it before this window subscribed: then the reply says it
+    // and no change will follow, so the reply is read before any wait.
     let mut first = Frontend::connect(&api_endpoint).await;
-    first.ask(json!({ "Method": "Subscribe" })).await;
-    first.state(|s| s["InputBackend"] == "Portal").await;
+    let state = first.ask(json!({ "Method": "Subscribe" })).await;
+    if state["Result"]["InputBackend"] != "Portal" {
+        first.state(|s| s["InputBackend"] == "Portal").await;
+    }
 
     let mut later = Frontend::connect(&api_endpoint).await;
     let state = later.ask(json!({ "Method": "Subscribe" })).await;

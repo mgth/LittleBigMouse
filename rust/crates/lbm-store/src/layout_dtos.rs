@@ -455,6 +455,10 @@ pub struct PanelDto {
     /// again together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
+    /// The panel keys of the panel's other inputs this one was seen with, on one
+    /// monitor two machines showed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen_with: Option<Vec<String>>,
     /// Members this version does not know.
     #[serde(flatten)]
     pub extra: UnknownMembers,

@@ -545,6 +545,29 @@ fn an_old_size_saved_again_unchanged_is_not_said_checked() {
         None
     );
 
+    // A model that brings a name or borders and no size: the size stays unchecked
+    // (#849 review).
+    for partial in [
+        ModelDto {
+            pnp_name: Some("Renamed".to_owned()),
+            ..ModelDto::default()
+        },
+        ModelDto {
+            borders: Some(lbm_store::BordersDto {
+                left: Some(5.0),
+                ..Default::default()
+            }),
+            ..ModelDto::default()
+        },
+    ] {
+        lbm_store::layout_dto_mapper::apply_model(&mut through_dp, PNP, &partial);
+        assert_eq!(
+            lbm_store::layout_dto_mapper::to_model_dto(model(&through_dp)).edid_timing_checked,
+            None
+        );
+    }
+    assert_eq!(model(&through_dp).physical_size.width(), 300.0);
+
     // Edited, it is the user's.
     through_dp.edit_model(PNP, |size, _| {
         size.set_fixed_aspect_ratio(false);

@@ -29,6 +29,7 @@ pub fn from_dtos(panels: impl IntoIterator<Item = (String, PanelDto)>) -> PanelM
                 model: dto.model.filter(|model| !model.is_empty()),
                 keep_inputs_separate: dto.keep_inputs_separate.unwrap_or(false),
                 inputs: dto.inputs.unwrap_or_default(),
+                seen_with: dto.seen_with.unwrap_or_default(),
             };
             (key, settings)
         })
@@ -53,6 +54,7 @@ pub fn to_dtos(
             dto.model = settings.model.clone();
             dto.keep_inputs_separate = settings.keep_inputs_separate.then_some(true);
             dto.inputs = (!settings.inputs.is_empty()).then(|| settings.inputs.clone());
+            dto.seen_with = (!settings.seen_with.is_empty()).then(|| settings.seen_with.clone());
             (key.clone(), dto)
         })
         .collect();

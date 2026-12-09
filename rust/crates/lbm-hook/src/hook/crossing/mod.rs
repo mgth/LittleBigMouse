@@ -216,6 +216,65 @@ pub(crate) fn locate(
     }
 }
 
+/// Where a position on this machine's desktop `desktop` leaves the pointer when no zone
+/// in play is this machine's and none holds the position: in the zone of another
+/// machine in play nearest to it, at the same place within it as the position is
+/// within the desktop. `None` otherwise, when the routing is the engine's.
+///
+/// With no zone of its own the pointer has nowhere to cross from: the layout places the
+/// other machines' zones outside this desktop (docs/multi-pc.md, "Engine pixel space"),
+/// and the system keeps the cursor inside it, so no move ever reaches them (#849 review:
+/// a Windows master whose only zone was a peer's, at x = 2920 beside a 1920 px desktop,
+/// never sent an Enter).
+pub(crate) fn enter_from_nowhere(
+    layout: &ZonesLayout,
+    pos: Point<i32>,
+    desktop: crate::geometry::Rect<i32>,
+) -> Option<Place> {
+    if layout.host_point(pos).is_some() || desktop.width() <= 0 || desktop.height() <= 0 {
+        return None;
+    }
+    let zones: Vec<&crate::zones::Zone> = layout
+        .main_zones
+        .iter()
+        .map(|&z| &layout.arena[z])
+        .collect();
+    if zones.is_empty() || zones.iter().any(|z| z.host.is_none()) {
+        return None;
+    }
+    let distance = |r: crate::geometry::Rect<i32>| {
+        let dx = (r.left() - pos.x()).max(pos.x() - (r.right() - 1)).max(0) as i64;
+        let dy = (r.top() - pos.y()).max(pos.y() - (r.bottom() - 1)).max(0) as i64;
+        dx * dx + dy * dy
+    };
+    let zone = zones.iter().min_by_key(|z| distance(z.pixels_bounds()))?;
+    let to = zone.pixels_bounds();
+    let scale = |at: i32, from: i32, from_len: i32, to: i32, to_len: i32| {
+        let offset = ((at - from).clamp(0, from_len - 1) as i64 * to_len as i64) / from_len as i64;
+        to + offset as i32
+    };
+    let pixel = Point::new(
+        scale(
+            pos.x(),
+            desktop.left(),
+            desktop.width(),
+            to.left(),
+            to.width(),
+        ),
+        scale(
+            pos.y(),
+            desktop.top(),
+            desktop.height(),
+            to.top(),
+            to.height(),
+        ),
+    );
+    Some(Place::Enter {
+        pixel: zone.to_host_pixel(pixel),
+        host: zone.host.clone()?,
+    })
+}
+
 /// A button or a key of the frame being dispatched, as the crossing rules see it.
 /// Codes are Linux `EV_KEY` codes (see [`Press`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

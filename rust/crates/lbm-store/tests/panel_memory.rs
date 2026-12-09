@@ -26,6 +26,7 @@ fn memory() -> PanelMemory {
             model: Some("SAME035".to_owned()),
             keep_inputs_separate: false,
             inputs: Vec::new(),
+            seen_with: vec!["SAME031_H1AK500000".to_owned()],
         },
     );
     memory.insert(
@@ -35,6 +36,7 @@ fn memory() -> PanelMemory {
             model: None,
             keep_inputs_separate: true,
             inputs: vec![DELL.to_owned()],
+            seen_with: Vec::new(),
         },
     );
     memory
@@ -52,7 +54,11 @@ fn the_memory_is_written_beside_the_models_and_read_back() {
         json,
         serde_json::json!({
             DELL: { "KeepInputsSeparate": true, "Inputs": [DELL] },
-            G80SD: { "Id": "SAME035_H1AK500000", "Model": "SAME035" },
+            G80SD: {
+                "Id": "SAME035_H1AK500000",
+                "Model": "SAME035",
+                "SeenWith": ["SAME031_H1AK500000"],
+            },
         })
     );
     assert_eq!(panel_memory::read(&store).unwrap(), memory());

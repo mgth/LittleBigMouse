@@ -331,19 +331,50 @@ pub fn merge_remote(
     // display could take counts, not only its first choice: a first choice it cannot
     // have (another display's own id, a monitor's) sends it to its next, which may be
     // another display's (#849 review).
-    let wanted: Vec<Vec<String>> = rest
+    //
+    // **The exact keys first.** An id remembered under the panel key of one display of
+    // the batch alone is that display's: it takes it before any fallback is weighed, and
+    // a fallback of another display (an identity learnt with it) neither contests it
+    // nor takes it. Only the displays left without one have their fallbacks weighed
+    // (#849 review: a display's unused identity fallback took a second display's exact
+    // id from it).
+    let free_for = |claim: &Claim, id: &str| {
+        layout.monitor(id).is_none() && !claim.reserved.iter().any(|r| r == id)
+    };
+    let exact: Vec<Option<String>> = rest
         .iter()
         .zip(&claims)
         .map(|(&(display, _), claim)| {
             if claim.apart {
+                return None;
+            }
+            remembered(layout, display, claim.key_unique, false)
+                .find_map(|s| s.id.clone())
+                .filter(|id| free_for(claim, id))
+        })
+        .collect();
+    let exact_alone = |i: usize| {
+        exact[i].as_ref().filter(|id| {
+            exact
+                .iter()
+                .enumerate()
+                .all(|(j, other)| j == i || other.as_ref() != Some(*id))
+        })
+    };
+    let granted: Vec<Option<String>> = (0..exact.len()).map(|i| exact_alone(i).cloned()).collect();
+    let wanted: Vec<Vec<String>> = rest
+        .iter()
+        .zip(&claims)
+        .enumerate()
+        .map(|(i, (&(display, _), claim))| {
+            if claim.apart || granted[i].is_some() {
                 return Vec::new();
             }
-            let free =
-                |id: &str| layout.monitor(id).is_none() && !claim.reserved.iter().any(|r| r == id);
             let mut ids: Vec<String> =
                 remembered(layout, display, claim.key_unique, claim.identity_unique)
                     .filter_map(|s| s.id.clone())
-                    .filter(|id| free(id))
+                    .filter(|id| free_for(claim, id))
+                    .filter(|id| !granted.iter().flatten().any(|g| g == id))
                     .collect();
             ids.dedup();
             ids
@@ -357,8 +388,24 @@ pub fn merge_remote(
             }
         }
     }
-    for claim in &mut claims {
+    // Two exact keys remembering one id: neither display gets it.
+    for (i, id) in exact.iter().enumerate() {
+        if let Some(id) = id.as_ref().filter(|_| granted[i].is_none()) {
+            if !contested.contains(id) {
+                contested.push(id.clone());
+            }
+        }
+    }
+    for (i, claim) in claims.iter_mut().enumerate() {
         claim.reserved.extend(contested.iter().cloned());
+        // What another display was granted is its own.
+        claim.reserved.extend(
+            granted
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != i)
+                .filter_map(|(_, g)| g.clone()),
+        );
     }
     for ((display, _), claim) in rest.iter().zip(&claims) {
         add_remote_monitor(layout, machine_id, machine_name, display, claim, &twins);

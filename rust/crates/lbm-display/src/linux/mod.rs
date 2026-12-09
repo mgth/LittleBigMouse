@@ -88,24 +88,117 @@ impl Backend {
 /// chosen once at start would be kept by a resident agent after it stopped answering, or
 /// when another came up since, while a window opened later chose otherwise, and the two
 /// built different layouts of one desktop (#849 review).
+///
+/// **A `kscreen-doctor` that did not answer is not waited for again** ([`Reader`]): the
+/// process-wide reader remembers it, reads through xrandr meanwhile, and asks it again
+/// on a thread of its own — the agent reads on its event loop, and five seconds at every
+/// settle sample and every peer's request held the whole agent (#849 review).
 pub fn report_now() -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
-    if DesktopEnvironment::current().is_kde() {
-        if let Some(json) = kscreen::run_kscreen_doctor() {
-            let report = kscreen::parse(&json, &drm::read_all())
+    static READER: std::sync::OnceLock<Reader<System>> = std::sync::OnceLock::new();
+    READER.get_or_init(|| Reader::new(System)).report()
+}
+
+/// The tools a [`Reader`] asks: this machine's ([`System`]), or a test's.
+pub trait Sources: Send + Sync + 'static {
+    /// A KDE session, where `kscreen-doctor` is the first source.
+    fn kde(&self) -> bool;
+    /// `kscreen-doctor`'s report: `None` when it did not answer, `Some(None)` when what
+    /// it said could not be read.
+    fn kscreen(&self) -> Option<Option<Vec<LinuxMonitor>>>;
+    /// xrandr's report, `None` when there is no X display or it did not answer.
+    fn xrandr(&self) -> Option<Vec<LinuxMonitor>>;
+}
+
+/// This machine's tools, each run with its deadline (`probe`).
+pub struct System;
+
+impl Sources for System {
+    fn kde(&self) -> bool {
+        DesktopEnvironment::current().is_kde()
+    }
+    fn kscreen(&self) -> Option<Option<Vec<LinuxMonitor>>> {
+        let json = kscreen::run_kscreen_doctor()?;
+        Some(
+            kscreen::parse(&json, &drm::read_all())
                 .map_err(|error| eprintln!("[lbm-display] kscreen-doctor's report: {error}"))
-                .ok();
-            return (Some(Backend::KScreen), report);
+                .ok(),
+        )
+    }
+    fn xrandr(&self) -> Option<Vec<LinuxMonitor>> {
+        if !std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+            return None;
+        }
+        let stdout = xrandr::run_xrandr()?;
+        Some(xrandr::parse(&stdout, &drm::read_all()))
+    }
+}
+
+/// Reads the outputs as [`report_now`] says, remembering a `kscreen-doctor` that did not
+/// answer: until a question asked on another thread gets an answer, the reads go straight
+/// to xrandr. The one read that found it silent waited for it, once; no later one does,
+/// and the first read after it answers again is KScreen's.
+pub struct Reader<S: Sources> {
+    sources: std::sync::Arc<S>,
+    kscreen: std::sync::Arc<Silence>,
+}
+
+#[derive(Default)]
+struct Silence {
+    /// `kscreen-doctor` did not answer the last time it was asked.
+    silent: std::sync::atomic::AtomicBool,
+    /// It is being asked again, on its own thread.
+    asking: std::sync::atomic::AtomicBool,
+}
+
+impl<S: Sources> Reader<S> {
+    pub fn new(sources: S) -> Self {
+        Reader {
+            sources: std::sync::Arc::new(sources),
+            kscreen: std::sync::Arc::default(),
         }
     }
-    if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
-        if let Some(stdout) = xrandr::run_xrandr() {
-            return (
-                Some(Backend::XRandR),
-                Some(xrandr::parse(&stdout, &drm::read_all())),
-            );
+
+    /// The backend that answers now and its report (see [`report_now`]).
+    pub fn report(&self) -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.sources.kde() {
+            if self.kscreen.silent.load(SeqCst) {
+                self.ask_kscreen_again();
+            } else if let Some(report) = self.sources.kscreen() {
+                return (Some(Backend::KScreen), report);
+            } else {
+                self.kscreen.silent.store(true, SeqCst);
+            }
+        }
+        match self.sources.xrandr() {
+            Some(report) => (Some(Backend::XRandR), Some(report)),
+            None => (None, None),
         }
     }
-    (None, None)
+
+    /// `kscreen-doctor` is asked again, off the reader's thread; one question at a time.
+    fn ask_kscreen_again(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.kscreen.asking.swap(true, SeqCst) {
+            return;
+        }
+        let sources = self.sources.clone();
+        let kscreen = self.kscreen.clone();
+        std::thread::spawn(move || {
+            if sources.kscreen().is_some() {
+                kscreen.silent.store(false, SeqCst);
+            }
+            kscreen.asking.store(false, SeqCst);
+        });
+    }
+
+    /// No question to `kscreen-doctor` is pending (tests wait on it).
+    pub fn settled(&self) -> bool {
+        !self
+            .kscreen
+            .asking
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// C# `LinuxLayoutFactory.DisplaySignature`, over a query's outputs: what the

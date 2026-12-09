@@ -32,6 +32,13 @@ pub struct PanelSettings {
     /// when the choice was made, this one among them. Merging them again clears every
     /// one of them, whichever inputs are seen then.
     pub inputs: Vec<String>,
+    /// The panel keys of the other inputs this one was seen with, on one monitor two
+    /// machines showed ([`Layout::remember_panel_ids`]): inputs of one panel, shown so,
+    /// not guessed from a likeness of their keys. What keeping the panel apart takes
+    /// along of the inputs not plugged in then (#849 review: a key telling the same
+    /// manufacturer and serial was taken for one, and a placeholder serial is the same
+    /// on another model).
+    pub seen_with: Vec<String>,
 }
 
 impl PanelSettings {
@@ -41,6 +48,7 @@ impl PanelSettings {
             && self.model.is_none()
             && !self.keep_inputs_separate
             && self.inputs.is_empty()
+            && self.seen_with.is_empty()
     }
 }
 
@@ -106,11 +114,12 @@ pub fn with_inputs_separate(
     if separate {
         // The inputs learnt for this panel before and not plugged in now (a third
         // input, a machine away), no other monitor showing them: remembered under their
-        // own keys with the id the panel has, or with another id the panel had, through
-        // an input whose product code this machine's no longer is — their key then tells
-        // the same manufacturer and serial as one of the panel's inputs (#849 review).
-        // Left out, such an input would merge the panel back on its return, with no
-        // choice left to clear on its half.
+        // own keys with the id the panel has, or seen on one monitor with one of the
+        // inputs it shows ([`PanelSettings::seen_with`]) — under another id the panel
+        // had, through an input whose product code this machine's no longer is (#849
+        // review). Left out, such an input would merge the panel back on its return,
+        // with no choice left to clear on its half. Never a key merely like one of its
+        // inputs': another model of the maker may carry the same placeholder serial.
         let others: Vec<String> = layout
             .monitors()
             .iter()
@@ -120,8 +129,14 @@ pub fn with_inputs_separate(
         let learnt: Vec<String> = memory
             .iter()
             .filter(|(key, settings)| {
+                let seen_with = |shown: &String| {
+                    settings.seen_with.contains(shown)
+                        || memory
+                            .get(shown)
+                            .is_some_and(|s| s.seen_with.contains(*key))
+                };
                 let of_this_panel = settings.id.as_deref() == Some(monitor.id.as_str())
-                    || (settings.id.is_some() && keys.iter().any(|shown| same_serial(shown, key)));
+                    || keys.iter().any(seen_with);
                 of_this_panel
                     && !is_panel_identity(key)
                     && !keys.contains(key)
@@ -131,10 +146,17 @@ pub fn with_inputs_separate(
             .collect();
         keys.extend(learnt);
         keys.sort();
+        // The model the merged panel is calibrated under now, for every input of the
+        // group: a half that comes back alone later, through an input away at the split,
+        // starts from it, not from an older model remembered under that input's key
+        // (#849 review: a third input loaded its 600 mm of before, the panel's 697 mm
+        // lost).
+        let whole = panel_model_code(&monitor.model).to_owned();
         for key in &keys {
             let entry = memory.entry(key.clone()).or_default();
             entry.keep_inputs_separate = true;
             entry.inputs = keys.clone();
+            entry.model = Some(whole.clone());
         }
         return memory;
     }
@@ -149,22 +171,17 @@ pub fn with_inputs_separate(
         if let Some(entry) = memory.get_mut(&key) {
             entry.keep_inputs_separate = false;
             entry.inputs.clear();
+            // A model without an id is the one the split recorded (a rebuild learns
+            // both together, `Layout::remember_panel_ids`): the halves' business only.
+            if entry.id.is_none() {
+                entry.model = None;
+            }
             if entry.is_empty() {
                 memory.remove(&key);
             }
         }
     }
     memory
-}
-
-/// Whether two panel keys ([`super::panel_key`]) tell one manufacturer and one serial,
-/// whatever their product codes: two inputs of one panel, which may report a product
-/// code each (DisplayPort and HDMI often do).
-fn same_serial(a: &str, b: &str) -> bool {
-    fn split(key: &str) -> Option<(&str, &str)> {
-        Some((key.get(..3)?, key.split_once('_')?.1))
-    }
-    matches!((split(a), split(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// Whether a key of the memory is a [`super::panel_identity`] rather than a
@@ -195,6 +212,28 @@ pub fn panel_model_code(model: &str) -> &str {
 }
 
 impl Layout {
+    /// The PnP code of the input `monitor` is shown through, as its EDID says it: the
+    /// manufacturer and product of its panel key, the displayed source's first. Not the
+    /// model it is calibrated under, which may be another input's (a G80SD's HDMI
+    /// `SAME031` shown, its DisplayPort `SAME035` remembered) or a half's own (#849
+    /// review); that model's code without a key.
+    pub fn shown_pnp_code(&self, monitor: &Monitor) -> String {
+        monitor
+            .active_source
+            .as_deref()
+            .and_then(|id| self.source(id))
+            .and_then(|s| s.source.panel_key.as_deref())
+            .or(monitor.panel_key.as_deref())
+            .and_then(|key| key.split_once('_'))
+            .map(|(code, _)| code)
+            .filter(|code| !code.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let model = self.model(&monitor.model);
+                panel_model_code(model.map_or(&monitor.model, |m| &m.pnp_code)).to_owned()
+            })
+    }
+
     /// What is remembered under `key`, a panel key or identity.
     pub fn panel_settings(&self, key: Option<&str>) -> Option<&PanelSettings> {
         self.panels.get(key?)
@@ -305,21 +344,47 @@ impl Layout {
         };
         let all: Vec<Vec<String>> = self.monitors.iter().map(keys_of).collect();
         let mut learnt: Vec<(String, String, String)> = Vec::new();
+        // The panel keys seen together on one monitor two machines show, each with the
+        // others ([`PanelSettings::seen_with`]); a key another monitor shows too names no
+        // one panel, and says nothing.
+        let mut together: Vec<(String, Vec<String>)> = Vec::new();
         for (i, monitor) in self.monitors.iter().enumerate() {
             if !self.spans_machines(monitor) {
                 continue;
             }
-            for key in &all[i] {
-                let shared = all
-                    .iter()
+            let unshared = |key: &String| {
+                !all.iter()
                     .enumerate()
-                    .any(|(j, keys)| j != i && keys.contains(key));
-                if !shared {
+                    .any(|(j, keys)| j != i && keys.contains(key))
+            };
+            for key in &all[i] {
+                if unshared(key) {
                     learnt.push((key.clone(), monitor.id.clone(), monitor.model.clone()));
+                }
+            }
+            let inputs: Vec<String> = self
+                .input_keys(monitor)
+                .into_iter()
+                .filter(|key| unshared(key))
+                .collect();
+            for key in &inputs {
+                let others: Vec<String> = inputs.iter().filter(|k| *k != key).cloned().collect();
+                if !others.is_empty() {
+                    together.push((key.clone(), others));
                 }
             }
         }
         let mut changed = false;
+        for (key, others) in together {
+            let entry = self.panels.entry(key).or_default();
+            for other in others {
+                if !entry.seen_with.contains(&other) {
+                    entry.seen_with.push(other);
+                    entry.seen_with.sort();
+                    changed = true;
+                }
+            }
+        }
         for (key, id, model) in learnt {
             let entry = self.panels.entry(key).or_default();
             if entry.id.as_deref() != Some(id.as_str()) || entry.model.as_deref() != Some(&model) {
@@ -336,10 +401,22 @@ impl Layout {
     /// a size of its own. Whether the other half is there or not: the panel may stay in
     /// picture-by-picture while the other machine is away, and an edit of this half
     /// must not reach the whole panel's model then either (#849 review).
+    ///
+    /// And the other way round: a half split while its inputs were kept apart and no
+    /// longer so — a remote merged later gives the panel's key twice, which makes the
+    /// choice name no one panel — is the whole panel again, its model with it, or the
+    /// order the remotes are merged in would decide which profile the layout loads
+    /// (#849 review).
     pub fn split_models_of_separate_inputs(&mut self) {
         let halves: Vec<usize> = (0..self.monitors.len())
             .filter(|&i| self.keeps_inputs_separate(&self.monitors[i]))
             .collect();
+        for i in 0..self.monitors.len() {
+            let whole = panel_model_code(&self.monitors[i].model).to_owned();
+            if !halves.contains(&i) && whole != self.monitors[i].model {
+                self.monitors[i].model = whole;
+            }
+        }
         for i in halves {
             let monitor = &self.monitors[i];
             if panel_model_code(&monitor.model) != monitor.model {

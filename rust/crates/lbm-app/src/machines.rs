@@ -671,6 +671,7 @@ mod tests {
                     model: Some("SAME035".into()),
                     keep_inputs_separate: true,
                     inputs: vec!["SAME031_H1AK500000".into(), "SAME035_H1AK500000".into()],
+                    seen_with: Vec::new(),
                 }
             )]
         );

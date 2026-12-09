@@ -21,9 +21,9 @@ pub fn size(layout: &Layout, id: &str) -> Option<Size> {
         physical: layout.physical_rotated(monitor)?,
         locked: model.physical_size.fixed_aspect_ratio(),
         per_monitor_borders: layout.options.per_monitor_borders(),
-        // The hardware's code, never the key a half kept apart is calibrated under
-        // (#849 review): that one is for the store.
-        model: panel_model_code(&monitor.model).to_owned(),
+        // The hardware's code, of the input shown: never the key a half kept apart is
+        // calibrated under, nor another input's whose calibration it uses (#849 review).
+        model: layout.shown_pnp_code(monitor),
         kept_apart: panel_model_code(&monitor.model) != monitor.model,
     })
 }
@@ -361,7 +361,7 @@ pub fn monitor_info(layout: &Layout, id: &str) -> Option<lbm_ui::monitor_info::I
                     + 1)
                 .to_string()
             }),
-        pnp: panel_model_code(&model.pnp_code).to_owned(),
+        pnp: layout.shown_pnp_code(m),
         name: model.pnp_device_name.clone().unwrap_or_default(),
         connector: source
             .interface_name
@@ -424,5 +424,33 @@ mod label_tests {
         let size = super::size(&layout, &monitor.id).unwrap();
         assert_eq!(size.model, "DEL4065");
         assert!(size.kept_apart);
+    }
+
+    /// An input calibrated under another input's model — a G80SD's HDMI `SAME031`
+    /// shown, its DisplayPort `SAME035` remembered — is labelled with its own code
+    /// (#849 review).
+    #[test]
+    fn an_input_under_another_inputs_model_is_labelled_with_its_own_code() {
+        let edid = LinuxEdid {
+            manufacturer_code: Some("SAM".into()),
+            product_code: Some("E031".into()),
+            serial_number: Some("H1AK500000".into()),
+            ..LinuxEdid::default()
+        };
+        let output = LinuxMonitor {
+            edid: Some(edid),
+            ..LinuxMonitor::fallback()
+        };
+        let mut layout = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(&mut layout, &[output], |_| Ok::<(), ()>(())).unwrap();
+        layout.get_or_add_model("SAME035", |c| lbm_layout::model::MonitorModel::new(c));
+        let mut monitor = layout.monitors()[0].clone();
+        monitor.model = "SAME035".into();
+        layout.add_or_update_monitor(monitor.clone());
+
+        let info = super::monitor_info(&layout, &monitor.id).unwrap();
+        assert_eq!(info.pnp, "SAME031");
+        assert_eq!(super::size(&layout, &monitor.id).unwrap().model, "SAME031");
+        assert_eq!(layout.shown_pnp_code(&monitor), "SAME031");
     }
 }

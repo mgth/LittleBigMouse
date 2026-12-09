@@ -314,7 +314,11 @@ On a remote (`lbm-hook/src/remote`):
     the remote: each is named by its own input, whatever the remote's order), nor an id
     another display of the batch is named by itself, nor one two displays of the batch
     would take through keys of their own (two inputs learnt for one panel, both on the
-    remote now — every id a display could take counts, not only its first choice). A
+    remote now — every id a display could take counts, not only its first choice). The
+    exact keys go first: an id remembered under the panel key of one display of the
+    batch alone is that display's, before any fallback is weighed, and an identity
+    fallback of another display neither contests nor takes it; only the displays left
+    without one have their fallbacks weighed. A
     display kept apart claims nothing. A write of what was learnt that fails is tried again at the next rebuild.
     This
     machine's own monitors are always named by its detection: the panel first seen
@@ -328,13 +332,21 @@ On a remote (`lbm-hook/src/remote`):
     display backend answers or the one that did fails (`linux::reported_or_fallback`,
     which the agent and the window both use, each reading through the backend that
     answers at that read, `lbm_display::linux::report_now`, never one chosen once at
-    start). Its remote monitors are still placed side
+    start; a `kscreen-doctor` that did not answer is not waited for again — the reads go
+    to xrandr while it is asked again on a thread of its own, and the first read after
+    it answers is KScreen's). Its remote monitors are still placed side
     by side, there being no local desktop to place them from, and the hook is told this
     desktop is empty (a 0 x 0 `Desktop`), not left with the last one it was told of; it
     runs a layout of the remote's zones only, which the routing puts in play once the
     remote is connected and drivable; a Windows master still attached to the panel that
     shows the remote's input enters that zone from its own desktop
-    (`crossing::locate`). A backend that does not answer (the command fails
+    (`crossing::locate`), and one with no zone of its own in play at all enters the
+    nearest zone of another machine from wherever its cursor is, at the same place
+    within it (`crossing::enter_from_nowhere`): the layout puts that zone beside this
+    desktop, where the system never lets the cursor go. A topology change (`Apply`)
+    checks first that the backend answering now is the one the layout was made
+    through and that it reports every output the change names; otherwise nothing is
+    saved nor run, and the layout is made again before the user applies again. A backend that does not answer (the command fails
     or times out) is an error, not a report of no output, and the display signature
     says so (`?unanswered`): the agent and the window add the fallback output then, and
     the change between the two is one the agent rebuilds on. A report whose outputs are
@@ -356,23 +368,30 @@ On a remote (`lbm-hook/src/remote`):
     rather than from the detection: calibrating a half leaves the whole panel's size,
     which the merged layout uses, alone, also while the other machine is away and the
     panel still in picture-by-picture; what compares a model with the hardware (VCP)
-    uses the panel's own code (`panel_model_code`), and so do the labels (the PnP code
-    in the monitor information and Location; the Size panel says the size and bezels
-    are this input's). Its layout is another profile too:
+    uses the panel's own code (`panel_model_code`); the labels say the code of the
+    input shown, from its panel key (`Layout::shown_pnp_code`: the PnP code in the
+    monitor information and Location; the Size panel says the size and bezels are this
+    input's), not the model it is calibrated under, which may be another input's. Its layout is another profile too:
     a half is `{id}~apart` in the layout id (`Layout::compute_id`), so a scale or a
     place saved on it, the other machine away, is not the whole panel's once merged.
     The choice is stored under the panel key of each of the panel's inputs, each
     recording all of them (`Inputs`): the panel is one monitor with a source per
     machine when the choice is made, and the keys learnt for it before that no monitor
     shows now (an input away) join them, those learnt under an id the panel had before
-    included (same manufacturer and serial in the key). Never under the identity: two units of one
+    included when seen with one of its inputs on one monitor two machines showed
+    (`SeenWith`, learnt with the ids: a likeness of keys is no proof, another model of
+    the maker may carry the same placeholder serial). Each of them also remembers the
+    model the merged panel is calibrated under then, which a half coming back alone
+    later starts from; merged again, a model remembered without an id is forgotten.
+    Never under the identity: two units of one
     model sharing a placeholder serial would both be split, the second one connected
     later included. A key two monitors show through one machine, or two displays of a
     batch give (twins reporting one key on both machines), applies no choice: they
     merge as without it (`Layout::key_is_ambiguous`, and the batch's twins while it is
     merged), the local monitor of that key taking one of them as without the choice;
     the remotes are merged before the halves are split and the id computed, on Windows
-    as on Linux. `SeparablePanels` does not say such a panel kept apart, and its choice
+    as on Linux, and a half split before a later remote made its key ambiguous is the
+    whole panel again (its model, its id), whatever the order the remotes are merged in. `SeparablePanels` does not say such a panel kept apart, and its choice
     cannot be cleared through it. Either half merges them again,
     under every key recorded, whichever halves are seen then. Set by `SetInputsSeparate` (capability
     `SeparateInputs`) on a monitor two machines show, or on either half to merge them
@@ -386,15 +405,23 @@ On a remote (`lbm-hook/src/remote`):
     said beside the box. The choice changes the display signature, with remotes or
     without (a half keeps its model while the other machine is away), so the settle
     loop rebuilds — under another layout id, a profile of its own. So does a panel kept
-    apart replaced by another on the same connector (the signature then holds the local
-    panel keys), and a panel memory readable again after a failed read. A window connected to
+    apart, or one both machines show, replaced by another on the same connector, and two
+    panels swapped between connectors (with remotes or panels kept apart, the signature
+    holds which panel each output shows, on Windows too), and a panel memory readable
+    again after a failed read. A window connected to
     an agent that predates `SeparateInputs` builds a layout with other machines by other
     rules than the agent's: it says so (restart the agent), unsaved edits or not, rather
     than wait for layouts that never agree. The other way round, the window says
     `SeparateInputs` in its `Hello` (`Capabilities`), and an agent in the multi-PC mode
     refuses an `lbm-app` that does not, with why (close it and open LittleBigMouse
     again) — also one that greeted it before the mode was turned on: from then its
-    requests are refused and it is sent no state.
+    requests are refused and it is sent no state. The same holds with the mode off while
+    a panel is kept apart (a `~apart` half in the layout); once neither holds, its
+    subscription is given back with the state then. A window likewise says an agent
+    predating `SeparateInputs` builds otherwise when it reads a layout with a half, no
+    other machine linked. Settings changed in the window, and a draft handed to a
+    window replacing it, carry the configuration they were read from (`ConfigDir`,
+    `ExcludedFile`): sent to, or restored for, that configuration only.
 - **One profile file across a KVM switch**: a stored `ActiveSource` naming a source
   the layout does not hold now is ignored (the merge's choice stands), and a save keeps
   the stored sources of a monitor that the layout does not hold now when they remember

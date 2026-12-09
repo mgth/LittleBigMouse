@@ -1843,38 +1843,125 @@ fn a_remembered_id_a_display_would_reach_through_its_second_choice_is_contested_
         layout.panels = memory.clone();
         merge_remote(&mut layout, LAPTOP, "laptop", &displays);
         let ids = monitor_ids(&layout);
-        assert!(!ids.contains(&"DEL4099_Z".to_owned()), "{ids:?}");
+        // B's by its exact key, which goes before A's fallback, whatever the order.
+        assert!(ids.contains(&"DEL4099_Z".to_owned()), "{ids:?}");
         seen.push(ids);
     }
     assert_eq!(seen[0], seen[1]);
 }
 
-/// An input learnt while the panel had another id (this machine on another of its
-/// inputs, of another product code, since): still the panel's, by its manufacturer and
-/// serial, and kept apart with it, so that its half, when it comes back alone, has a
-/// choice to clear (#849 review).
+/// Two displays, each with its own exact key remembering an id, and the first with an
+/// identity fallback learnt with the second's id: each takes its exact id, and the
+/// fallback it does not need takes nothing from the other (#849 review: it reserved the
+/// second's id, which then took another and lost its profile).
 #[test]
-fn keeping_a_panel_apart_takes_an_input_learnt_under_an_id_it_had_before() {
-    let mut layout = with_laptop();
+fn an_exact_id_goes_before_another_displays_unused_fallback() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    let mut remember = |key: &str, id: &str| {
+        memory.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some(id.to_owned()),
+                ..Default::default()
+            },
+        );
+    };
+    remember("DEL4065_A1", "DEL4065_41");
+    remember("DEL/U2720Q/A1", "DEL4066_42");
+    remember("DEL4066_B1", "DEL4066_42");
+    let mut a = remote("A", "HDMI-1", Some("DEL4065_A1"), 0, 1920, 1080);
+    a.panel_identity = Some("DEL/U2720Q/A1".to_owned());
+    let b = remote("B", "HDMI-2", Some("DEL4066_B1"), 1920, 1920, 1080);
+    for displays in [[a.clone(), b.clone()], [b, a]] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        assert_eq!(
+            monitor_ids(&layout),
+            ["DEL4065_41".to_owned(), "DEL4066_42".to_owned()]
+        );
+    }
+}
+
+/// A panel kept apart, an unrelated machine merged first, then one showing two twins of
+/// the panel: the choice names no one panel any more, and the local monitor is the whole
+/// panel again — its model and the layout's id with it — as it is with the twins'
+/// machine merged first (#849 review).
+#[test]
+fn twins_merged_after_another_machine_leave_no_half_behind() {
+    let unrelated = [remote("P", "eDP-1", Some("LEN40A0_7"), 0, 1920, 1080)];
+    let twins = [
+        remote("A", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080),
+        remote("B", "HDMI-2", Some("DEL4065_ABC123"), 1920, 1920, 1080),
+    ];
+    let mut ids = Vec::new();
+    for twins_first in [false, true] {
+        let mut layout = local();
+        layout.set_keep_inputs_separate(shared_id(), true);
+        let mut merges = [(LAPTOP, &unrelated[..]), (DESKTOP, &twins[..])];
+        if twins_first {
+            merges.reverse();
+        }
+        for (machine, displays) in merges {
+            merge_remote(&mut layout, machine, machine, displays);
+        }
+        let monitor = layout.monitor(shared_id()).unwrap();
+        assert_eq!(monitor.model, "DEL4065", "twins_first: {twins_first}");
+        layout.id = layout.compute_id();
+        assert!(!layout.id.contains("~apart"), "{}", layout.id);
+        ids.push(layout.id.clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+}
+
+/// An input seen with the panel's, on one monitor two machines showed (the laptop on
+/// the Dell's other input, which reports another product code): remembered so, and kept
+/// apart with the panel once the laptop is away, its half then has a choice to clear.
+/// Another model of the maker with the same serial string, remembered with an id of its
+/// own and never seen with the panel, is not taken for one of its inputs (#849 review).
+#[test]
+fn keeping_a_panel_apart_takes_an_input_seen_with_it_and_no_lookalike() {
+    let identity = lbm_layout::model::panel_identity(Some("DEL"), Some("DEL 4065"), Some("ABC123"));
+    let mut other_input = remote("D", "HDMI-1", Some("DEL4067_ABC123"), 0, 2560, 1440);
+    other_input.panel_identity = identity;
+    let mut layout = local();
+    merge_remote(&mut layout, LAPTOP, "laptop", &[other_input]);
     let id = shared_id().to_owned();
-    layout.panels.insert(
-        "DEL4067_ABC123".to_owned(),
+    assert_eq!(
+        layout.input_keys(layout.monitor(&id).unwrap()),
+        ["DEL4065_ABC123", "DEL4067_ABC123"],
+        "one monitor, by identity"
+    );
+    assert!(layout.remember_panel_ids());
+    assert_eq!(
+        layout.panels["DEL4067_ABC123"].seen_with,
+        ["DEL4065_ABC123"]
+    );
+    assert_eq!(
+        layout.panels["DEL4065_ABC123"].seen_with,
+        ["DEL4067_ABC123"]
+    );
+    assert!(!layout.remember_panel_ids(), "learnt once");
+
+    // The laptop away; another Dell model with the same serial string learnt meanwhile.
+    let mut alone = local();
+    alone.panels = layout.panels.clone();
+    alone.panels.insert(
+        "DEL4099_ABC123".to_owned(),
         lbm_layout::model::PanelSettings {
-            id: Some("DEL4067_ABC123".to_owned()),
-            model: Some("DEL4067".to_owned()),
+            id: Some("DEL4099_ABC123".to_owned()),
             ..Default::default()
         },
     );
-    // Another panel of the maker, another serial: not this one's.
-    layout.panels.insert(
-        "DEL4067_XYZ999".to_owned(),
-        lbm_layout::model::PanelSettings {
-            id: Some("DEL4067_XYZ999".to_owned()),
-            ..Default::default()
-        },
-    );
-    let monitor = layout.monitor(&id).unwrap().clone();
-    let memory = lbm_layout::model::with_inputs_separate(&layout.panels, &layout, &monitor, true);
+    // The input away remembers an older model of its own product code.
+    alone.panels.get_mut("DEL4067_ABC123").unwrap().model = Some("DEL4067".to_owned());
+    let monitor = alone.monitor(&id).unwrap().clone();
+    let memory = lbm_layout::model::with_inputs_separate(&alone.panels, &alone, &monitor, true);
     assert!(memory["DEL4067_ABC123"].keep_inputs_separate, "{memory:?}");
-    assert!(!memory["DEL4067_XYZ999"].keep_inputs_separate);
+    assert!(!memory["DEL4099_ABC123"].keep_inputs_separate, "{memory:?}");
+    // Every input of the group remembers the model the merged panel is calibrated
+    // under, which its half starts from when it comes back alone (#849 review).
+    assert_eq!(memory["DEL4067_ABC123"].model.as_deref(), Some("DEL4065"));
+    assert_eq!(memory["DEL4065_ABC123"].model.as_deref(), Some("DEL4065"));
+    assert_eq!(memory["DEL4099_ABC123"].model, None);
 }

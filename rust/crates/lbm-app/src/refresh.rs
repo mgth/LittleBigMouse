@@ -35,6 +35,12 @@ pub fn store_of(snapshot: &Value) -> Option<String> {
         .then(|| format!("{}\n{}", config.unwrap_or(""), excluded.unwrap_or("")))
 }
 
+/// An agent configuration, as [`store_of`] says it: the profiles' folder and the
+/// excluded-processes file, as one key.
+pub fn store_key(config_dir: &std::path::Path, excluded_file: &std::path::Path) -> String {
+    format!("{}\n{}", config_dir.display(), excluded_file.display())
+}
+
 #[derive(Default)]
 pub struct Refresh {
     stamp: Option<Stamp>,

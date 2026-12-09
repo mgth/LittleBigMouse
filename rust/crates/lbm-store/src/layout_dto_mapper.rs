@@ -265,7 +265,12 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     let applied = layout
         .model(pnp_code)
         .map(|m| (m.physical_size.width(), m.physical_size.height()));
-    layout.set_unchecked_stored_size(pnp_code, applied.filter(|_| unchecked));
+    // A model that brings no size — a name, borders — says nothing of it: the size
+    // stays as unchecked as it was, or a document renaming the model would certify a
+    // timing another input rejects (#849 review).
+    if dto.width.is_some() || dto.height.is_some() {
+        layout.set_unchecked_stored_size(pnp_code, applied.filter(|_| unchecked));
+    }
 }
 
 /// C# `Apply(PhysicalMonitor, MonitorDto)`: a monitor's stored placement, sources,

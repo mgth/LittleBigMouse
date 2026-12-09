@@ -536,6 +536,14 @@ impl<D: Desk, L: Link> LlMaster<D, L> {
             desktop.contains(pos),
             self.crossing.driving(),
         );
+        // No zone of this machine's in play: nothing to cross from, the other machine's
+        // zone is entered from wherever the cursor is here.
+        let place = match place {
+            Place::Local if !away && self.crossing.driving().is_none() => {
+                crossing::enter_from_nowhere(&engine.layout, pos, desktop).unwrap_or(place)
+            }
+            place => place,
+        };
         drop(engine);
 
         if !away {
@@ -916,7 +924,9 @@ mod tests {
     /// machine, though the cursor never leaves this desktop (#849 review).
     const PEER_ONLY: &str = concat!(
         r#"<ZonesLayout Algorithm="Strait"><MainZones>"#,
-        r#"<Zone Id="0" Name="There" Host="abcd" HostX="0" HostY="0"><PixelsBounds><Rect Left="0" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#,
+        // Where the layout puts it: beside this machine's 1920 px desktop, past the gap
+        // the engine's pixel space leaves between machines (#849 review).
+        r#"<Zone Id="0" Name="There" Host="abcd" HostX="2920" HostY="0"><PixelsBounds><Rect Left="2920" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#,
         r#"</MainZones></ZonesLayout>"#,
     );
 
@@ -925,9 +935,12 @@ mod tests {
         let mut rig = Rig::with(true, PEER_ONLY);
         assert_eq!(rig.nudge(5, 0), Some(Verdict::Swallow));
         assert!(rig.master.is_remote(), "the pointer went over");
+        // At the same place on the other machine's desktop as the move took it here.
+        let at = (rig.master.desk.cursor.0 + 5, rig.master.desk.cursor.1);
+        let sent = rig.sent();
         assert!(
-            matches!(rig.sent().first(), Some(Wire::Enter { .. })),
-            "no Enter"
+            matches!(sent.first(), Some(Wire::Enter { x, y }) if (*x, *y) == at),
+            "no Enter where the cursor is: {at:?} {sent:?}"
         );
     }
 

@@ -45,10 +45,18 @@ impl Discovery {
     /// one given, or the one that answers now. `None` for described or fallback outputs
     /// — every test's — which have no compositor to move.
     pub fn backend(&self) -> Option<Backend> {
+        self.report().0
+    }
+
+    /// The backend that answers now, with its report: the same read as the layout's
+    /// ([`Self::populate_merged`]). What a topology change checks its targets against,
+    /// since the outputs it names come from the layout, made through the backend that
+    /// answered then (#849 review).
+    pub fn report(&self) -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
         match self {
-            Discovery::Linux(backend) => Some(*backend),
-            Discovery::LinuxNow => Backend::detect(),
-            _ => None,
+            Discovery::Linux(backend) => (Some(*backend), self.reported()),
+            Discovery::LinuxNow => lbm_display::linux::report_now(),
+            _ => (None, self.reported()),
         }
     }
 
@@ -57,31 +65,49 @@ impl Discovery {
     /// the layout it gives (the fallback output) is another than a report of none
     /// gives, and the change between the two has to be one the settle loop rebuilds on.
     pub fn signature(&self) -> String {
-        self.signature_and_panels().0
+        self.signature_and_panels(false).0
     }
 
-    /// [`Self::signature`], with the panel keys of this machine's outputs, from one
-    /// query of the system. The signature says where the outputs are, not which panel
-    /// each is: a panel replaced by another on the same connector at the same geometry
-    /// leaves it as it was, though which panels are kept apart may make another layout
-    /// of it (#849 review). The keys are those of the outputs that have one; none on
-    /// Windows, whose signature is not a query of the EDIDs (a panel replaced there
-    /// comes with a device arrival, which the topology reports).
-    pub fn signature_and_panels(&self) -> (String, Vec<String>) {
+    /// [`Self::signature`], with the panel each of this machine's outputs shows when
+    /// `with_panels` asks for them, from one query of the system: `output=key` lines,
+    /// in output order, for the outputs whose panel has a key.
+    ///
+    /// The signature says where the outputs are, not which panel each is: a panel
+    /// replaced by another on the same output at the same geometry leaves it as it
+    /// was, and so do two panels swapped between two outputs; with a remote or a panel
+    /// kept apart, the layout made of them is another (#849 review). Asked for then
+    /// only: on Windows it is a walk of the device tree, which the signature, read at
+    /// every settle sample, otherwise spares.
+    pub fn signature_and_panels(&self, with_panels: bool) -> (String, Vec<String>) {
         match self {
             #[cfg(windows)]
-            Discovery::Windows => (
-                lbm_display::windows::current_display_signature(),
-                Vec::new(),
-            ),
+            Discovery::Windows => {
+                (
+                    lbm_display::windows::current_display_signature(),
+                    match with_panels {
+                        false => Vec::new(),
+                        true => match lbm_display::windows::discover() {
+                            Ok(tree) => panels_by_output(tree.layout_input().iter().map(|m| {
+                                (m.id.clone(), m.edid.as_ref().and_then(|e| e.panel_key()))
+                            })),
+                            // Unknown, as the signature of a backend that does not answer.
+                            Err(_) => vec![UNANSWERED.to_owned()],
+                        },
+                    },
+                )
+            }
             _ => match self.reported() {
                 Some(outputs) => {
-                    let mut keys: Vec<String> = outputs
-                        .iter()
-                        .filter_map(|o| o.edid.as_ref().and_then(|e| e.panel_key()))
-                        .collect();
-                    keys.sort();
-                    (display_signature(&outputs), keys)
+                    let panels = match with_panels {
+                        false => Vec::new(),
+                        true => panels_by_output(outputs.iter().map(|o| {
+                            (
+                                o.connector_name.clone(),
+                                o.edid.as_ref().and_then(|e| e.panel_key()),
+                            )
+                        })),
+                    };
+                    (display_signature(&outputs), panels)
                 }
                 None => (UNANSWERED.to_owned(), Vec::new()),
             },
@@ -95,7 +121,7 @@ impl Discovery {
         layout: &mut Layout,
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.populate_merged(layout, |_| {}, load)
+        self.populate_merged(layout, |_| {}, load).map(|_| ())
     }
 
     /// [`Self::populate`] with the remotes merged by `merge` once this machine's
@@ -105,12 +131,15 @@ impl Discovery {
     /// a backend, or with one that stopped answering, the fallback output is this
     /// machine's screen, as without remotes (`linux::reported_or_fallback`, which the
     /// window uses too).
+    ///
+    /// Gives back the Linux backend the outputs came from, `None` without one: the one
+    /// whose names the layout's connectors are.
     pub fn populate_merged(
         &self,
         layout: &mut Layout,
         merge: impl FnOnce(&mut Layout),
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Backend>> {
         match self {
             #[cfg(windows)]
             Discovery::Windows => {
@@ -122,13 +151,18 @@ impl Discovery {
                     merge,
                     load,
                 )
+                .map(|()| None)
             }
-            _ => lbm_layout::linux::populate_merged(
-                layout,
-                &lbm_layout::linux::reported_or_fallback(self.reported()),
-                merge,
-                load,
-            ),
+            _ => {
+                let (backend, report) = self.report();
+                lbm_layout::linux::populate_merged(
+                    layout,
+                    &lbm_layout::linux::reported_or_fallback(report),
+                    merge,
+                    load,
+                )
+                .map(|()| backend)
+            }
         }
     }
 
@@ -188,6 +222,16 @@ impl Discovery {
     }
 }
 
+/// `output=key` for each output whose panel has a key, in output order
+/// ([`Discovery::signature_and_panels`]).
+fn panels_by_output(outputs: impl Iterator<Item = (String, Option<String>)>) -> Vec<String> {
+    let mut lines: Vec<String> = outputs
+        .filter_map(|(output, key)| Some(format!("{output}={}", key?)))
+        .collect();
+    lines.sort();
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use lbm_layout::model::LayoutOptions;
@@ -202,6 +246,24 @@ mod tests {
     #[test]
     fn this_machines_backend_is_the_one_that_answers_at_each_read() {
         assert_eq!(Discovery::detect(), Discovery::LinuxNow);
+    }
+
+    /// Two panels swapped between two outputs keep the keys, not which output shows
+    /// which (#849 review).
+    #[test]
+    fn panels_swapped_between_outputs_are_other_panels_by_output() {
+        let before = panels_by_output(
+            [("DP-1", Some("A")), ("HDMI-1", Some("B")), ("DP-2", None)]
+                .into_iter()
+                .map(|(o, k)| (o.to_owned(), k.map(str::to_owned))),
+        );
+        let after = panels_by_output(
+            [("DP-1", Some("B")), ("HDMI-1", Some("A"))]
+                .into_iter()
+                .map(|(o, k)| (o.to_owned(), k.map(str::to_owned))),
+        );
+        assert_eq!(before, ["DP-1=A", "HDMI-1=B"]);
+        assert_ne!(before, after);
     }
 
     #[test]

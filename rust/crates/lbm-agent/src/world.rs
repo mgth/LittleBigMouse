@@ -194,6 +194,13 @@ pub trait AgentWorld: World {
         Err("this agent cannot change the display topology".to_owned())
     }
 
+    /// Whether a topology change refused found the outputs other than those the layout
+    /// was made of — another backend answers, or a connector it names is gone — and the
+    /// layout must be made again before one is retried; asked once.
+    fn take_stale_displays(&mut self) -> bool {
+        false
+    }
+
     fn set_preview(&mut self, _layout_id: &str, _document: &LayoutDocument) -> Result<(), String> {
         Err("this agent takes no previews".to_owned())
     }
@@ -326,6 +333,12 @@ pub struct SystemWorld<S, P> {
     /// what was learnt meanwhile laid over it, rather than written over by the little
     /// the agent knew.
     panels_read: bool,
+    /// The Linux backend the layout's outputs came from: a topology change names them
+    /// by its connectors, and goes through the one that answers now (#849 review).
+    built_on: Option<lbm_display::linux::Backend>,
+    /// A topology change found the outputs other than those the layout was made of:
+    /// the runtime rebuilds it ([`AgentWorld::take_stale_displays`]).
+    stale_displays: bool,
 }
 
 /// `path` from the root, against this process's working directory when relative, as
@@ -348,6 +361,23 @@ fn learnt_over(stored: &mut PanelMemory, learnt: PanelMemory) {
             entry.model = settings.model;
         }
     }
+}
+
+/// Whether a topology change's targets — connectors of a layout made through `built_on`
+/// — are not what `now` reports: another backend answers, or one of them is not among
+/// its outputs (a report that failed has none).
+#[cfg(target_os = "linux")]
+fn targets_moved(
+    built_on: Option<lbm_display::linux::Backend>,
+    now: lbm_display::linux::Backend,
+    reported: Option<&[lbm_layout::linux::LinuxMonitor]>,
+    wanted: &[lbm_display::linux::topology::Wanted],
+) -> bool {
+    let reported = reported.unwrap_or_default();
+    built_on != Some(now)
+        || wanted
+            .iter()
+            .any(|w| !reported.iter().any(|o| o.connector_name == w.connector))
 }
 
 /// The two places the wallpaper lives.
@@ -375,6 +405,8 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             panels: None,
             panels_unsaved: false,
             panels_read: false,
+            built_on: None,
+            stale_displays: false,
         }
     }
 
@@ -531,13 +563,29 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
 
 impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
     /// This machine's signature, followed, while remotes are merged, by a hash of
-    /// their screens, and, while panels are kept apart, by a hash of which: a remote
+    /// their screens, and, with remotes or panels kept apart, by a hash of which panels
+    /// are kept apart and which panel each output of this machine shows: a remote
     /// linking, leaving or changing its screens, or a panel split or merged again, has
     /// to be a change here, or the settle loop would take the rebuild for one with
     /// nothing to do. Plain when there is neither, so nothing is rebuilt on that
     /// account.
     fn display_signature(&mut self) -> String {
-        let (mut signature, local_panels) = self.discovery.signature_and_panels();
+        // The panels kept apart decide which monitors the layout makes, with or
+        // without a remote: a half kept apart has its own model even while the other
+        // machine is away, so merging it again from the half still here is a change of
+        // the displays as the layout sees them, though no output moved.
+        let separate: Vec<String> = self
+            .panel_memory()
+            .iter()
+            .filter(|(_, s)| s.keep_inputs_separate)
+            .map(|(key, _)| key.clone())
+            .collect();
+        // Which panel each output shows, whenever it can change what is merged — with a
+        // remote, or a panel kept apart: a panel replaced on the same output at the same
+        // geometry, or two swapped between outputs, leave the outputs as they were, and
+        // the layout made of them is another one (#849 review).
+        let with_panels = !self.remotes.is_empty() || !separate.is_empty();
+        let (mut signature, local_panels) = self.discovery.signature_and_panels(with_panels);
         if !self.remotes.is_empty() {
             let remotes = serde_json::to_string(&self.remotes).unwrap_or_default();
             signature.push_str(&format!(
@@ -545,24 +593,11 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
                 lbm_ipc::protocol::fingerprint(&remotes)
             ));
         }
-        // The panels kept apart decide which monitors the layout makes, with or
-        // without a remote: a half kept apart has its own model even while the other
-        // machine is away, so merging it again from the half still here is a change of
-        // the displays as the layout sees them, though no output moved.
-        let separate: Vec<&str> = self
-            .panel_memory()
-            .iter()
-            .filter(|(_, s)| s.keep_inputs_separate)
-            .map(|(key, _)| key.as_str())
-            .collect();
-        // With the panels this machine shows: a separated panel replaced by another
-        // on the same connector and at the same geometry leaves the outputs as they
-        // were, and the layout made of them is another one (#849 review).
-        if !separate.is_empty() {
-            let separate = format!("{}\n|\n{}", separate.join("\n"), local_panels.join("\n"));
+        if with_panels {
+            let panels = format!("{}\n|\n{}", separate.join("\n"), local_panels.join("\n"));
             signature.push_str(&format!(
-                "|separate:{}",
-                lbm_ipc::protocol::fingerprint(&separate)
+                "|panels:{}",
+                lbm_ipc::protocol::fingerprint(&panels)
             ));
         }
         // A panel memory that could not be read yet: the layout was made without what
@@ -601,7 +636,8 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
             },
         );
         match loaded {
-            Ok(()) => {
+            Ok(backend) => {
+                self.built_on = backend;
                 // The id of a panel both machines show now is the one to give it when
                 // only the remote shows it: the input switch that takes this machine's
                 // input away must not rename it, and lose its profile.
@@ -1074,17 +1110,9 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
     ) -> Result<Vec<String>, String> {
         use lbm_display::linux::topology::How;
         let dry = how == How::DryRun;
-        // The layout is borrowed for this block only, so the gap guard below is free.
+        document.apply(self.editable_by(layout_id, document)?);
         let wanted: Vec<lbm_display::linux::topology::Wanted> = {
-            document.apply(self.editable_by(layout_id, document)?);
-            let layout = self.layout.as_mut().ok_or("no layout yet")?;
-            // **A dry run does not save either.** The save is not a detail of applying,
-            // it is a write to the user's profile — and a preview that rewrote the thing
-            // it was previewing would be the worst kind of surprise. The edit stays on
-            // this agent's in-memory copy, exactly as `edit` leaves it.
-            if !dry {
-                self.persistence.save(layout).map_err(|e| e.to_string())?;
-            }
+            let layout = self.layout.as_ref().ok_or("no layout yet")?;
             layout
                 .compute_pixel_locations_from_physical(adjust_scale)
                 .into_iter()
@@ -1105,12 +1133,34 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             return Err("no attached screen to place".to_owned());
         }
 
-        // The backend this world was built on, never one detected afresh: a world over
-        // described or fallback outputs — every test's — has no compositor to move, and
+        // The backend that answers now, never one detected once: a world over described
+        // or fallback outputs — every test's — has none, no compositor to move, and
         // detecting one here would hand it the developer's real outputs.
-        let Some(backend) = self.discovery.backend() else {
+        let (backend, outputs) = self.discovery.report();
+        let Some(backend) = backend else {
             return Err("no display backend to apply through".to_owned());
         };
+        // **Checked before anything is written.** The connectors are the layout's, named
+        // by the backend that answered when it was made; the commands are the one's that
+        // answers now. Another backend, or an output it no longer reports, and the
+        // commands would move what is not there — after the profile was saved for it
+        // (#849 review). The layout is made again; the user applies once it is.
+        if targets_moved(self.built_on, backend, outputs.as_deref(), &wanted) {
+            self.stale_displays = true;
+            return Err(
+                "the displays changed since this layout was made; it is being made again, apply once it is"
+                    .to_owned(),
+            );
+        }
+        // **A dry run does not save either.** The save is not a detail of applying, it
+        // is a write to the user's profile — and a preview that rewrote the thing it was
+        // previewing would be the worst kind of surprise. The edit stays on this agent's
+        // in-memory copy, exactly as `edit` leaves it.
+        if !dry {
+            let layout = self.layout.as_mut().ok_or("no layout yet")?;
+            self.persistence.save(layout).map_err(|e| e.to_string())?;
+        }
+
         let gaps = &self.gaps;
         lbm_display::linux::topology::apply(backend, &wanted, how, |before| {
             let Some(gaps) = gaps else {
@@ -1140,6 +1190,10 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             said
         })
         .map(|applied| applied.commands)
+    }
+
+    fn take_stale_displays(&mut self) -> bool {
+        std::mem::take(&mut self.stale_displays)
     }
 
     fn topology_requires_stopped_engine(&self) -> bool {
@@ -1443,6 +1497,58 @@ mod tests {
     use lbm_layout::remote::{merge_remote, RemoteMonitor};
 
     use super::{display_monitor, local_desktop};
+
+    /// A layout made through KScreen, applied while only xrandr answers with outputs
+    /// named otherwise: the targets are stale, and nothing is saved nor run (#849
+    /// review). The same backend reporting every connector is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_topology_change_through_another_backend_or_to_a_gone_output_is_stale() {
+        use lbm_display::linux::topology::Wanted;
+        use lbm_display::linux::Backend;
+        let output = |name: &str| LinuxMonitor {
+            connector_name: name.to_owned(),
+            ..LinuxMonitor::fallback()
+        };
+        let wanted = [Wanted {
+            connector: "KDE-panel".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            scale: None,
+        }];
+        let kde = [output("KDE-panel")];
+        let x = [output("DP-1")];
+        assert!(!super::targets_moved(
+            Some(Backend::KScreen),
+            Backend::KScreen,
+            Some(&kde),
+            &wanted
+        ));
+        assert!(super::targets_moved(
+            Some(Backend::KScreen),
+            Backend::XRandR,
+            Some(&kde),
+            &wanted
+        ));
+        assert!(super::targets_moved(
+            Some(Backend::KScreen),
+            Backend::KScreen,
+            Some(&x),
+            &wanted
+        ));
+        assert!(super::targets_moved(
+            Some(Backend::KScreen),
+            Backend::KScreen,
+            None,
+            &wanted
+        ));
+        assert!(super::targets_moved(
+            None,
+            Backend::KScreen,
+            Some(&kde),
+            &wanted
+        ));
+    }
 
     #[test]
     fn a_reported_display_is_found_by_its_id_or_its_device_id_and_only_among_this_machines() {

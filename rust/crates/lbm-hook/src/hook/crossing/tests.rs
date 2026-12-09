@@ -1058,3 +1058,53 @@ fn only_the_drivable_machines_zones_are_put_in_play() {
     rig.crossing.put_in_play(&mut layout, false);
     assert_eq!(layout.main_zones.len(), 1);
 }
+
+/// No zone of this machine's in play: a position on its desktop enters the nearest zone
+/// of another machine, at the same place within it; with a zone of its own, or no other
+/// machine's in play, the routing is the engine's (#849 review).
+#[test]
+fn with_no_zone_here_the_nearest_other_machines_zone_is_entered() {
+    let zone = |id: u8, host: &str, left: i32| {
+        format!(
+            r#"<Zone Id="{id}" Name="{host}" Host="{host}" HostX="{left}" HostY="0"><PixelsBounds><Rect Left="{left}" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#
+        )
+    };
+    let xml = format!(
+        r#"<ZonesLayout><MainZones>{}{}</MainZones></ZonesLayout>"#,
+        zone(0, "far", 6000),
+        zone(1, "near", 2920),
+    );
+    let mut layout = ZonesLayout::from_xml(&xml).unwrap();
+    let desktop = crate::geometry::Rect::new(0, 0, 1920, 1080);
+    // Out of play, they are not entered.
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(960, 540), desktop),
+        None
+    );
+    layout.set_remote_enterable(true);
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(960, 540), desktop),
+        Some(Place::Enter {
+            pixel: Point::new(960, 540),
+            host: "near".to_owned()
+        })
+    );
+    // Inside a zone, the engine's.
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(3000, 10), desktop),
+        None
+    );
+
+    let here = concat!(
+        r#"<ZonesLayout><MainZones>"#,
+        r#"<Zone Id="0" Name="Here"><PixelsBounds><Rect Left="0" Top="0" Width="100" Height="100"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="27" Height="27"></Rect></PhysicalBounds></Zone>"#,
+        r#"<Zone Id="1" Name="A" Host="abcd" HostX="2920" HostY="0"><PixelsBounds><Rect Left="2920" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="527" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#,
+        r#"</MainZones></ZonesLayout>"#,
+    );
+    let mut layout = ZonesLayout::from_xml(here).unwrap();
+    layout.set_remote_enterable(true);
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(960, 540), desktop),
+        None
+    );
+}

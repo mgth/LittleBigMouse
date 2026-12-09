@@ -222,6 +222,9 @@ pub struct Agent<W> {
     /// while the multi-PC mode is off, and refused from the moment it is on, the mode
     /// turned on after they greeted included (#849 review).
     older_windows: Vec<api::Client>,
+    /// Older windows subscribed while the layout followed rules they do not know: their
+    /// subscription held, and given back, with the state then, once it no longer does.
+    older_held: Vec<api::Client>,
 }
 
 impl<W: AgentWorld> Agent<W> {
@@ -296,6 +299,7 @@ impl<W: AgentWorld> Agent<W> {
             multi_pc_on: false,
             linked: Vec::new(),
             older_windows: Vec::new(),
+            older_held: Vec::new(),
         }
     }
 
@@ -471,12 +475,63 @@ impl<W: AgentWorld> Agent<W> {
         self.input_failures
             .retain(|monitor| world.has_monitor(monitor));
         let snapshot = self.snapshot();
-        if self.published.as_ref() == Some(&snapshot) {
+        // Held before the state goes out, given back after: once each.
+        self.hold_older_windows();
+        if self.published.as_ref() != Some(&snapshot) {
+            let event = api::state_event(&snapshot);
+            self.subscribers.retain(|s| s.send(event.clone()));
+        }
+        self.restore_older_windows(&snapshot);
+        self.published = Some(snapshot);
+    }
+
+    /// Whether the layout follows rules a window older than this agent does not know:
+    /// the multi-PC mode on, or a panel kept apart even with no other machine there (its
+    /// half is `~apart`, `Layout::compute_id`) — such a window builds another layout,
+    /// whose id never matches (#849 review).
+    fn older_windows_refused(&self) -> bool {
+        self.multi_pc_on
+            || self
+                .world
+                .layout_id()
+                .is_some_and(|id| id.contains("~apart"))
+    }
+
+    /// Holds the older windows' subscriptions while [`Self::older_windows_refused`], and
+    /// gives them back once it no longer is, with `state` at once: what changed while
+    /// they were held would otherwise reach them at the next change only (#849 review).
+    fn serve_older_windows(&mut self, state: &Snapshot) {
+        self.hold_older_windows();
+        self.restore_older_windows(state);
+    }
+
+    /// The holding half of [`Self::serve_older_windows`].
+    fn hold_older_windows(&mut self) {
+        if self.older_windows.is_empty() {
             return;
         }
-        let event = api::state_event(&snapshot);
-        self.subscribers.retain(|s| s.send(event.clone()));
-        self.published = Some(snapshot);
+        if self.older_windows_refused() {
+            let older = &self.older_windows;
+            let (held, served): (Vec<api::Client>, Vec<api::Client>) =
+                std::mem::take(&mut self.subscribers)
+                    .into_iter()
+                    .partition(|s| older.iter().any(|w| w.is(s)));
+            if !held.is_empty() {
+                eprintln!("[lbm-agent] an older window connected is no longer served");
+            }
+            self.subscribers = served;
+            self.older_held.extend(held);
+        }
+    }
+
+    /// The giving back half of [`Self::serve_older_windows`].
+    fn restore_older_windows(&mut self, state: &Snapshot) {
+        if !self.older_held.is_empty() && !self.older_windows_refused() {
+            let event = api::state_event(state);
+            let held = std::mem::take(&mut self.older_held);
+            self.subscribers
+                .extend(held.into_iter().filter(|s| s.send(event.clone())));
+        }
     }
 
     /// One frontend request, or one frontend leaving.
@@ -505,7 +560,7 @@ impl<W: AgentWorld> Agent<W> {
                 } else if !older_now {
                     self.older_windows.retain(|w| !w.is(&client));
                 }
-                if older_now && self.multi_pc_on {
+                if older_now && self.older_windows_refused() {
                     // A window predating this agent's rules for the layout with other
                     // machines builds another one, whose id never matches: it would wait
                     // for it for ever. Told why instead (#849 review).
@@ -522,7 +577,7 @@ impl<W: AgentWorld> Agent<W> {
             // Whatever an older window asks while the mode is on, the mode turned on
             // after it greeted the agent included: it would act on a layout it cannot
             // make (#849 review).
-            _ if older && self.multi_pc_on => Err(OLDER_WINDOW.to_owned()),
+            _ if older && self.older_windows_refused() => Err(OLDER_WINDOW.to_owned()),
             Request::Snapshot => serde_json::to_value(self.snapshot()).map_err(|e| e.to_string()),
             Request::WallpaperSettings {
                 layout_id,
@@ -799,8 +854,11 @@ impl<W: AgentWorld> Agent<W> {
                             serde_json::json!({ "Commands": commands, "DryRun": dry_run })
                         });
                     // A driver may partially apply before reporting failure. Dry runs must
-                    // never rebuild: that would discard an edit for a change not performed.
-                    if !dry_run {
+                    // never rebuild: that would discard an edit for a change not performed —
+                    // unless the outputs the edit names are no longer the ones reported,
+                    // when the layout itself is out of date (#849 review).
+                    let stale = self.world.take_stale_displays();
+                    if !dry_run || stale {
                         let _ = self.inputs.send(Input::DisplayChanged);
                     }
                     result
@@ -1341,14 +1399,12 @@ impl<W: AgentWorld> Agent<W> {
             (self.multi_pc_on, &self.linked),
             (state.enabled, &linked),
         );
-        if state.enabled && !self.multi_pc_on && !self.older_windows.is_empty() {
-            // Their layout is no longer the agent's: no state they would build another
-            // one from, and their requests refused with why ([`OLDER_WINDOW`]).
-            eprintln!("[lbm-agent] multi-PC on: an older window connected is no longer served");
-            let older = &self.older_windows;
-            self.subscribers.retain(|s| !older.iter().any(|w| w.is(s)));
-        }
         self.multi_pc_on = state.enabled;
+        // Their layout is no longer the agent's, or is again: no state they would build
+        // another one from while it is not, and their requests refused with why
+        // ([`OLDER_WINDOW`]).
+        let now = self.snapshot();
+        self.serve_older_windows(&now);
         self.linked = linked;
         if let Some(why) = moment {
             self.look_for_input_sharing(why);
@@ -1528,6 +1584,7 @@ impl<W: AgentWorld> Agent<W> {
     fn left(&mut self, client: &api::Client) {
         self.subscribers.retain(|s| !s.is(client));
         self.older_windows.retain(|w| !w.is(client));
+        self.older_held.retain(|w| !w.is(client));
         let machines: Vec<String> = self
             .overlay_owners
             .iter()

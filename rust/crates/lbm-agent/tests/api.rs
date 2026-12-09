@@ -2041,11 +2041,65 @@ async fn an_older_window_already_there_is_refused_once_the_multi_pc_mode_is_on()
         .ask(json!({ "Method": "Hello", "Client": "lbm-app" }))
         .await;
     assert_eq!(older["Result"]["Agent"], "lbm-agent", "mode off: {older}");
+    let subscribed = master.frontend.ask(json!({ "Method": "Subscribe" })).await;
+    assert!(subscribed["Result"]["LayoutId"].is_string(), "{subscribed}");
     let _link = master.link_the_laptop().await;
+    // Read up to its answer: whatever the window was sent before is behind it.
     let asked = master.frontend.ask(json!({ "Method": "Snapshot" })).await;
     assert!(
         asked.to_string().contains("older than the agent"),
         "{asked}"
+    );
+
+    // The mode off again, from a window that knows the rules: the older window is
+    // served again, its subscription given back with the state now (#849 review).
+    let mut current = Frontend::connect(&master.api_endpoint).await;
+    let off = current
+        .ask(json!({ "Method": "SetMultiPc", "Enabled": false, "Port": 0 }))
+        .await;
+    assert_eq!(off["Result"]["Enabled"], false, "{off}");
+    master.frontend.state(|_| true).await;
+    let asked = master.frontend.ask(json!({ "Method": "Snapshot" })).await;
+    assert!(asked["Result"]["LayoutId"].is_string(), "{asked}");
+}
+
+/// A panel kept apart with no other machine there, the multi-PC mode off: the layout
+/// has a half (`~apart`), which a window older than the agent does not make. It is
+/// refused as it is while the mode is on (#849 review).
+#[tokio::test]
+async fn an_older_window_is_refused_while_a_panel_is_kept_apart_with_the_mode_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = lbm_display::edid::parse("card0-DP-2", G80SD_DP)
+        .to_linux()
+        .panel_key()
+        .unwrap();
+    let config = tmp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("panels.json"),
+        json!({ key.clone(): { "KeepInputsSeparate": true, "Inputs": [key] } }).to_string(),
+    )
+    .unwrap();
+    let mut master = Master::start(
+        &tmp,
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+    )
+    .await;
+    let current = master.frontend.ask(json!({ "Method": "Snapshot" })).await;
+    assert!(
+        current["Result"]["LayoutId"]
+            .as_str()
+            .unwrap()
+            .contains("~apart"),
+        "{current}"
+    );
+    let mut older = Frontend::connect(&master.api_endpoint).await;
+    let hello = older
+        .ask(json!({ "Method": "Hello", "Client": "lbm-app" }))
+        .await;
+    assert!(
+        hello.to_string().contains("older than the agent"),
+        "{hello}"
     );
 }
 
@@ -4278,6 +4332,70 @@ fn a_separated_panel_replaced_on_the_same_connector_is_a_change_of_the_displays(
     );
     assert_eq!(
         lbm_display::linux::display_signature(replaced),
+        lbm_display::linux::display_signature(desk_with_g80sd(true)),
+        "the outputs alone do not tell the panels apart"
+    );
+    assert_ne!(after.display_signature(), before);
+}
+
+/// A panel both machines show, replaced on the same connector at the same geometry
+/// while nothing is kept apart: the remote's screens and the outputs are as they were,
+/// but the new panel is not the one the remote shows, and the layout has one more
+/// monitor (#849 review). The signature says so.
+#[test]
+fn a_shared_panel_replaced_on_the_same_connector_is_a_change_of_the_displays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let laptop = laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop.clone());
+    let before = world.display_signature();
+
+    let mut replaced = desk_with_g80sd(true).to_vec();
+    let g80sd = replaced.last_mut().unwrap().edid.as_mut().unwrap();
+    g80sd.serial_number = Some("ANOTHER0000001".to_owned());
+    g80sd.serial = Some("99999".to_owned());
+    let replaced: &'static [_] = Box::leak(replaced.into_boxed_slice());
+    let mut after = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(replaced),
+        persistence(dir),
+    );
+    after.set_remote_screens(laptop);
+    assert_ne!(after.display_signature(), before);
+}
+
+/// Two panels swapped between two connectors, one of them kept apart: the panel keys
+/// are the same ones, but which output shows which is not, and the zones differ (#849
+/// review).
+#[test]
+fn panels_swapped_between_connectors_are_a_change_of_the_displays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    world.set_remote_screens(laptop_on_g80sd_hdmi("a1b2c3d4e5f60718293a4b5c6d7e8f90"));
+    world.rebuild_layout();
+    let id = world.layout().unwrap().id.clone();
+    assert_eq!(world.set_inputs_separate(&id, G80SD_HERE, true), Ok(true));
+    world.set_remote_screens(Vec::new());
+    let before = world.display_signature();
+
+    let mut swapped = desk_with_g80sd(true).to_vec();
+    let first = swapped[0].edid.take();
+    swapped[0].edid = swapped[1].edid.take();
+    swapped[1].edid = first;
+    let swapped: &'static [_] = Box::leak(swapped.into_boxed_slice());
+    let mut after = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(swapped),
+        persistence(dir),
+    );
+    assert_eq!(
+        lbm_display::linux::display_signature(swapped),
         lbm_display::linux::display_signature(desk_with_g80sd(true)),
         "the outputs alone do not tell the panels apart"
     );

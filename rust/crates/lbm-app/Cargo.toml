@@ -61,6 +61,10 @@ lbm-agent = { path = "../lbm-agent" }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# access(2): whether this process may run the desktop's settings launcher.
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # async-io, never tokio, like lbm-hook and lbm-agent: cargo unifies ashpd/zbus features
 # across one build, and both runtimes at once do not compile (zbus on tokio would also

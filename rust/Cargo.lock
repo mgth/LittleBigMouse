@@ -2539,6 +2539,7 @@ dependencies = [
  "lbm-store",
  "lbm-ui",
  "lbm-wallpaper",
+ "libc",
  "raw-window-handle",
  "roxmltree 0.20.0",
  "serde_json",

@@ -30,18 +30,25 @@ pub fn arguments() -> [&'static str; 3] {
     ]
 }
 
-/// Whether `path` is a file this process may run. A file that is there but not
-/// executable would show the button and then refuse the click.
+/// Whether `path` is a file this process may run. A file that is there but that this
+/// user cannot run — no execute bit, or one only for its owner or a group this user is
+/// not in — would show the button and then refuse the click.
 fn runnable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a valid NUL-terminated string that outlives the call.
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {
-        path.is_file()
+        true
     }
 }
 
@@ -172,6 +179,23 @@ mod tests {
             &DesktopEnvironment::new(Some("KDE"), None),
             Some(&path)
         ));
+    }
+
+    /// Executable, but only for someone else: `cupsd` ships owner-only (0700, root) on
+    /// the distributions that package it. Not offered to a user who cannot run it.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_only_another_user_may_run_is_not_offered() {
+        let theirs = std::path::Path::new("/usr/bin/cupsd");
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        let Ok(meta) = theirs.metadata() else { return };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if root || meta.uid() != 0 || meta.permissions().mode() & 0o011 != 0 {
+            return; // Not the case this test is about on this machine.
+        }
+        assert!(meta.permissions().mode() & 0o100 != 0);
+        assert!(!runnable(theirs));
     }
 
     #[cfg(unix)]

@@ -3688,7 +3688,7 @@ impl eframe::App for App {
                 self.save_options(before, excluded_changed);
             }
         }
-        lbm_ui::about::window(&ctx, &mut self.about_open, env!("CARGO_PKG_VERSION"));
+        lbm_ui::about::window(&ctx, &mut self.about_open, env!("LBM_RELEASE_VERSION"));
         self.topology_report(&ctx);
         self.acted_on_the_map(acted.0, acted.1, &ctx);
         self.screen_overlay_tick(&ctx, acted.1);

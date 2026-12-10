@@ -13,4 +13,7 @@ Icon=littlebigmouse
 Terminal=false
 Categories=Settings;HardwareSettings;
 Keywords=mouse;cursor;monitor;display;multi-monitor;dpi;scaling;
+# eframe sets the window's class / Wayland app ID from the name lbm-app passes to
+# run_native, so docks that match exactly need it spelled here.
+StartupWMClass=LittleBigMouse
 StartupNotify=false

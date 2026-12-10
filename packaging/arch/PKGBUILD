@@ -4,8 +4,10 @@ pkgname=littlebigmouse
 # Must be a tag that already contains packaging/linux (the .desktop entry and the
 # udev rule are taken from the checkout, not carried by the AUR repository) and
 # the v6 Rust workspace: the window (lbm-app), the agent and the hook. From 6.0.0
-# the tags are lbm-<version> (docs/release-naming.md), so that 5.x updaters never
-# read a 6.x release as theirs.
+# the tags are lbm-<version>, not v<version>: the maintainer's decision of
+# 2026-12-05, so that the 5.x updaters, which read the newest release's tag, never
+# offer a 6.x as one of theirs. Until lbm-6.0.0 is tagged this recipe has no
+# source, and it is not to be pushed to the AUR before then.
 pkgver=6.0.0
 pkgrel=1
 pkgdesc="Seamless mouse travel between monitors of different sizes, resolutions and DPI"
@@ -15,10 +17,14 @@ license=('GPL-3.0-only')
 depends=(
   'gcc-libs'
   'glibc'
+  # libssl and libcrypto: linked by the agent (native-tls, for the multi-PC link).
+  'openssl'
   # Loaded at run time (dlopen) by the window, so ldd does not list them: the GL
-  # context (glow), the keyboard map, and either display server's client library.
+  # context (glow), the keyboard map (libxkbcommon-x11 too: winit loads it under X11
+  # and panics without it), and either display server's client library.
   'libglvnd'
   'libxkbcommon'
+  'libxkbcommon-x11'
   'wayland'
   'libx11'
   'libxcursor'
@@ -52,6 +58,9 @@ build() {
   cd "$srcdir/$pkgname/rust"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # The product version the About window shows (build-support/version.rs), rather
+  # than Directory.Build.props, which only the Windows release bumps.
+  export LBM_VERSION="$pkgver"
   # lbm-app: the window (egui); it also hosts the test patterns and the screen
   # overlays, re-running itself with a host argument, so lbm-pattern is no longer
   # shipped. lbm-agent: the resident process — it owns the hook, the profiles, the

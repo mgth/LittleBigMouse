@@ -43,6 +43,15 @@ every "beside me" lookup above still sees `/usr/lib/littlebigmouse/`. The agent
 writes its autostart entry with the path it was started from, so a session
 started through the symlink still points at a real binary.
 
+### Upgrading from 5.x
+
+The upgrade replaces every file, but a 5.x session that is running keeps its tray
+UI and its hook alive from the deleted files: the new window does not recognise
+the old one (another instance lock), and the new agent would connect to the old
+hook, which still serves the same socket. The package's `post_upgrade` says so
+when it upgrades from a version below 6.0.0: quit the 5.x tray (Exit), or log out
+and back in, before opening 6.x.
+
 Per-user state stays in `~/.config/LittleBigMouse/` and
 `~/.local/share/LittleBigMouse/`.
 

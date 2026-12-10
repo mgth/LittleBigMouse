@@ -119,9 +119,11 @@ anything else.
 
 ### Other distributions — build from source
 
-- The **Rust toolchain** (`cargo`) — that is all, the Linux build has no .NET part:
-  - Arch / CachyOS: `sudo pacman -S rust`
-  - other distros: [rustup](https://rustup.rs)
+- The **Rust toolchain** (`cargo`), a C toolchain, `pkg-config` and the OpenSSL
+  development files (the agent links OpenSSL) — the Linux build has no .NET part:
+  - Arch / CachyOS: `sudo pacman -S --needed rust base-devel openssl`
+  - Debian / Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`, then [rustup](https://rustup.rs)
+  - other distros: the same three, then [rustup](https://rustup.rs)
 - Access to `/dev/input` and `/dev/uinput` for the evdev backend: add yourself to the
   `input` group (`sudo usermod -aG input $USER`), then **log out and back in** — without
   it the daemon falls back to the portal/X11 backend.
@@ -129,7 +131,7 @@ anything else.
 ### Build and run
 
 ```bash
-git clone https://github.com/mgth/LittleBigMouse.git
+git clone --branch v6 https://github.com/mgth/LittleBigMouse.git
 cd LittleBigMouse
 ./run-lbm.sh
 ```
@@ -138,7 +140,9 @@ cd LittleBigMouse
 running Little Big Mouse and launches the window, `lbm-app`, from `rust/target/release`.
 The window starts the agent beside it (`lbm-agent`), which starts the hook daemon
 (`lbm-hook`). The window's output lands in `/tmp/lbm-app.log`; the agent keeps its own
-log. `./run-lbm.sh --no-launch` only builds, `-c Debug` uses the debug profile.
+log. `./run-lbm.sh --no-launch` only builds, `-c Debug` uses the debug profile, and
+`./run-lbm.sh --stop` stops the window, the agent and the hook. The `v6` branch is the
+one with the Rust window; the default branch still builds the 5.x application.
 
 ### Tests
 

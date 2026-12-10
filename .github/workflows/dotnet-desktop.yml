@@ -75,6 +75,13 @@ jobs:
       run: |
         if ("${{ github.ref }}" -like "refs/tags/v*") {
           $v = "${{ github.ref_name }}" -replace '^v',''
+          # This workflow releases the 5.x line and nothing else. Its releases are named
+          # so that every installed version reads them as an update ("5.7.0"); a 6.x
+          # named that way would be handed to all of them as an ordinary update, which
+          # docs/release-naming.md exists to prevent (6.x is tagged lbm-*, from its own
+          # branch's workflow).
+          $major = ($v -split '[.+-]')[0]
+          if ($major -ne '5') { throw "Tag '${{ github.ref_name }}' is not a 5.x release: see docs/release-naming.md" }
         } else {
           $v = ""
         }

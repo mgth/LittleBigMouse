@@ -26,6 +26,19 @@
             <Label Content="{Binding NewVersion}"/>
         </StackPanel>
 
+        <!-- A later major is announced here and never offered by the Update button:
+             moving to it is the user's choice, made on its release page. -->
+        <Border DockPanel.Dock="Top" IsVisible="{Binding NextMajorFound}"
+                Margin="0,8,0,8" Padding="8" CornerRadius="4" BorderThickness="1"
+                BorderBrush="{DynamicResource SystemAccentColor}">
+            <StackPanel Spacing="6">
+                <TextBlock Text="{Binding NextMajorText}" TextWrapping="Wrap"/>
+                <Button Padding="5" HorizontalAlignment="Left"
+                        Command="{Binding OpenNextMajorCommand}"
+                        Content="{loc:Tr Updater.NextMajor.Open}"/>
+            </StackPanel>
+        </Border>
+
         <!-- Buttons and progress stay pinned at the bottom, always visible. -->
         <Grid Height="40" DockPanel.Dock="Bottom" VerticalAlignment="Bottom" ColumnDefinitions="*,Auto">
             <Button Background="Transparent" BorderThickness="0" Padding="5"

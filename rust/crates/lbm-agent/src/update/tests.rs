@@ -17,14 +17,33 @@ fn entry(name: &str, tag: &str, prerelease: bool) -> Value {
         "prerelease": prerelease,
         "html_url": format!("https://github.com/mgth/LittleBigMouse/releases/tag/{tag}"),
         "assets": [{
-            "name": format!("LittleBigMouse_{}.exe", tag.trim_start_matches('v')),
+            "name": format!("LittleBigMouse_{}.exe", bare(tag)),
             "size": 12_345_678,
             "browser_download_url": format!(
                 "https://github.com/mgth/LittleBigMouse/releases/download/{tag}/LittleBigMouse_{}.exe",
-                tag.trim_start_matches('v')
+                bare(tag)
             ),
         }],
     })
+}
+
+/// The number a tag carries: "v5.6.0" and "lbm-6.0.0" alike.
+fn bare(tag: &str) -> &str {
+    tag.trim_start_matches("lbm-").trim_start_matches('v')
+}
+
+/// A release of the 5.x line, named as every installed version reads it.
+fn five(version: &str) -> Value {
+    entry(version, &format!("v{version}"), false)
+}
+
+/// A release from 6.0 on, named as docs/release-naming.md has it.
+fn later(version: &str) -> Value {
+    entry(
+        &format!("LittleBigMouse {version}"),
+        &format!("lbm-{version}"),
+        version.contains('-'),
+    )
 }
 
 #[test]
@@ -38,9 +57,89 @@ fn the_versions_the_releases_have_been_named_with_are_read() {
     );
     assert_eq!(parse_version(" 6.0.0-beta.1 "), Some(v("6.0.0-beta.1")));
     assert_eq!(parse_version("V6.1"), Some(v("6.1.0")));
-    assert_eq!(parse_version("Little Big Mouse 5.3.0-beta.1"), None);
+    assert_eq!(
+        parse_version("Little Big Mouse 5.3.0-beta.1"),
+        Some(v("5.3.0-beta.1"))
+    );
+    assert_eq!(parse_version("The first beta of 5.3"), None);
     assert_eq!(parse_version(""), None);
     assert_eq!(parse_version("1.2.3.4.5"), None);
+}
+
+#[test]
+fn the_naming_from_6_on_is_read() {
+    assert_eq!(parse_version("lbm-6.0.0"), Some(v("6.0.0")));
+    assert_eq!(parse_version("LBM-6.1.2"), Some(v("6.1.2")));
+    assert_eq!(parse_version("lbm-6.0.0-beta.1"), Some(v("6.0.0-beta.1")));
+    assert_eq!(parse_version("LittleBigMouse 6.0.0"), Some(v("6.0.0")));
+    assert_eq!(parse_version("  littlebigmouse v6.0.0 "), Some(v("6.0.0")));
+    assert_eq!(parse_version("lbm-"), None);
+    assert_eq!(parse_version("LittleBigMouse"), None);
+
+    let release = newest(&json!([later("6.0.1"), five("5.7.1")]), false).unwrap();
+    assert_eq!(release.version, v("6.0.1"));
+    assert_eq!(release.file_name, "LittleBigMouse_6.0.1.exe");
+    assert_eq!(
+        release.page,
+        "https://github.com/mgth/LittleBigMouse/releases/tag/lbm-6.0.1"
+    );
+}
+
+#[test]
+fn the_update_stays_in_this_major_and_a_later_one_is_only_named() {
+    // Both lines interleaved, and a 7.x on top: what the list looks like in time.
+    let list = json!([
+        later("7.0.0"),
+        five("5.7.2"),
+        later("6.1.0"),
+        later("6.0.1"),
+        five("5.7.1"),
+        later("6.0.0"),
+        five("5.7.0"),
+    ]);
+
+    let choice = choose(&list, false, &v("6.0.0"));
+    assert_eq!(choice.update.unwrap().version, v("6.1.0"));
+    assert_eq!(choice.next_major.unwrap().version, v("7.0.0"));
+
+    // Up to date in its major: nothing to install, and 7.x is still only named.
+    let choice = choose(&list, false, &v("6.1.0"));
+    assert_eq!(choice.update, None);
+    assert_eq!(choice.next_major.unwrap().version, v("7.0.0"));
+
+    // The last major there is: a 5.x fix published since is never an update.
+    let choice = choose(&list, false, &v("7.0.0"));
+    assert_eq!(choice, Choice::default());
+}
+
+#[test]
+fn a_beta_of_a_later_major_is_named_only_to_whoever_asked_for_betas() {
+    let list = json!([later("7.0.0-beta.1"), later("6.0.1")]);
+    assert_eq!(choose(&list, false, &v("6.0.1")), Choice::default());
+    assert_eq!(
+        choose(&list, true, &v("6.0.1")).next_major.unwrap().version,
+        v("7.0.0-beta.1")
+    );
+
+    // A beta tester of 6.0 hears of 6.0.0 with betas off, as before.
+    let list = json!([later("6.0.0"), later("6.0.0-beta.2")]);
+    let choice = choose(&list, false, &v("6.0.0-beta.2"));
+    assert_eq!(choice.update.unwrap().version, v("6.0.0"));
+}
+
+#[test]
+fn the_announced_major_is_remembered_in_a_file() {
+    let dir = std::env::temp_dir().join(format!("lbm-announced-{}", std::process::id()));
+    let file = dir.join("announced-major.txt");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(read_announced(&file), 0, "no record yet");
+    write_announced(&file, 7);
+    assert_eq!(read_announced(&file), 7);
+    std::fs::write(&file, "not a number").unwrap();
+    assert_eq!(read_announced(&file), 0, "an unreadable record");
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -63,7 +162,7 @@ fn the_newest_stable_release_wins_whatever_the_order_of_the_list() {
 #[test]
 fn betas_are_offered_only_to_whoever_asked_for_them() {
     let list = json!([
-        entry("Little Big Mouse 6.0.0-beta.2", "v6.0.0-beta.2", true),
+        entry("The second beta of 6.0", "v6.0.0-beta.2", true),
         entry("5.6.0", "v5.6.0", false),
     ]);
     assert_eq!(newest(&list, false).unwrap().version, v("5.6.0"));
@@ -133,6 +232,8 @@ struct Fake {
     installed: Arc<Mutex<Vec<Version>>>,
     install_fails: Arc<Mutex<Option<String>>>,
     opened: Arc<Mutex<Vec<String>>>,
+    /// The latest major announced, as the file would hold it.
+    announced: Arc<Mutex<u64>>,
 }
 
 impl Default for Fake {
@@ -145,6 +246,7 @@ impl Default for Fake {
             installed: Default::default(),
             install_fails: Default::default(),
             opened: Default::default(),
+            announced: Default::default(),
         }
     }
 }
@@ -189,6 +291,14 @@ impl Platform for Fake {
 
     fn open(&self, url: &str) {
         self.opened.lock().unwrap().push(url.to_owned());
+    }
+
+    fn announced_major(&self) -> u64 {
+        *self.announced.lock().unwrap()
+    }
+
+    fn remember_major(&self, major: u64) {
+        *self.announced.lock().unwrap() = major;
     }
 }
 
@@ -251,7 +361,7 @@ impl Harness {
 
 #[tokio::test(start_paused = true)]
 async fn the_automatic_check_runs_a_minute_in_then_daily_and_tells_once() {
-    let mut h = Harness::start("5.6.0", json!([entry("6.0.0", "v6.0.0", false)])).await;
+    let mut h = Harness::start("6.0.0", json!([later("6.0.1")])).await;
     h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
     h.settle().await;
     assert_eq!(h.fetched(), 0, "not before the first minute");
@@ -260,7 +370,7 @@ async fn the_automatic_check_runs_a_minute_in_then_daily_and_tells_once() {
     h.settle().await;
     assert_eq!(h.fetched(), 1);
     let notice = h.notices.try_recv().expect("a newer version is told");
-    assert_eq!(notice.title, "Little Big Mouse 6.0.0 is available");
+    assert_eq!(notice.title, "Little Big Mouse 6.0.1 is available");
     assert_eq!(notice.click, Some(Command::Install));
 
     tokio::time::advance(DAY / 2).await;
@@ -276,18 +386,18 @@ async fn the_automatic_check_runs_a_minute_in_then_daily_and_tells_once() {
     );
 
     // A newer one is.
-    *h.fake.releases.lock().unwrap() = Ok(json!([entry("6.0.1", "v6.0.1", false)]));
+    *h.fake.releases.lock().unwrap() = Ok(json!([later("6.0.2")]));
     tokio::time::advance(DAY).await;
     h.settle().await;
     assert_eq!(
         h.notices.try_recv().unwrap().title,
-        "Little Big Mouse 6.0.1 is available"
+        "Little Big Mouse 6.0.2 is available"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn no_automatic_check_is_made_when_the_option_is_off() {
-    let h = Harness::start("5.6.0", json!([entry("6.0.0", "v6.0.0", false)])).await;
+    let h = Harness::start("6.0.0", json!([later("6.0.1")])).await;
     h.state(json!({ "Engine": "Running", "AutoUpdate": false }));
     for _ in 0..3 {
         tokio::time::advance(DAY).await;
@@ -298,7 +408,7 @@ async fn no_automatic_check_is_made_when_the_option_is_off() {
 
 #[tokio::test(start_paused = true)]
 async fn no_automatic_check_is_made_without_a_tray_icon_to_tell() {
-    let h = Harness::start("5.6.0", json!([entry("6.0.0", "v6.0.0", false)])).await;
+    let h = Harness::start("6.0.0", json!([later("6.0.1")])).await;
     h.state(json!({ "AutoUpdate": true, "HideTrayIcon": true }));
     tokio::time::advance(FIRST_CHECK).await;
     h.settle().await;
@@ -316,7 +426,7 @@ async fn no_automatic_check_is_made_without_a_tray_icon_to_tell() {
 
 #[tokio::test(start_paused = true)]
 async fn the_first_check_waits_for_the_options() {
-    let mut h = Harness::start("5.6.0", json!([entry("6.0.0", "v6.0.0", false)])).await;
+    let mut h = Harness::start("6.0.0", json!([later("6.0.1")])).await;
     // An agent with no layout yet says nothing of the options.
     h.state(json!({ "Engine": "Dead" }));
     tokio::time::advance(FIRST_CHECK).await;
@@ -374,7 +484,7 @@ async fn the_beta_option_reaches_the_check() {
 
 #[tokio::test(start_paused = true)]
 async fn a_click_installs_what_was_found_and_a_refused_installer_offers_the_page() {
-    let mut h = Harness::start("5.6.0", json!([entry("6.0.0", "v6.0.0", false)])).await;
+    let mut h = Harness::start("6.0.0", json!([later("6.0.1")])).await;
     h.state(json!({ "AutoUpdate": false }));
     // Nothing found yet: nothing to install.
     h.commands.send(Command::Install).unwrap();
@@ -388,7 +498,7 @@ async fn a_click_installs_what_was_found_and_a_refused_installer_offers_the_page
         Some("The installer is not signed by SignPath Foundation".to_owned());
     h.commands.send(Command::Install).unwrap();
     h.settle().await;
-    assert_eq!(*h.fake.installed.lock().unwrap(), [v("6.0.0")]);
+    assert_eq!(*h.fake.installed.lock().unwrap(), [v("6.0.1")]);
     let notice = h.notices.try_recv().unwrap();
     assert!(notice.warning);
     assert_eq!(
@@ -401,8 +511,94 @@ async fn a_click_installs_what_was_found_and_a_refused_installer_offers_the_page
     h.settle().await;
     assert_eq!(
         *h.fake.opened.lock().unwrap(),
-        ["https://github.com/mgth/LittleBigMouse/releases/tag/v6.0.0"]
+        ["https://github.com/mgth/LittleBigMouse/releases/tag/lbm-6.0.1"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_major_is_announced_once_ever_and_never_installed() {
+    let mut h = Harness::start("6.1.0", json!([later("7.0.0"), later("6.1.0")])).await;
+    h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
+    h.settle().await;
+    tokio::time::advance(FIRST_CHECK).await;
+    h.settle().await;
+
+    let notice = h.notices.try_recv().expect("the later major is announced");
+    assert_eq!(notice.title, "Little Big Mouse 7.0.0 exists");
+    assert_eq!(notice.click, Some(Command::OpenNextMajor));
+    assert_eq!(*h.fake.announced.lock().unwrap(), 7, "and remembered");
+
+    // A click reads about it. Nothing installs it, not even the command that installs.
+    h.commands.send(Command::OpenNextMajor).unwrap();
+    h.commands.send(Command::Install).unwrap();
+    h.settle().await;
+    assert_eq!(
+        *h.fake.opened.lock().unwrap(),
+        ["https://github.com/mgth/LittleBigMouse/releases/tag/lbm-7.0.0"]
+    );
+    assert!(h.fake.installed.lock().unwrap().is_empty());
+
+    // Not the next day, nor for a later 7.x.
+    *h.fake.releases.lock().unwrap() = Ok(json!([later("7.0.1"), later("6.1.0")]));
+    tokio::time::advance(DAY).await;
+    h.settle().await;
+    assert_eq!(h.fetched(), 2);
+    assert!(h.notices.try_recv().is_err(), "a major is announced once");
+
+    // An 8.x is another major.
+    *h.fake.releases.lock().unwrap() = Ok(json!([later("8.0.0"), later("6.1.0")]));
+    tokio::time::advance(DAY).await;
+    h.settle().await;
+    assert_eq!(
+        h.notices.try_recv().unwrap().title,
+        "Little Big Mouse 8.0.0 exists"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_major_announced_in_an_earlier_run_is_not_announced_again() {
+    let mut h = Harness::start("6.1.0", json!([later("7.0.0"), later("6.1.0")])).await;
+    *h.fake.announced.lock().unwrap() = 7;
+    h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
+    h.settle().await;
+    tokio::time::advance(FIRST_CHECK).await;
+    h.settle().await;
+    assert_eq!(h.fetched(), 1);
+    assert!(h.notices.try_recv().is_err());
+
+    // Asked, the user is told all the same, with the page a click away.
+    h.commands.send(Command::Check).unwrap();
+    h.settle().await;
+    let notice = h.notices.try_recv().unwrap();
+    assert_eq!(notice.title, "Little Big Mouse is up to date");
+    assert_eq!(
+        notice.text,
+        "Version 6.1.0. 7.0.0 is a new major version: click to read about it."
+    );
+    assert_eq!(notice.click, Some(Command::OpenNextMajor));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_in_this_major_is_told_before_a_later_major() {
+    let mut h = Harness::start("6.0.0", json!([later("7.0.0"), later("6.0.1")])).await;
+    h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
+    h.settle().await;
+    tokio::time::advance(FIRST_CHECK).await;
+    h.settle().await;
+
+    let notice = h.notices.try_recv().unwrap();
+    assert_eq!(notice.title, "Little Big Mouse 6.0.1 is available");
+    assert_eq!(notice.click, Some(Command::Install));
+    assert!(h.notices.try_recv().is_err(), "one notice at a time");
+    assert_eq!(
+        *h.fake.announced.lock().unwrap(),
+        0,
+        "7.x is still to announce, once 6.0.1 is installed"
+    );
+
+    h.commands.send(Command::Install).unwrap();
+    h.settle().await;
+    assert_eq!(*h.fake.installed.lock().unwrap(), [v("6.0.1")]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -471,7 +667,7 @@ async fn a_stable_release_behind_a_page_of_betas_is_found() {
             )
         })
         .collect();
-    let mut h = Harness::start("5.6.0", json!(betas)).await;
+    let mut h = Harness::start("6.0.0-beta.3", json!(betas)).await;
     *h.fake.more.lock().unwrap() = vec![Ok(json!([
         entry("6.0.0", "v6.0.0", false),
         entry("5.6.0", "v5.6.0", false)

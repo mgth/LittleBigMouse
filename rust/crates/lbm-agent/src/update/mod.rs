@@ -13,10 +13,16 @@
 //! **What is asked.** `GET` [`FIRST_PAGE`], the public GitHub Releases API, with a
 //! `LittleBigMouse` user agent (PRIVACY.md), a hundred releases a page and every page
 //! GitHub links as `next` ([`releases`]): a stable release behind a page of betas is
-//! still found. The newest published release wins: drafts
-//! are skipped, pre-releases are offered only under "Include beta versions", and a
-//! release needs an installer (`.exe`) asset and a version, read from its name and else
-//! from its tag, as C# did.
+//! still found. Drafts are skipped, pre-releases are offered only under "Include beta
+//! versions", and a release needs an installer (`.exe`) asset and a version, read from
+//! its name and else from its tag, as C# did.
+//!
+//! **What is offered.** The newest release of this build's own major, and nothing else
+//! ([`choose`]). A release of a later major is a different line: it is announced, once,
+//! with its page to read, and is never the update a click installs. Moving to it is the
+//! user's choice. (It is the rule 5.7 follows towards 6.x; the versions before 5.7 could
+//! not be taught it, which is why releases from 6.0 on are tagged `lbm-6.0.0` and named
+//! `LittleBigMouse 6.0.0`, a form those do not read: docs/release-naming.md.)
 //!
 //! **What is done.** The tray says a newer version exists. Clicking that notice
 //! downloads the installer, checks its Authenticode signature (valid, and signed by
@@ -26,10 +32,11 @@
 //! release page instead.
 //!
 //! The loop is [`run`], over a [`Platform`] so that it can be tested without a network
-//! or a Windows desktop; the pure decisions ([`newest`], [`parse_version`]) are tested on
-//! every platform.
+//! or a Windows desktop; the pure decisions ([`choose`], [`parse_version`]) are tested
+//! on every platform.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use semver::Version;
@@ -82,10 +89,23 @@ pub struct Release {
     pub size: u64,
 }
 
-/// "5.6.0", "v5.3.0", "5.2.3.0", "6.0.0-beta.1": a version, the fourth number of the
-/// old four-part names dropped (it was always 0, and semver has three).
+/// What a release's name or tag may put before its number (docs/release-naming.md).
+const PREFIXES: [&str; 3] = ["LittleBigMouse", "Little Big Mouse", "lbm-"];
+
+/// "5.6.0", "v5.3.0", "5.2.3.0", "6.0.0-beta.1", "lbm-6.0.0", "LittleBigMouse 6.0.0":
+/// a version, the fourth number of the old four-part names dropped (it was always 0, and
+/// semver has three).
 pub fn parse_version(text: &str) -> Option<Version> {
     let text = text.trim();
+    let text = PREFIXES
+        .iter()
+        .find_map(|prefix| {
+            let start = text.get(..prefix.len())?;
+            start
+                .eq_ignore_ascii_case(prefix)
+                .then(|| text[prefix.len()..].trim_start())
+        })
+        .unwrap_or(text);
     let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
     let (numbers, rest) = match text.find(['-', '+']) {
         Some(at) => text.split_at(at),
@@ -104,17 +124,69 @@ pub fn parse_version(text: &str) -> Option<Version> {
     Version::parse(&format!("{major}.{minor}.{patch}{rest}")).ok()
 }
 
-/// The newest release of the API's list that may be offered, betas only when
-/// `include_beta`.
-pub fn newest(releases: &Value, include_beta: bool) -> Option<Release> {
+/// The releases of the API's list that may be acted on, betas only when `include_beta`.
+fn listed(releases: &Value, include_beta: bool) -> impl Iterator<Item = Release> + '_ {
     releases
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|r| r["draft"] != true)
-        .filter(|r| include_beta || r["prerelease"] != true)
+        .filter(move |r| include_beta || r["prerelease"] != true)
         .filter_map(release)
-        .filter(|r| include_beta || r.version.pre.is_empty())
-        .max_by(|a, b| a.version.cmp(&b.version))
+        .filter(move |r| include_beta || r.version.pre.is_empty())
+}
+
+/// The newest release of the API's list, whatever its major, betas only when
+/// `include_beta`. What is listed, not what is offered: that is [`choose`].
+pub fn newest(releases: &Value, include_beta: bool) -> Option<Release> {
+    listed(releases, include_beta).max_by(|a, b| a.version.cmp(&b.version))
+}
+
+/// What the list holds for one installed version.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    /// The newest release of the installed version's own major, if it is newer: the
+    /// update, the only thing a click installs.
+    pub update: Option<Release>,
+    /// The newest release of a later major: announced, never installed as an update.
+    pub next_major: Option<Release>,
+}
+
+/// What `current` may do with the API's list, betas only when `include_beta`.
+pub fn choose(releases: &Value, include_beta: bool, current: &Version) -> Choice {
+    let newest_of = |wanted: &dyn Fn(&Release) -> bool| {
+        listed(releases, include_beta)
+            .filter(|r| wanted(r))
+            .max_by(|a, b| a.version.cmp(&b.version))
+    };
+    Choice {
+        update: newest_of(&|r| r.version.major == current.major && r.version > *current),
+        next_major: newest_of(&|r| r.version.major > current.major),
+    }
+}
+
+/// The file the latest announced major is remembered in, in the data directory.
+pub fn announced_file() -> PathBuf {
+    lbm_store::lbm_paths::data_dir().join("announced-major.txt")
+}
+
+/// The latest major whose existence was announced unasked; 0 when none was, or when
+/// the record cannot be read (which costs one more announcement, nothing else).
+pub fn read_announced(file: &Path) -> u64 {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Remembers `major` as announced.
+pub fn write_announced(file: &Path, major: u64) {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(error) = std::fs::write(file, major.to_string()) {
+        eprintln!("[lbm-agent] the announced major was not recorded: {error}");
+    }
 }
 
 /// One entry of the API's list, if it names a version and carries an installer.
@@ -212,6 +284,8 @@ pub enum Command {
     Install,
     /// Open the page of the release last found.
     OpenPage,
+    /// Open the page of the later major last found.
+    OpenNextMajor,
 }
 
 /// A notice for the tray to show, and what a click on it does.
@@ -234,6 +308,15 @@ pub trait Platform: Send + Sync {
     fn install(&self, release: &Release) -> impl Future<Output = Result<(), String>> + Send;
     /// Opens a page in the browser.
     fn open(&self, url: &str);
+    /// The latest major announced unasked, across runs: a file of the data directory,
+    /// the same on every platform.
+    fn announced_major(&self) -> u64 {
+        read_announced(&announced_file())
+    }
+    /// Remembers that `major` was announced.
+    fn remember_major(&self, major: u64) {
+        write_announced(&announced_file(), major);
+    }
 }
 
 /// The settings the check follows, from the agent's state.
@@ -280,6 +363,7 @@ pub async fn run(
         current,
         settings: None,
         found: None,
+        next_major: None,
         announced: None,
         notices,
     };
@@ -328,8 +412,10 @@ struct Checker<P> {
     platform: P,
     current: Version,
     settings: Option<Settings>,
-    /// The newer release the last check found.
+    /// The newer release of this major the last check found.
     found: Option<Release>,
+    /// The release of a later major the last check found.
+    next_major: Option<Release>,
     /// The version an automatic check last told about: told once, not every day.
     announced: Option<Version>,
     notices: UnboundedSender<Notice>,
@@ -361,6 +447,11 @@ impl<P: Platform> Checker<P> {
                     self.platform.open(&release.page);
                 }
             }
+            Command::OpenNextMajor => {
+                if let Some(release) = &self.next_major {
+                    self.platform.open(&release.page);
+                }
+            }
         }
     }
 
@@ -382,21 +473,15 @@ impl<P: Platform> Checker<P> {
                 return;
             }
         };
-        self.found = newest(&releases, beta).filter(|r| r.version > self.current);
+        let choice = choose(&releases, beta, &self.current);
+        self.found = choice.update;
+        self.next_major = choice.next_major;
         let Some(release) = self.found.clone() else {
-            eprintln!("[lbm-agent] update check: {} is the newest", self.current);
-            if manual {
-                self.tell(Notice {
-                    title: "Little Big Mouse is up to date".to_owned(),
-                    text: format!(
-                        "Version {}{}",
-                        self.current,
-                        if beta { ", betas included" } else { "" }
-                    ),
-                    warning: false,
-                    click: None,
-                });
-            }
+            eprintln!(
+                "[lbm-agent] update check: {} is the newest of its major",
+                self.current
+            );
+            self.up_to_date(manual, beta);
             return;
         };
         eprintln!("[lbm-agent] update check: {} is available", release.version);
@@ -410,6 +495,56 @@ impl<P: Platform> Checker<P> {
             warning: false,
             click: Some(Command::Install),
         });
+    }
+
+    /// Nothing to update to. Asked, the user is told so, and of a later major if
+    /// there is one; unasked, a later major is announced the first time it is seen,
+    /// and never again ([`Platform::announced_major`]).
+    fn up_to_date(&mut self, manual: bool, beta: bool) {
+        let version = format!(
+            "Version {}{}",
+            self.current,
+            if beta { ", betas included" } else { "" }
+        );
+        let Some(next) = self.next_major.clone() else {
+            if manual {
+                self.tell(Notice {
+                    title: "Little Big Mouse is up to date".to_owned(),
+                    text: version,
+                    warning: false,
+                    click: None,
+                });
+            }
+            return;
+        };
+        eprintln!(
+            "[lbm-agent] update check: {} exists, a later major",
+            next.version
+        );
+        let known = self.platform.announced_major();
+        if next.version.major > known {
+            self.platform.remember_major(next.version.major);
+        }
+        if manual {
+            self.tell(Notice {
+                title: "Little Big Mouse is up to date".to_owned(),
+                text: format!(
+                    "{version}. {} is a new major version: click to read about it.",
+                    next.version
+                ),
+                warning: false,
+                click: Some(Command::OpenNextMajor),
+            });
+        } else if next.version.major > known {
+            self.tell(Notice {
+                title: format!("Little Big Mouse {} exists", next.version),
+                text:
+                    "A new major version. It is not installed as an update: click to read about it."
+                        .to_owned(),
+                warning: false,
+                click: Some(Command::OpenNextMajor),
+            });
+        }
     }
 
     fn tell(&self, notice: Notice) {

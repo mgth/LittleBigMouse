@@ -19,7 +19,10 @@ name: Build
 on:
   push:
     branches: [ "master", "v6" ]
-    tags: [ "v*" ]
+    # 6.x and later are tagged lbm-6.0.0, never v6.0.0: the 5.x already installed read
+    # a "v6.0.0" tag as a version and would offer it as an ordinary update
+    # (docs/release-naming.md). The 5.x line keeps its v* tags, on its own branch.
+    tags: [ "lbm-*" ]
   pull_request:
     branches: [ "master", "v6" ]
   workflow_dispatch:
@@ -102,13 +105,33 @@ jobs:
     - name: Derive version from tag
       id: ver
       run: |
-        if ("${{ github.ref }}" -like "refs/tags/v*") {
-          $v = "${{ github.ref_name }}" -replace '^v',''
+        if ("${{ github.ref }}" -like "refs/tags/lbm-*") {
+          $tag = "${{ github.ref_name }}"
+          $v = $tag -replace '^lbm-',''
+          $name = "LittleBigMouse $v"
+          # This workflow releases 6.x and later, under a tag and a name that no
+          # installed 4.x-5.6 reads as a version. Those versions offer whatever they
+          # read, whatever its major: 6.x must reach a 5.x user by choice only
+          # (docs/release-naming.md). Checked with the parser they use, as they use it:
+          # the name as it is (up to 5.3.0), the name or the tag less a leading "v"
+          # (5.4.0 to 5.6.0).
+          $major = 0
+          if (-not [int]::TryParse(($v -split '[.+-]')[0], [ref]$major) -or $major -lt 6) {
+            throw "Tag '$tag' is not a 6.x or later release: see docs/release-naming.md"
+          }
+          foreach ($text in @($name, $tag)) {
+            $read = $null
+            if ([Version]::TryParse(($text.Trim() -replace '^[vV]',''), [ref]$read)) {
+              throw "'$text' reads as version $read to the installed 5.x: see docs/release-naming.md"
+            }
+          }
         } else {
           $v = ""
+          $name = ""
         }
         "version=$v" >> $env:GITHUB_OUTPUT
-        Write-Host "Release version: '$v'"
+        "name=$name" >> $env:GITHUB_OUTPUT
+        Write-Host "Release version: '$v', named '$name'"
 
     # Before anything is built for shipping: a red suite should cost seconds, not
     # a full installer run.
@@ -248,11 +271,11 @@ jobs:
       with:
         name: LittleBigMouse-installer
         path: LittleBigMouse.Setup\LittleBigMouse_*.exe
-        retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 14 }}
+        retention-days: ${{ startsWith(github.ref, 'refs/tags/lbm-') && 90 || 14 }}
 
     # Signing input for the release job below: the same folder as the portable.
     - name: Upload application for release signing
-      if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
+      if: startsWith(github.ref, 'refs/tags/lbm-') && vars.SIGNPATH_PROJECT_SLUG != ''
       uses: actions/upload-artifact@v4
       with:
         name: LittleBigMouse-unsigned-win-x64
@@ -264,14 +287,15 @@ jobs:
     # Once the variables are set the signed release job below owns the draft, and
     # this step stands down so a tag can never produce two drafts.
     - name: Create draft release
-      if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG == ''
+      if: startsWith(github.ref, 'refs/tags/lbm-') && vars.SIGNPATH_PROJECT_SLUG == ''
       uses: softprops/action-gh-release@v2
       with:
         draft: true
-        # Name the release with the bare numeric version (not the "v5.3.0" tag): the
-        # updater of the C# application (5.x, still installed out there) parses the release name as a Version, and a "v" prefix or a
-        # word breaks it (shows "online version 0.0" and blocks the upgrade).
-        name: ${{ steps.ver.outputs.version }}
+        # "LittleBigMouse 6.0.0", not the bare "6.0.0" a 5.x release is named: the
+        # updater of the C# application (5.x, still installed out there) parses the
+        # release name as a Version and would offer 6.x as an ordinary update. A word
+        # in front stops it (docs/release-naming.md). Do not rename the draft.
+        name: ${{ steps.ver.outputs.name }}
         files: LittleBigMouse.Setup\LittleBigMouse_*.exe
         generate_release_notes: true
         # Default sponsor footer for the draft (shows above the generated notes;
@@ -288,7 +312,7 @@ jobs:
   # unsigned, and those are what Windows checks once they are on disk.
   release:
     name: Sign and draft release
-    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
+    if: startsWith(github.ref, 'refs/tags/lbm-') && vars.SIGNPATH_PROJECT_SLUG != ''
     needs: build
     runs-on: windows-latest
     permissions:
@@ -306,8 +330,10 @@ jobs:
     - name: Derive version from tag
       id: ver
       run: |
-        $v = "${{ github.ref_name }}" -replace '^v',''
+        # The build job has already refused a tag or a name the installed 5.x would read.
+        $v = "${{ github.ref_name }}" -replace '^lbm-',''
         "version=$v" >> $env:GITHUB_OUTPUT
+        "name=LittleBigMouse $v" >> $env:GITHUB_OUTPUT
 
     - name: Download unsigned application
       uses: actions/download-artifact@v4
@@ -409,11 +435,10 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         draft: true
-        # Bare numeric version, as in the unsigned path above.
-        name: ${{ steps.ver.outputs.version }}
-        # The installer and nothing else: the 5.x updater downloads assets[0],
-        # so any extra asset sorting ahead of it (an SBOM, a checksum file) would
-        # be handed to every existing user as if it were the setup .exe.
+        # Named as in the unsigned path above, for the same reason.
+        name: ${{ steps.ver.outputs.name }}
+        # The installer and nothing else: what the 6.x updater downloads is the
+        # first .exe a release carries.
         files: artifacts\release\LittleBigMouse_*.exe
         generate_release_notes: true
         body: |

@@ -12,7 +12,7 @@ This file doubles as the project's code signing policy, which the SignPath Found
 | --- | --- | --- |
 | Author | anyone | Open a pull request. Authors cannot merge their own work or trigger a signature. |
 | Reviewer | [@mgth](https://github.com/mgth) | Approve and merge pull requests into `master`. |
-| Approver | [@mgth](https://github.com/mgth) | Push a `v*` tag and approve the signing request in SignPath. |
+| Approver | [@mgth](https://github.com/mgth) | Push an `lbm-*` tag (see [docs/release-naming.md](docs/release-naming.md)) and approve the signing request in SignPath. |
 
 Multi-factor authentication is required on the GitHub and SignPath accounts of everyone holding a Reviewer or Approver role.
 
@@ -49,7 +49,7 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
    - `SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG`
    - `SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG`
 
-`SIGNPATH_PROJECT_SLUG` is the switch. While it is unset, a `v*` tag drafts the unsigned installer exactly as it did before; once it is set, the signed release job takes over and the unsigned path stands down. Nothing has to be merged or reverted on the day the SignPath application is approved.
+`SIGNPATH_PROJECT_SLUG` is the switch. While it is unset, an `lbm-*` tag drafts the unsigned installer exactly as it did before; once it is set, the signed release job takes over and the unsigned path stands down. Nothing has to be merged or reverted on the day the SignPath application is approved.
 
 ## What the tag build does
 

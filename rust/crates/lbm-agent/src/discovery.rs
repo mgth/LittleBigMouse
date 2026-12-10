@@ -88,7 +88,16 @@ impl Discovery {
                         false => Vec::new(),
                         true => match lbm_display::windows::discover() {
                             Ok(tree) => panels_by_output(tree.layout_input().iter().map(|m| {
-                                (m.id.clone(), m.edid.as_ref().and_then(|e| e.panel_key()))
+                                (
+                                    m.id.clone(),
+                                    m.edid.as_ref().and_then(|e| {
+                                        panel_line(
+                                            e.panel_key(),
+                                            e.manufacturer_code.as_deref(),
+                                            e.product_code.as_deref(),
+                                        )
+                                    }),
+                                )
                             })),
                             // Unknown, as the signature of a backend that does not answer.
                             Err(_) => vec![UNANSWERED.to_owned()],
@@ -96,20 +105,26 @@ impl Discovery {
                     },
                 )
             }
-            _ => match self.reported() {
-                Some(outputs) => {
+            _ => match self.report() {
+                (backend, Some(outputs)) => {
                     let panels = match with_panels {
                         false => Vec::new(),
                         true => panels_by_output(outputs.iter().map(|o| {
                             (
                                 o.connector_name.clone(),
-                                o.edid.as_ref().and_then(|e| e.panel_key()),
+                                o.edid.as_ref().and_then(|e| {
+                                    panel_line(
+                                        e.panel_key(),
+                                        e.manufacturer_code.as_deref(),
+                                        e.product_code.as_deref(),
+                                    )
+                                }),
                             )
                         })),
                     };
-                    (display_signature(&outputs), panels)
+                    (signature_through(backend, &outputs), panels)
                 }
-                None => (UNANSWERED.to_owned(), Vec::new()),
+                (_, None) => (UNANSWERED.to_owned(), Vec::new()),
             },
         }
     }
@@ -222,8 +237,36 @@ impl Discovery {
     }
 }
 
-/// `output=key` for each output whose panel has a key, in output order
-/// ([`Discovery::signature_and_panels`]).
+/// The signature of `outputs` reported through `backend`: the backend whose names the
+/// outputs are says itself. Another answering is a change of the displays, though it
+/// reports the same connectors at the same geometry — the layout is the one's that
+/// answered when it was made, and a topology change refuses until it is made again
+/// (#849 review: the same signature skipped that rebuild).
+fn signature_through(backend: Option<Backend>, outputs: &[LinuxMonitor]) -> String {
+    let signature = display_signature(outputs);
+    match backend {
+        Some(backend) => format!("{}:{signature}", backend.name()),
+        None => signature,
+    }
+}
+
+/// What says which panel an output shows: its key, or, for a panel whose EDID has no
+/// serial, its manufacturer and product code (`~` marks it) — two serial-less models
+/// have no key, and one replaced by the other on an output is a change of the displays
+/// all the same (#849 review). `None` for a panel that says neither.
+fn panel_line(
+    key: Option<String>,
+    manufacturer: Option<&str>,
+    product: Option<&str>,
+) -> Option<String> {
+    key.or_else(|| {
+        let manufacturer = manufacturer.filter(|m| !m.is_empty())?;
+        Some(format!("{manufacturer}{}~", product.unwrap_or("")))
+    })
+}
+
+/// `output=panel` for each output whose panel says what it is ([`panel_line`]), in
+/// output order ([`Discovery::signature_and_panels`]).
 fn panels_by_output(outputs: impl Iterator<Item = (String, Option<String>)>) -> Vec<String> {
     let mut lines: Vec<String> = outputs
         .filter_map(|(output, key)| Some(format!("{output}={}", key?)))
@@ -264,6 +307,32 @@ mod tests {
         );
         assert_eq!(before, ["DP-1=A", "HDMI-1=B"]);
         assert_ne!(before, after);
+
+        // Two models with no serial have no key: each is known by its model, and one
+        // replaced by the other is a change (#849 review).
+        let line = |product| panel_line(None, Some("DEL"), Some(product));
+        assert_eq!(line("4099").as_deref(), Some("DEL4099~"));
+        assert_ne!(line("4099"), line("40A0"));
+        assert_eq!(
+            panel_line(Some("DEL4099_X".into()), Some("DEL"), Some("4099")).as_deref(),
+            Some("DEL4099_X")
+        );
+        assert_eq!(panel_line(None, None, Some("4099")), None);
+    }
+
+    /// The same connectors at the same geometry, through another backend: another
+    /// signature (#849 review).
+    #[test]
+    fn the_backend_reporting_the_outputs_is_part_of_the_signature() {
+        let outputs = [LinuxMonitor::fallback()];
+        assert_ne!(
+            signature_through(Some(Backend::KScreen), &outputs),
+            signature_through(Some(Backend::XRandR), &outputs)
+        );
+        assert_eq!(
+            signature_through(Some(Backend::KScreen), &outputs),
+            signature_through(Some(Backend::KScreen), &outputs)
+        );
     }
 
     #[test]

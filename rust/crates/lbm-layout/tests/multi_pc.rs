@@ -8,7 +8,7 @@ use common::design_options;
 use lbm_layout::geo::Rect;
 use lbm_layout::linux::{add_monitor, LinuxEdid, LinuxMonitor};
 use lbm_layout::model::{panel_key, Layout, HOST_GAP_PX};
-use lbm_layout::remote::{merge_remote, remote_source_id, RemoteMonitor};
+use lbm_layout::remote::{merge_remote, merge_remotes, remote_source_id, RemoteMonitor};
 use lbm_layout::zoning::{compute_zones, ZonesLayout};
 
 const LAPTOP: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -1912,6 +1912,56 @@ fn twins_merged_after_another_machine_leave_no_half_behind() {
         ids.push(layout.id.clone());
     }
     assert_eq!(ids[0], ids[1]);
+}
+
+/// A panel kept apart, shown by one machine, and two twins of its key on another: the
+/// choice names no one panel, and the layout is the one made without it, whichever
+/// machine is merged first. Weighed per machine, the one merged before the twins' kept
+/// its display apart: one order changed a monitor's id, the other made four monitors
+/// (#849 review).
+#[test]
+fn twins_on_one_machine_undo_the_choice_for_every_machine_whatever_the_order() {
+    let alone = [remote("L", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080)];
+    let twins = [
+        remote("A", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080),
+        remote("B", "HDMI-2", Some("DEL4065_ABC123"), 1920, 1920, 1080),
+    ];
+    let build = |kept_apart: bool, twins_first: bool| {
+        let mut layout = local();
+        if kept_apart {
+            layout.set_keep_inputs_separate(shared_id(), true);
+        }
+        let mut machines = [(LAPTOP, LAPTOP, &alone[..]), (DESKTOP, DESKTOP, &twins[..])];
+        if twins_first {
+            machines.reverse();
+        }
+        merge_remotes(&mut layout, &machines);
+        layout.id = layout.compute_id();
+        let mut monitors: Vec<(String, Vec<String>, String)> = layout
+            .monitors()
+            .iter()
+            .map(|m| {
+                let mut sources = m.sources.clone();
+                sources.sort();
+                (m.id.clone(), sources, m.model.clone())
+            })
+            .collect();
+        monitors.sort();
+        (layout.id.clone(), monitors)
+    };
+    let without = build(false, false);
+    assert_eq!(
+        build(false, true),
+        without,
+        "without the choice, the order is no matter"
+    );
+    for twins_first in [false, true] {
+        assert_eq!(
+            build(true, twins_first),
+            without,
+            "twins_first: {twins_first}"
+        );
+    }
 }
 
 /// An input seen with the panel's, on one monitor two machines showed (the laptop on

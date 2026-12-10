@@ -294,6 +294,16 @@ fn run(options: Options) -> ExitCode {
         let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(target_os = "linux")]
         tokio::spawn(lbm_agent::watch::watch_displays(inputs.clone()));
+        // A report of the outputs that came after the read that asked for it gave up
+        // waiting (KScreen answering again, a tool slower than the read's budget): the
+        // displays are read again, as after any change (#849 review).
+        #[cfg(target_os = "linux")]
+        {
+            let changed = inputs.clone();
+            lbm_display::linux::on_report_changed(move || {
+                let _ = changed.send(lbm_agent::reconcile::Input::DisplayChanged);
+            });
+        }
         #[cfg(windows)]
         let _ = lbm_agent::winwatch::spawn(inputs.clone());
         #[cfg(target_os = "linux")]

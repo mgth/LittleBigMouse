@@ -244,11 +244,20 @@ fn sysfs_edids_follow_the_dual_gpu_rule() {
     assert_eq!(dp1.serial_number.as_deref(), Some("ABC123"));
     assert!(dp1.key.ends_with("card0-DP-1"));
 
-    assert_eq!(
-        drm::plug_signature_in(root),
-        "card0-DP-1:connected:128|card0-HDMI-A-1:connected:100|card1-DP-1:disconnected:0"
-    );
+    let plugged = drm::plug_signature_in(root);
+    let fields: Vec<Vec<&str>> = plugged.split('|').map(|c| c.split(':').collect()).collect();
+    assert_eq!(fields.len(), 3, "{plugged}");
+    assert_eq!(fields[0][..3], ["card0-DP-1", "connected", "128"]);
+    assert_eq!(fields[1][..3], ["card0-HDMI-A-1", "connected", "100"]);
+    assert_eq!(fields[2], ["card1-DP-1", "disconnected", "0"]);
     assert_eq!(drm::plug_signature_in(&root.join("missing")), "");
+
+    // A KVM switching the connector to another monitor: still connected, an EDID of the
+    // same length, and another plug (#849 review).
+    let mut other = dell_edid();
+    other[15] ^= 0x01;
+    connector(root, "card0-DP-1", "connected", &other);
+    assert_ne!(drm::plug_signature_in(root), plugged);
 }
 
 #[test]

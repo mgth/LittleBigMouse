@@ -1385,8 +1385,6 @@ impl<W: AgentWorld> Agent<W> {
     /// The same path as a local change, so that a link flapping is absorbed as a
     /// compositor's burst of notifications is.
     fn peers_changed(&mut self, state: crate::peers::PeersState) {
-        let event = api::peers_event(&state);
-        self.subscribers.retain(|s| s.send(event.clone()));
         let has_master = state.enabled
             && state.peers.iter().any(|p| {
                 p.state == PeerState::Paired
@@ -1405,6 +1403,10 @@ impl<W: AgentWorld> Agent<W> {
         // ([`OLDER_WINDOW`]).
         let now = self.snapshot();
         self.serve_older_windows(&now);
+        // Once they are given back: an older window served again by the mode turning off
+        // is told it did, or it shows the mode on (#849 review).
+        let event = api::peers_event(&state);
+        self.subscribers.retain(|s| s.send(event.clone()));
         self.linked = linked;
         if let Some(why) = moment {
             self.look_for_input_sharing(why);

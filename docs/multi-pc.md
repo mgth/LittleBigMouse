@@ -332,9 +332,13 @@ On a remote (`lbm-hook/src/remote`):
     display backend answers or the one that did fails (`linux::reported_or_fallback`,
     which the agent and the window both use, each reading through the backend that
     answers at that read, `lbm_display::linux::report_now`, never one chosen once at
-    start; a `kscreen-doctor` that did not answer is not waited for again — the reads go
-    to xrandr while it is asked again on a thread of its own, and the first read after
-    it answers is KScreen's). Its remote monitors are still placed side
+    start; the tools run on a thread of their own, never the reader's: a read waits
+    half a second at most — the window's, off its event loop, as long as the tools'
+    deadlines — then has the last report there is, and a report that came later and
+    differs from it makes the agent read the displays again
+    (`lbm_display::linux::on_report_changed`); a `kscreen-doctor` that did not answer
+    is asked after xrandr until it answers again, when that report is KScreen's). Its
+    remote monitors are still placed side
     by side, there being no local desktop to place them from, and the hook is told this
     desktop is empty (a 0 x 0 `Desktop`), not left with the last one it was told of; it
     runs a layout of the remote's zones only, which the routing puts in play once the
@@ -342,11 +346,15 @@ On a remote (`lbm-hook/src/remote`):
     shows the remote's input enters that zone from its own desktop
     (`crossing::locate`), and one with no zone of its own in play at all enters the
     nearest zone of another machine from wherever its cursor is, at the same place
-    within it (`crossing::enter_from_nowhere`): the layout puts that zone beside this
-    desktop, where the system never lets the cursor go. A topology change (`Apply`)
-    checks first that the backend answering now is the one the layout was made
-    through and that it reports every output the change names; otherwise nothing is
-    saved nor run, and the layout is made again before the user applies again. A backend that does not answer (the command fails
+    within it (`crossing::enter_from_nowhere`, which allocates nothing, the hook asking
+    at every move there): the layout puts that zone beside this desktop, where the
+    system never lets the cursor go, and the pointer is from then on in that zone, in
+    the engine's pixel space, the next move going on from there. A topology change
+    (`Apply`) checks first that the backend answering now is the one the layout was
+    made through and that it reports every output the change names, enabled; otherwise
+    nothing is saved nor run, and the layout is made again before the user applies
+    again — the backend's name is part of the display signature, so the rebuild
+    happens though the new backend reports the same connectors at the same geometry. A backend that does not answer (the command fails
     or times out) is an error, not a report of no output, and the display signature
     says so (`?unanswered`): the agent and the window add the fallback output then, and
     the change between the two is one the agent rebuilds on. A report whose outputs are
@@ -387,8 +395,11 @@ On a remote (`lbm-hook/src/remote`):
     model sharing a placeholder serial would both be split, the second one connected
     later included. A key two monitors show through one machine, or two displays of a
     batch give (twins reporting one key on both machines), applies no choice: they
-    merge as without it (`Layout::key_is_ambiguous`, and the batch's twins while it is
-    merged), the local monitor of that key taking one of them as without the choice;
+    merge as without it (`Layout::key_is_ambiguous`, and the twins of every machine in
+    play, weighed before any is attached, `remote::merge_remotes`: the agent and the
+    window merge all the machines at once, so that one machine's twins undo the choice
+    for another machine's display whichever is merged first), the local monitor of that
+    key taking one of them as without the choice;
     the remotes are merged before the halves are split and the id computed, on Windows
     as on Linux, and a half split before a later remote made its key ambiguous is the
     whole panel again (its model, its id), whatever the order the remotes are merged in. `SeparablePanels` does not say such a panel kept apart, and its choice
@@ -404,11 +415,14 @@ On a remote (`lbm-hook/src/remote`):
     builds the new one; the agent gone meanwhile, the layout is read again. A refusal is
     said beside the box. The choice changes the display signature, with remotes or
     without (a half keeps its model while the other machine is away), so the settle
-    loop rebuilds — under another layout id, a profile of its own. So does a panel kept
-    apart, or one both machines show, replaced by another on the same connector, and two
-    panels swapped between connectors (with remotes or panels kept apart, the signature
-    holds which panel each output shows, on Windows too), and a panel memory readable
-    again after a failed read. A window connected to
+    loop rebuilds — under another layout id, a profile of its own. So does any panel
+    replaced by another on the same connector, and two panels swapped between connectors
+    (the signature holds which panel each output shows, always, on Windows too: a
+    machine with no remote of its own publishes its screens to a master, which only a
+    rebuild sends again; a panel whose EDID has no serial is known there by its model),
+    and a panel memory readable again after a failed read. On Linux the plug
+    signature the watcher polls holds a hash of each connector's EDID, so a KVM
+    switching a connector to another monitor of the same EDID length is a change. A window connected to
     an agent that predates `SeparateInputs` builds a layout with other machines by other
     rules than the agent's: it says so (restart the agent), unsaved edits or not, rather
     than wait for layouts that never agree. The other way round, the window says
@@ -417,11 +431,16 @@ On a remote (`lbm-hook/src/remote`):
     again) — also one that greeted it before the mode was turned on: from then its
     requests are refused and it is sent no state. The same holds with the mode off while
     a panel is kept apart (a `~apart` half in the layout); once neither holds, its
-    subscription is given back with the state then. A window likewise says an agent
-    predating `SeparateInputs` builds otherwise when it reads a layout with a half, no
-    other machine linked. Settings changed in the window, and a draft handed to a
-    window replacing it, carry the configuration they were read from (`ConfigDir`,
-    `ExcludedFile`): sent to, or restored for, that configuration only.
+    subscription is given back with the state then, and the `Peers` event of the mode
+    turned off after it. A window likewise says an agent predating `SeparateInputs`
+    builds otherwise when it reads a layout with a half, no other machine linked —
+    until the agent's state says the displays changed, when a read says again whether a
+    half is made. Settings changed in the window, and a draft handed to a window
+    replacing it, carry the configuration they were read from (`ConfigDir`,
+    `ExcludedFile`; a draft without it, from an older window, the default one): sent
+    to, or restored for, that configuration only, once the agent connected has said
+    where it reads — a read made before, or with an agent that does not say, keeps the
+    draft for later, and settings queued then are not sent to such an agent.
 - **One profile file across a KVM switch**: a stored `ActiveSource` naming a source
   the layout does not hold now is ignored (the merge's choice stands), and a save keeps
   the stored sources of a monitor that the layout does not hold now when they remember

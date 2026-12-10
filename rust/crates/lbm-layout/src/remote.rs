@@ -140,7 +140,7 @@ impl Claim {
     /// A display alone in its batch.
     fn alone(layout: &Layout, display: &RemoteMonitor) -> Self {
         Claim {
-            apart: display_kept_apart(layout, display, std::slice::from_ref(display)),
+            apart: display_kept_apart(layout, display, std::slice::from_ref(display), &[]),
             key_unique: true,
             identity_unique: true,
             reserved: Vec::new(),
@@ -202,11 +202,16 @@ fn remembered<'l>(
 /// and no other monitor of this machine. Twins reporting one key on both machines
 /// would otherwise both split, a choice made for one of them; they merge as they do
 /// without it (#849 review).
-fn display_kept_apart(layout: &Layout, display: &RemoteMonitor, batch: &[RemoteMonitor]) -> bool {
+fn display_kept_apart(
+    layout: &Layout,
+    display: &RemoteMonitor,
+    batch: &[RemoteMonitor],
+    twins: &[String],
+) -> bool {
     let Some(key) = display.panel_key.as_deref() else {
         return false;
     };
-    if !keeps_inputs_separate(&layout.panels, Some(key)) {
+    if twins.iter().any(|t| t == key) || !keeps_inputs_separate(&layout.panels, Some(key)) {
         return false;
     }
     let in_batch = batch
@@ -242,6 +247,57 @@ pub fn merge_remote(
     machine_name: &str,
     displays: &[RemoteMonitor],
 ) {
+    merge_remote_among(layout, machine_id, machine_name, displays, &[]);
+}
+
+/// Several machines' displays merged into `layout`, as [`merge_remote`] merges each, in
+/// the order given — with the twins of all of them weighed before any is attached: a
+/// panel key two displays of one machine give (this one's or any other's) names no
+/// one panel, and a choice stored under it splits none, whichever machine is merged
+/// first. Weighed per machine, the machine merged before the twins' had its display
+/// kept apart and the one after had not, and the order decided the monitors (#849
+/// review).
+pub fn merge_remotes(layout: &mut Layout, machines: &[(&str, &str, &[RemoteMonitor])]) {
+    let mut twins: Vec<String> = Vec::new();
+    let mut note = |keys: Vec<&String>| {
+        for (i, key) in keys.iter().enumerate() {
+            if keys[i + 1..].contains(key) && !twins.contains(*key) {
+                twins.push((*key).clone());
+            }
+        }
+    };
+    for (_, _, displays) in machines {
+        note(
+            displays
+                .iter()
+                .filter_map(|d| d.panel_key.as_ref())
+                .collect(),
+        );
+    }
+    let here: Vec<String> = layout
+        .monitors()
+        .iter()
+        .filter(|m| {
+            m.sources
+                .iter()
+                .any(|s| layout.source(s).is_some_and(|s| s.source.host.is_none()))
+        })
+        .filter_map(|m| m.panel_key.clone())
+        .collect();
+    note(here.iter().collect());
+    for (machine_id, machine_name, displays) in machines {
+        merge_remote_among(layout, machine_id, machine_name, displays, &twins);
+    }
+}
+
+/// [`merge_remote`], `among` twins of other machines' too ([`merge_remotes`]).
+fn merge_remote_among(
+    layout: &mut Layout,
+    machine_id: &str,
+    machine_name: &str,
+    displays: &[RemoteMonitor],
+    among: &[String],
+) {
     // Merged before: where its displays went then is decided again, as a first merge of
     // this batch would decide it. A display taken by identity in a batch without the
     // input of exact key must give the panel back when that input comes. The sources
@@ -249,7 +305,7 @@ pub fn merge_remote(
     let detached = detach_shared(layout, machine_id);
     // The panel keys two displays of the batch give: twins, which no choice stored
     // under the key tells apart, here or there ([`Layout::keeps_inputs_separate_besides`]).
-    let mut twins: Vec<String> = Vec::new();
+    let mut twins: Vec<String> = among.to_vec();
     for (i, display) in displays.iter().enumerate() {
         if let Some(key) = display.panel_key.as_ref() {
             if displays[i + 1..]
@@ -264,7 +320,7 @@ pub fn merge_remote(
     // Decided before anything is attached, on the batch and this machine's monitors.
     let apart: Vec<bool> = displays
         .iter()
-        .map(|display| display_kept_apart(layout, display, displays))
+        .map(|display| display_kept_apart(layout, display, displays, &twins))
         .collect();
     // The exact panel keys of the whole batch first, then the rest in the remote's
     // order: two of the remote's displays may share a panel identity (two inputs of one

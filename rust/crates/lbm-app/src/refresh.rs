@@ -122,6 +122,11 @@ impl Refresh {
         (self.pending && !self.held && !dirty).then_some(self.generation)
     }
 
+    /// The read generation: another once anything invalidates the last read.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
     }

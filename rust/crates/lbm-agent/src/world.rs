@@ -365,7 +365,8 @@ fn learnt_over(stored: &mut PanelMemory, learnt: PanelMemory) {
 
 /// Whether a topology change's targets — connectors of a layout made through `built_on`
 /// — are not what `now` reports: another backend answers, or one of them is not among
-/// its outputs (a report that failed has none).
+/// its enabled outputs (a report that failed has none). An output turned off since is
+/// no target: placing it would say success and move nothing (#849 review).
 #[cfg(target_os = "linux")]
 fn targets_moved(
     built_on: Option<lbm_display::linux::Backend>,
@@ -375,9 +376,11 @@ fn targets_moved(
 ) -> bool {
     let reported = reported.unwrap_or_default();
     built_on != Some(now)
-        || wanted
-            .iter()
-            .any(|w| !reported.iter().any(|o| o.connector_name == w.connector))
+        || wanted.iter().any(|w| {
+            !reported
+                .iter()
+                .any(|o| o.connector_name == w.connector && o.enabled)
+        })
 }
 
 /// The two places the wallpaper lives.
@@ -563,12 +566,10 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
 
 impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
     /// This machine's signature, followed, while remotes are merged, by a hash of
-    /// their screens, and, with remotes or panels kept apart, by a hash of which panels
-    /// are kept apart and which panel each output of this machine shows: a remote
-    /// linking, leaving or changing its screens, or a panel split or merged again, has
-    /// to be a change here, or the settle loop would take the rebuild for one with
-    /// nothing to do. Plain when there is neither, so nothing is rebuilt on that
-    /// account.
+    /// their screens, and by a hash of which panels are kept apart and which panel each
+    /// output of this machine shows: a remote linking, leaving or changing its screens,
+    /// a panel split or merged again, or replaced on its output, has to be a change
+    /// here, or the settle loop would take the rebuild for one with nothing to do.
     fn display_signature(&mut self) -> String {
         // The panels kept apart decide which monitors the layout makes, with or
         // without a remote: a half kept apart has its own model even while the other
@@ -580,12 +581,13 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
             .filter(|(_, s)| s.keep_inputs_separate)
             .map(|(key, _)| key.clone())
             .collect();
-        // Which panel each output shows, whenever it can change what is merged — with a
-        // remote, or a panel kept apart: a panel replaced on the same output at the same
-        // geometry, or two swapped between outputs, leave the outputs as they were, and
-        // the layout made of them is another one (#849 review).
-        let with_panels = !self.remotes.is_empty() || !separate.is_empty();
-        let (mut signature, local_panels) = self.discovery.signature_and_panels(with_panels);
+        // Which panel each output shows, always: a panel replaced on the same output at
+        // the same geometry, or two swapped between outputs, leave the outputs as they
+        // were, and the layout made of them is another one — its id, with a remote or a
+        // panel kept apart its monitors, and on a machine publishing to a master what
+        // it publishes, which only a rebuild sends again (#849 review). A walk of the
+        // device tree on Windows, at the settle samples of a change only.
+        let (mut signature, local_panels) = self.discovery.signature_and_panels(true);
         if !self.remotes.is_empty() {
             let remotes = serde_json::to_string(&self.remotes).unwrap_or_default();
             signature.push_str(&format!(
@@ -593,7 +595,7 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
                 lbm_ipc::protocol::fingerprint(&remotes)
             ));
         }
-        if with_panels {
+        {
             let panels = format!("{}\n|\n{}", separate.join("\n"), local_panels.join("\n"));
             signature.push_str(&format!(
                 "|panels:{}",
@@ -1339,9 +1341,11 @@ fn merge_remotes(layout: &mut Layout, remotes: &[RemoteScreens]) {
     if remotes.is_empty() {
         return;
     }
-    for remote in remotes {
-        lbm_display::peer::merge_peer(layout, &remote.machine_id, &remote.name, &remote.displays);
-    }
+    let machines: Vec<(&str, &str, &[lbm_ipc::peer::PeerDisplay])> = remotes
+        .iter()
+        .map(|r| (r.machine_id.as_str(), r.name.as_str(), &r.displays[..]))
+        .collect();
+    lbm_display::peer::merge_peers(layout, &machines);
     layout.id = layout.compute_id();
 }
 
@@ -1546,6 +1550,17 @@ mod tests {
             None,
             Backend::KScreen,
             Some(&kde),
+            &wanted
+        ));
+        // Reported, but turned off since: no target (#849 review).
+        let off = [LinuxMonitor {
+            enabled: false,
+            ..output("KDE-panel")
+        }];
+        assert!(super::targets_moved(
+            Some(Backend::KScreen),
+            Backend::KScreen,
+            Some(&off),
             &wanted
         ));
     }

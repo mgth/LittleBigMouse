@@ -286,11 +286,13 @@ pub fn panel_memory(snapshot: &Value) -> Option<lbm_layout::model::PanelMemory> 
 }
 
 /// Merges `remotes` into a layout that holds this machine's monitors and nothing else
-/// yet (`lbm_display::peer::merge_peer`, in the order given).
+/// yet (`lbm_display::peer::merge_peers`, in the order given, as the agent does).
 pub fn merge(layout: &mut Layout, remotes: &[Remote]) {
-    for remote in remotes {
-        lbm_display::peer::merge_peer(layout, &remote.machine_id, &remote.name, &remote.displays);
-    }
+    let machines: Vec<(&str, &str, &[lbm_ipc::peer::PeerDisplay])> = remotes
+        .iter()
+        .map(|r| (r.machine_id.as_str(), r.name.as_str(), &r.displays[..]))
+        .collect();
+    lbm_display::peer::merge_peers(layout, &machines);
 }
 
 /// The layout with remotes, in the agent's order: `add_local` maps this machine's

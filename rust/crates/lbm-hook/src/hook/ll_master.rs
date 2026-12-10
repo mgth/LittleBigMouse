@@ -538,11 +538,20 @@ impl<D: Desk, L: Link> LlMaster<D, L> {
         );
         // No zone of this machine's in play: nothing to cross from, the other machine's
         // zone is entered from wherever the cursor is here.
-        let place = match place {
+        // The pointer is then in that zone, in the engine's pixel space: the next move
+        // goes on from there, not from the cursor left on this desktop (#849 review: it
+        // was brought home at once).
+        let (pos, place) = match place {
             Place::Local if !away && self.crossing.driving().is_none() => {
-                crossing::enter_from_nowhere(&engine.layout, pos, desktop).unwrap_or(place)
+                match crossing::enter_from_nowhere(&engine.layout, pos, desktop) {
+                    Some((entered, place)) => {
+                        self.pos = entered;
+                        (entered, place)
+                    }
+                    None => (pos, place),
+                }
             }
-            place => place,
+            place => (pos, place),
         };
         drop(engine);
 
@@ -941,6 +950,17 @@ mod tests {
         assert!(
             matches!(sent.first(), Some(Wire::Enter { x, y }) if (*x, *y) == at),
             "no Enter where the cursor is: {at:?} {sent:?}"
+        );
+        // The next move goes on over there: it does not bring the pointer home (#849
+        // review: Leave, then Enter again at the cursor).
+        assert_eq!(rig.nudge(7, 3), Some(Verdict::Swallow));
+        assert!(rig.master.is_remote(), "the pointer stays over there");
+        assert_eq!(
+            rig.sent(),
+            vec![Wire::Motion {
+                x: at.0 + 7,
+                y: at.1 + 3
+            }]
         );
     }
 

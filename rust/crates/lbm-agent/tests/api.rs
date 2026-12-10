@@ -2058,7 +2058,17 @@ async fn an_older_window_already_there_is_refused_once_the_multi_pc_mode_is_on()
         .ask(json!({ "Method": "SetMultiPc", "Enabled": false, "Port": 0 }))
         .await;
     assert_eq!(off["Result"]["Enabled"], false, "{off}");
-    master.frontend.state(|_| true).await;
+    // Given back the state, and told the mode is off: it showed it on (#849 review).
+    let (mut state, mut told) = (false, false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(state && told) {
+            let frame = master.frontend.receive().await;
+            state |= frame["Event"] == "State";
+            told |= frame["Event"] == "Peers" && frame["Peers"]["Enabled"] == false;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("state: {state}, mode off said: {told}"));
     let asked = master.frontend.ask(json!({ "Method": "Snapshot" })).await;
     assert!(asked["Result"]["LayoutId"].is_string(), "{asked}");
 }
@@ -4365,6 +4375,46 @@ fn a_shared_panel_replaced_on_the_same_connector_is_a_change_of_the_displays() {
     );
     after.set_remote_screens(laptop);
     assert_ne!(after.display_signature(), before);
+}
+
+/// A machine with no other machine of its own and nothing kept apart — one publishing
+/// its screens to a master — whose panel is replaced on the same connector at the same
+/// geometry, or by a model with no serial: the layout id changes, and what it publishes
+/// with it, which only the rebuild a change of signature asks for sends again (#849
+/// review).
+#[test]
+fn a_panel_replaced_with_no_remote_and_nothing_kept_apart_is_a_change_of_the_displays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(dir),
+    );
+    let before = world.display_signature();
+    let changed = |change: &dyn Fn(&mut lbm_layout::linux::LinuxEdid)| {
+        let mut replaced = desk_with_g80sd(true).to_vec();
+        change(replaced.last_mut().unwrap().edid.as_mut().unwrap());
+        let replaced: &'static [_] = Box::leak(replaced.into_boxed_slice());
+        lbm_agent::world::SystemWorld::new(
+            lbm_agent::discovery::Discovery::Given(replaced),
+            persistence(dir),
+        )
+        .display_signature()
+    };
+    let another = changed(&|edid| {
+        edid.serial_number = Some("ANOTHER0000001".to_owned());
+        edid.serial = Some("99999".to_owned());
+    });
+    assert_ne!(another, before);
+    // Two models with no serial: no key, known by their model (#849 review).
+    let serialless = |product: &'static str| {
+        changed(&move |edid| {
+            edid.serial_number = None;
+            edid.serial = None;
+            edid.product_code = Some(product.to_owned());
+        })
+    };
+    assert_ne!(serialless("4099"), serialless("40A0"));
 }
 
 /// Two panels swapped between two connectors, one of them kept apart: the panel keys

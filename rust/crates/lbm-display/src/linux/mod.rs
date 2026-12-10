@@ -80,8 +80,8 @@ impl Backend {
 }
 
 /// This machine's outputs as the first backend that answers **now** reports them, KScreen
-/// first ([`Backend::detect`]'s order), each tool run once: the backend, and its report —
-/// `None` when none answers or the one that does fails, when the outputs are not known
+/// first ([`Backend::detect`]'s order): the backend, and its report — `None` when none
+/// answers or the one that does fails, when the outputs are not known
 /// (`lbm_layout::linux::reported_or_fallback`).
 ///
 /// What the agent and the window both read the displays with, at every read: a backend
@@ -89,13 +89,39 @@ impl Backend {
 /// when another came up since, while a window opened later chose otherwise, and the two
 /// built different layouts of one desktop (#849 review).
 ///
-/// **A `kscreen-doctor` that did not answer is not waited for again** ([`Reader`]): the
-/// process-wide reader remembers it, reads through xrandr meanwhile, and asks it again
-/// on a thread of its own — the agent reads on its event loop, and five seconds at every
-/// settle sample and every peer's request held the whole agent (#849 review).
-pub fn report_now() -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
+/// **The tools are never run on the caller's thread** ([`Reader`]): the agent reads on
+/// its event loop, and a `kscreen-doctor` or an xrandr that did not answer held the whole
+/// agent for their five-second deadline at every read (#849 review). A read waits
+/// [`READ_BUDGET`] at most for them; a report that comes later, and differs from what
+/// the read was given, is said to [`on_report_changed`]'s callback.
+pub fn report_now() -> Report {
+    reader().report()
+}
+
+/// [`report_now`], waiting `budget` at most for the tools: for a reader off any event
+/// loop (the window's display read), which can afford to wait for an answer where the
+/// agent cannot.
+pub fn report_within(budget: std::time::Duration) -> Report {
+    reader().report_within(budget)
+}
+
+/// What [`report_now`] says: the backend that answered, and its report.
+pub type Report = (Option<Backend>, Option<Vec<LinuxMonitor>>);
+
+/// How long a read waits for the tools before it is given the last report instead.
+pub const READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `changed` is called, on a thread of its own, when a report of this machine's outputs
+/// comes after the read that asked for it gave up waiting ([`report_now`]), and differs
+/// from what the last read was given: the displays are to be read again. One callback
+/// per process; a later one replaces it.
+pub fn on_report_changed(changed: impl Fn() + Send + Sync + 'static) {
+    reader().on_change(changed);
+}
+
+fn reader() -> &'static Reader<System> {
     static READER: std::sync::OnceLock<Reader<System>> = std::sync::OnceLock::new();
-    READER.get_or_init(|| Reader::new(System)).report()
+    READER.get_or_init(|| Reader::new(System, READ_BUDGET))
 }
 
 /// The tools a [`Reader`] asks: this machine's ([`System`]), or a test's.
@@ -133,72 +159,164 @@ impl Sources for System {
     }
 }
 
-/// Reads the outputs as [`report_now`] says, remembering a `kscreen-doctor` that did not
-/// answer: until a question asked on another thread gets an answer, the reads go straight
-/// to xrandr. The one read that found it silent waited for it, once; no later one does,
-/// and the first read after it answers again is KScreen's.
+/// Reads the outputs as [`report_now`] says. The tools run on a thread of their own, one
+/// probe at a time; a read starts one if none is running and waits for its report, for
+/// the budget at most, then takes the last report there is.
+///
+/// A `kscreen-doctor` that did not answer is remembered: the next probes go to xrandr
+/// first, and then ask it again — the first report after it answers is KScreen's.
 pub struct Reader<S: Sources> {
     sources: std::sync::Arc<S>,
-    kscreen: std::sync::Arc<Silence>,
+    shared: std::sync::Arc<Shared>,
+    budget: std::time::Duration,
+}
+
+type Callback = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct Shared {
+    state: std::sync::Mutex<State>,
+    reported: std::sync::Condvar,
+    changed: std::sync::Mutex<Option<std::sync::Arc<Callback>>>,
 }
 
 #[derive(Default)]
-struct Silence {
+struct State {
+    /// A probe is running.
+    probing: bool,
+    /// Reports made so far: a read waits for this to move.
+    made: u64,
+    /// The last report made.
+    last: Option<Report>,
+    /// What the last read was given.
+    given: Option<Report>,
+    /// Reads waiting for a report: one made while any waits is theirs.
+    waiting: usize,
     /// `kscreen-doctor` did not answer the last time it was asked.
-    silent: std::sync::atomic::AtomicBool,
-    /// It is being asked again, on its own thread.
-    asking: std::sync::atomic::AtomicBool,
+    kscreen_silent: bool,
 }
 
 impl<S: Sources> Reader<S> {
-    pub fn new(sources: S) -> Self {
+    /// A read waits `budget` at most for the tools.
+    pub fn new(sources: S, budget: std::time::Duration) -> Self {
         Reader {
             sources: std::sync::Arc::new(sources),
-            kscreen: std::sync::Arc::default(),
+            shared: std::sync::Arc::default(),
+            budget,
         }
     }
 
-    /// The backend that answers now and its report (see [`report_now`]).
-    pub fn report(&self) -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.sources.kde() {
-            if self.kscreen.silent.load(SeqCst) {
-                self.ask_kscreen_again();
-            } else if let Some(report) = self.sources.kscreen() {
-                return (Some(Backend::KScreen), report);
-            } else {
-                self.kscreen.silent.store(true, SeqCst);
-            }
-        }
-        match self.sources.xrandr() {
-            Some(report) => (Some(Backend::XRandR), Some(report)),
-            None => (None, None),
-        }
+    /// See [`on_report_changed`].
+    pub fn on_change(&self, changed: impl Fn() + Send + Sync + 'static) {
+        *self
+            .shared
+            .changed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(Box::new(changed)));
     }
 
-    /// `kscreen-doctor` is asked again, off the reader's thread; one question at a time.
-    fn ask_kscreen_again(&self) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.kscreen.asking.swap(true, SeqCst) {
-            return;
-        }
-        let sources = self.sources.clone();
-        let kscreen = self.kscreen.clone();
-        std::thread::spawn(move || {
-            if sources.kscreen().is_some() {
-                kscreen.silent.store(false, SeqCst);
-            }
-            kscreen.asking.store(false, SeqCst);
-        });
+    /// The backend that answers now and its report (see [`report_now`]): a report made
+    /// since this read began, or, after the budget, the last one made — none at all
+    /// (`(None, None)`, the outputs unknown) before the first.
+    pub fn report(&self) -> Report {
+        self.report_within(self.budget)
     }
 
-    /// No question to `kscreen-doctor` is pending (tests wait on it).
+    /// [`Self::report`], waiting `budget` at most.
+    pub fn report_within(&self, budget: std::time::Duration) -> Report {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let asked_at = state.made;
+        if !state.probing {
+            state.probing = true;
+            let sources = self.sources.clone();
+            let probe_shared = shared.clone();
+            std::thread::spawn(move || probe(&*sources, &probe_shared));
+        }
+        state.waiting += 1;
+        let (mut state, _) = shared
+            .reported
+            .wait_timeout_while(state, budget, |s| s.made == asked_at)
+            .unwrap_or_else(|p| p.into_inner());
+        state.waiting -= 1;
+        let report = state.last.clone().unwrap_or((None, None));
+        state.given = Some(report.clone());
+        report
+    }
+
+    /// No probe is running (tests wait on it).
     pub fn settled(&self) -> bool {
         !self
-            .kscreen
-            .asking
-            .load(std::sync::atomic::Ordering::SeqCst)
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .probing
     }
+}
+
+/// One probe, on its own thread: KScreen, else xrandr; with KScreen silent, xrandr first
+/// and KScreen asked again after.
+fn probe<S: Sources>(sources: &S, shared: &Shared) {
+    let kde = sources.kde();
+    let silent = shared
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .kscreen_silent;
+    let mut changed = false;
+    if kde && !silent {
+        match sources.kscreen() {
+            Some(report) => changed |= made(shared, (Some(Backend::KScreen), report), Some(false)),
+            None => changed |= made(shared, xrandr(sources), Some(true)),
+        }
+    } else {
+        changed |= made(shared, xrandr(sources), None);
+        if kde {
+            if let Some(report) = sources.kscreen() {
+                changed |= made(shared, (Some(Backend::KScreen), report), Some(false));
+            }
+        }
+    }
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .probing = false;
+    shared.reported.notify_all();
+    if changed {
+        let callback = shared
+            .changed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+fn xrandr<S: Sources>(sources: &S) -> Report {
+    match sources.xrandr() {
+        Some(report) => (Some(Backend::XRandR), Some(report)),
+        None => (None, None),
+    }
+}
+
+/// A report made: the waiting reads' if any wait, and otherwise whether it differs from
+/// what the last read was given — a read that gave up waiting had the last report
+/// instead, and the displays are to be read again.
+fn made(shared: &Shared, report: Report, kscreen_silent: Option<bool>) -> bool {
+    let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(silent) = kscreen_silent {
+        state.kscreen_silent = silent;
+    }
+    state.made += 1;
+    let unseen = state.waiting == 0 && state.given.as_ref().is_some_and(|g| *g != report);
+    state.last = Some(report);
+    drop(state);
+    shared.reported.notify_all();
+    unseen
 }
 
 /// C# `LinuxLayoutFactory.DisplaySignature`, over a query's outputs: what the

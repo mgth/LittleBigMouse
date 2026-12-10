@@ -158,9 +158,12 @@ struct App {
     /// machines by the rules this window builds it by (the panel memory, the fallback
     /// output). One that predates them builds another, which no read here can match.
     agent_merges_as_here: bool,
-    /// The last layout read here has a half of a panel kept apart (`~apart`): it follows
-    /// rules an agent that predates them does not know, multi-PC mode or not.
-    split_here: bool,
+    /// The read generation ([`lbm_app::refresh::Refresh::generation`]) whose layout had
+    /// a half of a panel kept apart (`~apart`): it follows rules an agent that predates
+    /// them does not know, multi-PC mode or not. Only for the displays read then: once
+    /// the agent's state says they changed, a read says again whether a half is made
+    /// (#849 review: replacing the panel kept the window refusing to read).
+    split_here: Option<u64>,
     /// The multi-PC mode: what the agent says about the other machines, and the remote
     /// screens the layout is built with.
     machines: lbm_app::machines::Controller,
@@ -381,8 +384,10 @@ fn detect(
         // The backend that answers now and its report, as the agent reads them
         // (`lbm_display::linux::report_now`): `None` when no backend answers or the one
         // that does fails, when this machine's screens are unknown and the fallback
-        // output stands for them (`linux::reported_or_fallback`).
-        let (backend, reported) = lbm_display::linux::report_now();
+        // output stands for them (`linux::reported_or_fallback`). This read is off the
+        // window's thread, and waits for the tools as long as their deadlines.
+        let (backend, reported) =
+            lbm_display::linux::report_within(std::time::Duration::from_secs(12));
         let outputs = reported.clone().unwrap_or_default();
         for output in &outputs {
             let mut report = lbm_display::linux::display_json(output);
@@ -638,7 +643,7 @@ impl App {
             detected: Default::default(),
             agent_keeps_intrinsic_size: false,
             agent_merges_as_here: false,
-            split_here: false,
+            split_here: None,
             machines: Default::default(),
             switching: None,
             separating: None,
@@ -724,7 +729,7 @@ impl App {
             } => {
                 self.agent_keeps_intrinsic_size = capabilities.iter().any(|c| c == "IntrinsicSize");
                 // Read again with this agent before saying it builds otherwise.
-                self.split_here = false;
+                self.split_here = None;
                 self.agent_merges_as_here = capabilities
                     .iter()
                     .any(|c| c == lbm_app::machines::SEPARATE_INPUTS);
@@ -755,7 +760,10 @@ impl App {
                 // Against the configuration this agent says it reads — known only once
                 // its state is — whether the changes queued were made over it or not,
                 // before any connection among them (#849 review).
-                if self.pending_options.connected_to(Some(&self.store())) {
+                if self
+                    .pending_options
+                    .connected_to(self.agent_store().as_deref())
+                {
                     eprintln!(
                         "[lbm-app] settings changed for another agent configuration were not sent"
                     );
@@ -831,6 +839,14 @@ impl App {
         lbm_app::refresh::store_key(&self.config_dir(), &self.excluded_file())
     }
 
+    /// The configuration of the agent this window is connected to, when it says where it
+    /// reads ([`Self::store`]). `None` without an agent, and with an agent that does not
+    /// say (protocol 3 before `ConfigDir`): it may read another directory than the
+    /// default one, and nothing made over one is replayed into it (#849 review).
+    fn agent_store(&self) -> Option<String> {
+        (self.requests.is_some() && self.agent.config_dir.is_some()).then(|| self.store())
+    }
+
     /// The excluded-processes file this window reads: the agent's, as it says, else the
     /// default one.
     fn excluded_file(&self) -> std::path::PathBuf {
@@ -850,12 +866,13 @@ impl App {
         // review).
         (self.requests.is_some()
             && !self.agent_merges_as_here
-            && ((self.machines.offered && !self.machines.remotes.is_empty()) || self.split_here))
-            .then_some(
-                "The LittleBigMouse agent running is older than this window and builds the \
+            && ((self.machines.offered && !self.machines.remotes.is_empty())
+                || self.split_here == Some(self.refresh.generation())))
+        .then_some(
+            "The LittleBigMouse agent running is older than this window and builds the \
              layout with the other machines differently: quit it from its tray icon and \
              start LittleBigMouse again.",
-            )
+        )
     }
 
     fn read_displays(&mut self, ctx: &egui::Context, discard_edits: bool) {
@@ -1384,18 +1401,29 @@ impl App {
     /// The draft the window this one replaces handed over, applied to `layout`, read
     /// from `store`: only when both are the ones it was made over. The same layout id
     /// in another agent configuration is another profile (#849 review). A draft from a
-    /// window that predates `Store` says nothing of it, and is taken by its id alone.
-    fn restore_replacement_draft(&mut self, layout: &mut Layout, store: &str) {
+    /// window that predates `Store` was made over the default configuration, the only
+    /// one such a window reads.
+    ///
+    /// `established`: `store` is the configuration of the agent this window is
+    /// connected to, as it says. Until then the draft is kept, not judged: a read made
+    /// before any agent answered, or with an agent that does not say where it reads,
+    /// is the default configuration's, and may not be the one the draft was made over
+    /// (#849 review: the draft was dropped at the first, provisional read).
+    fn restore_replacement_draft(&mut self, layout: &mut Layout, store: &str, established: bool) {
+        if !established {
+            return;
+        }
         let Some(draft) = self.replacement_draft.take() else {
             return;
         };
         if draft["LayoutId"].as_str() != Some(layout.id.as_str()) {
             return;
         }
-        if draft["Store"]
+        let made_over = draft["Store"]
             .as_str()
-            .is_some_and(|made_over| made_over != store)
-        {
+            .map(str::to_owned)
+            .unwrap_or_else(default_store);
+        if made_over != store {
             return;
         }
         if let Ok(document) =
@@ -3364,7 +3392,7 @@ impl eframe::App for App {
                         if self.detecting == Some(generation) {
                             self.detecting = None;
                         }
-                        self.split_here = layout.id.contains("~apart");
+                        self.split_here = layout.id.contains("~apart").then_some(generation);
                         if !self.refresh.complete(generation, &layout.id) {
                             self.retry_display_at =
                                 std::time::Instant::now() + std::time::Duration::from_millis(500);
@@ -3375,7 +3403,8 @@ impl eframe::App for App {
                         self.pending_options.apply(&mut layout.options);
                         let excluded = self.pending_options.excluded().or(excluded);
                         self.saved = Some(lbm_app::saved::Reference::of(&layout));
-                        self.restore_replacement_draft(&mut layout, &store);
+                        let established = self.agent_store().as_deref() == Some(store.as_str());
+                        self.restore_replacement_draft(&mut layout, &store, established);
                         self.read_from = Some(store);
                         self.screens = screens_of(&layout, self.mode);
                         self.reports = reports;
@@ -4039,6 +4068,16 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// The default agent configuration, as [`lbm_app::refresh::store_key`] says it: the one
+/// an agent started without `--config-dir` reads, and the only one windows before
+/// `Store` read.
+fn default_store() -> String {
+    lbm_app::refresh::store_key(
+        &lbm_store::lbm_paths::config_dir(),
+        &lbm_store::layout_persistence::default_excluded_list_file(),
+    )
+}
+
 /// The Little Big Mouse logo for the title bar, taskbar and Alt+Tab. Without it eframe
 /// substitutes its own egui logo. Same file as the exe icon (build.rs); the decoder
 /// takes its largest picture and the system scales it down.
@@ -4081,8 +4120,9 @@ mod lifecycle_tests {
             "Selected": monitor,
             "Mode": "size",
         });
+        // A window before `Store` read the default configuration only.
         app.replacement_draft = Some(draft.clone());
-        app.restore_replacement_draft(&mut loaded, "here");
+        app.restore_replacement_draft(&mut loaded, &default_store(), true);
         assert!(
             !saved.holds(&loaded),
             "replacement must keep local edits unsaved"
@@ -4103,8 +4143,18 @@ mod lifecycle_tests {
         other.id = "different displays".into();
         let before = lbm_app::settings::document(&other);
         app.replacement_draft = Some(draft.clone());
-        app.restore_replacement_draft(&mut other, "here");
+        app.restore_replacement_draft(&mut other, &default_store(), true);
         assert_eq!(lbm_app::settings::document(&other), before);
+
+        // Nor is it applied to the same id in another configuration than the default
+        // one (#849 review).
+        let mut elsewhere = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(&mut elsewhere, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
+        assert_eq!(elsewhere.id, edited.id);
+        let before = lbm_app::settings::document(&elsewhere);
+        app.replacement_draft = Some(draft.clone());
+        app.restore_replacement_draft(&mut elsewhere, "elsewhere", true);
+        assert_eq!(lbm_app::settings::document(&elsewhere), before);
 
         // The same layout id, read from another agent configuration than the draft was
         // made over: another profile, left as it is (#849 review).
@@ -4114,11 +4164,22 @@ mod lifecycle_tests {
         lbm_layout::linux::populate(&mut fresh, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
         let before = lbm_app::settings::document(&fresh);
         app.replacement_draft = Some(made_here.clone());
-        app.restore_replacement_draft(&mut fresh, "elsewhere");
+        app.restore_replacement_draft(&mut fresh, "elsewhere", true);
         assert_eq!(lbm_app::settings::document(&fresh), before);
+
+        // Read before the agent said where it reads — the default configuration, read
+        // provisionally: the draft waits for the agent's (#849 review: it was dropped
+        // there, and the edits lost with the window that made them).
         app.replacement_draft = Some(made_here);
-        app.restore_replacement_draft(&mut fresh, "here");
+        app.restore_replacement_draft(&mut fresh, "elsewhere", false);
+        assert_eq!(lbm_app::settings::document(&fresh), before);
+        assert!(
+            app.replacement_draft.is_some(),
+            "kept for the agent's store"
+        );
+        app.restore_replacement_draft(&mut fresh, "here", true);
         assert_ne!(lbm_app::settings::document(&fresh), before);
+        assert!(app.replacement_draft.is_none());
     }
 
     #[test]
@@ -4758,8 +4819,10 @@ mod lifecycle_tests {
         layout.id = "A".into();
         app.saved = Some(lbm_app::saved::Reference::of(&layout));
         app.layout = Some(Box::new(layout));
+        // An agent that says where it reads: the default configuration.
         let snapshot = json!({"LayoutId":"A", "LayoutRevision":1,
-            "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true});
+            "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true,
+            "ConfigDir": app.config_dir(), "ExcludedFile": app.excluded_file()});
         let (requests, _first) = tokio::sync::mpsc::unbounded_channel();
         app.session_event(Event::Connected {
             requests,
@@ -4832,7 +4895,9 @@ mod lifecycle_tests {
             }
             found
         };
-        for (elsewhere, sent) in [(true, 0), (false, 1)] {
+        // An agent that does not say where it reads (protocol 3 before `ConfigDir`) may
+        // read another directory: nothing is replayed into it (#849 review).
+        for (agent, sent) in [("elsewhere", 0), ("same", 1), ("unsaid", 0)] {
             let mut app = App::with_config(egui::Context::default(), None);
             let mut layout = Layout::new(LayoutOptions::default());
             layout.id = "A".into();
@@ -4846,20 +4911,24 @@ mod lifecycle_tests {
             app.save_options(&before, false);
             assert!(!app.pending_options.is_empty());
 
-            let (config, excluded) = match elsewhere {
-                true => ("/elsewhere/config".into(), "/elsewhere/Excluded.txt".into()),
-                false => (app.config_dir(), app.excluded_file()),
+            let mut snapshot = json!({"LayoutId":"A", "LayoutRevision":1,
+                "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true});
+            let paths: Option<(std::path::PathBuf, std::path::PathBuf)> = match agent {
+                "elsewhere" => Some(("/elsewhere/config".into(), "/elsewhere/Excluded.txt".into())),
+                "same" => Some((app.config_dir(), app.excluded_file())),
+                _ => None,
             };
-            let snapshot = json!({"LayoutId":"A", "LayoutRevision":1,
-                "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true,
-                "ConfigDir": config, "ExcludedFile": excluded});
+            if let Some((config, excluded)) = paths {
+                snapshot["ConfigDir"] = json!(config);
+                snapshot["ExcludedFile"] = json!(excluded);
+            }
             let (requests, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             app.session_event(Event::Connected {
                 requests,
                 snapshot,
                 capabilities: Vec::new(),
             });
-            assert_eq!(saves(&mut receiver), sent, "elsewhere: {elsewhere}");
+            assert_eq!(saves(&mut receiver), sent, "agent: {agent}");
         }
     }
 
@@ -6188,8 +6257,17 @@ mod machines_tests {
         app.agent_merges_as_here = false;
         app.machines.remotes.clear();
         assert_eq!(app.merge_rules_mismatch(), None);
-        app.split_here = true;
+        app.split_here = Some(app.refresh.generation());
         assert!(app.merge_rules_mismatch().is_some());
+        // The displays changed since: read again, to say whether a half is still made
+        // (#849 review).
+        app.refresh.observe(
+            lbm_app::refresh::Stamp::from_snapshot(&json!({"LayoutId":"B",
+                "LayoutRevision":1, "DisplaySignature":"another panel"})),
+            false,
+            false,
+        );
+        assert_eq!(app.merge_rules_mismatch(), None);
     }
 
     #[test]

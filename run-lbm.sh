@@ -33,8 +33,10 @@
 #                                  not applied yet, options queued while
 #                                  disconnected) are lost
 #       --stop                     stop the agent and the hook, then exit (the end of
-#                                  a real-hook test session); a Rust window stays
-#                                  open, disconnected, with its edits
+#                                  a real-hook test session); fails if either
+#                                  survives. A Rust window stays open, disconnected:
+#                                  the message says how to bring its agent back to
+#                                  save
 #   -h, --help                     show this help
 
 set -uo pipefail
@@ -126,19 +128,29 @@ stop() {
 # held button — and puts back the outputs the engine gapped (Plasma, portal fallback).
 # The hook is then given the time to leave on its own; signals at it are the fallback
 # for a hook the agent could not reach. An agent older than that way out dies on the
-# signal; the next agent's start puts the outputs back (recover_stale). A Rust window
-# does not start a second agent once it has talked to one, so it can stay up.
+# signal; the next agent's start puts the outputs back (recover_stale).
+#
+# A window that has talked to an agent never starts another one, but a window still
+# starting does, once, on its first attempt to connect: the stop is repeated until
+# nothing comes back for SETTLE seconds. Returns 1 if an agent or a hook survives.
+SETTLE=3
 stop_resident() {
-    local hook_first=TERM
-    running agent && hook_first=WAIT  # an agent there tells its hook to quit
-    stop "agent" agent TERM
-    stop "hook" hook "$hook_first"
-    # A hook back from the dead means something outside this script relaunched it.
-    # Say so loudly: it is holding the mice.
-    sleep 0.5
-    if running hook; then
-        warn "a hook reappeared after the kill (pid $(echo $(pids_of hook))) — it holds the mice"
-    fi
+    local round hook_first ticks
+    for round in 1 2 3; do
+        hook_first=TERM
+        running agent && hook_first=WAIT  # an agent there tells its hook to quit
+        stop "agent" agent TERM
+        stop "hook" hook "$hook_first"
+        ticks=$((SETTLE * 10))
+        while (( ticks-- > 0 )); do
+            if running agent || running hook; then break; fi
+            sleep 0.1
+        done
+        if ! running agent && ! running hook; then return 0; fi
+        warn "an agent or hook came back (pid $(echo $(pids_of agent) $(pids_of hook))) — a starting window launched it; stopping again"
+    done
+    warn "an agent or hook is still running (pid $(echo $(pids_of agent) $(pids_of hook))) — it may hold the mice"
+    return 1
 }
 
 # An open Rust window may hold edits that only a save keeps: closing it is the user's
@@ -151,11 +163,22 @@ window_note() {
 
 if [[ "$STOP_ONLY" -ne 0 ]]; then
     step "Stopping LittleBigMouse"
+    # The agent this window would need to save: named before it goes.
+    AGENT_EXE="$(for pid in $(pids_of agent); do readlink "/proc/$pid/exe"; done | head -1)"
+    AGENT_EXE="${AGENT_EXE% (deleted)}"
     stop "old Avalonia UI" legacy-window TERM
-    stop_resident
+    stop_resident; STOPPED=$?
     if running rust-window; then
-        note "the window stays open, disconnected, with its edits: close it yourself"
+        # Releasing the mice comes first, so the window is left as it is: only the
+        # agent writes, so its edits can be saved once an agent is back, and it
+        # reconnects to one by itself.
+        warn "the window stays open, disconnected: it cannot save until an agent runs again"
+        if [[ -n "$AGENT_EXE" ]]; then
+            note "To save its edits, start the agent again (it starts the hook):  $AGENT_EXE &"
+        fi
+        note "then save or cancel in the window, close it, and run --stop again."
     fi
+    [[ "$STOPPED" -eq 0 ]] || die "LittleBigMouse is not fully stopped"
     echo -e "\n${G}Done.${N}"
     exit 0
 fi
@@ -170,7 +193,10 @@ fi
 #
 # --no-build reuses the directory the last build reported, recorded in cargo's own
 # target directory (one record per profile): cargo has no stable way to say where a
-# build would go without building, and a guessed path picks a stale binary.
+# build would go without building, and a guessed path picks a stale binary. The record
+# carries a fingerprint of the configuration that decides the layout (the CARGO_*
+# variables and every cargo config file cargo reads from here), and is refused once
+# that changed: a build.target added or removed since moves the binaries.
 command -v cargo >/dev/null 2>&1 || die "cargo not available"
 CARGO_ARGS=(--manifest-path "$MANIFEST" --bin lbm-app --bin lbm-agent --bin lbm-hook)
 [[ "$CONFIG" == "Release" ]] && CARGO_ARGS+=(--release)
@@ -178,6 +204,26 @@ TARGET_DIR="$(cargo metadata --manifest-path "$MANIFEST" --format-version 1 --no
     | grep -o '"target_directory":"[^"]*"' | sed 's/^"target_directory":"//; s/"$//')"
 [[ -n "$TARGET_DIR" ]] || die "cargo metadata failed"
 RECORD="$TARGET_DIR/run-lbm-$CONFIG.path"
+
+cargo_config_fingerprint() {
+    {
+        env | grep -E '^CARGO_(BUILD_TARGET|BUILD_TARGET_DIR|TARGET_DIR)=' | sort
+        # Config discovery as cargo does it: the current directory and each parent,
+        # then CARGO_HOME.
+        local dir="$PWD" file
+        while :; do
+            for file in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+                [[ -f "$file" ]] && { echo "== $file"; cat "$file"; }
+            done
+            [[ "$dir" == / ]] && break
+            dir="${dir%/*}"; [[ -n "$dir" ]] || dir=/
+        done
+        for file in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
+            [[ -f "$file" ]] && { echo "== $file"; cat "$file"; }
+        done
+    } | sha256sum | cut -d' ' -f1
+}
+FINGERPRINT="$(cargo_config_fingerprint)"
 
 # Refuse before building or stopping anything: nothing is lost by asking first.
 if [[ "$NO_LAUNCH" -eq 0 && "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
@@ -201,10 +247,12 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
     [[ "${PIPESTATUS[0]}" -eq 0 ]] || die "cargo build failed"
     APP="$(grep '/lbm-app$' <<<"$EXECUTABLES")"
     [[ -n "$APP" ]] || die "cargo reported no lbm-app executable"
-    printf '%s\n' "$APP" >"$RECORD" || warn "could not record the build in $RECORD"
+    printf '%s\n%s\n' "$APP" "$FINGERPRINT" >"$RECORD" || warn "could not record the build in $RECORD"
 else
     [[ -f "$RECORD" ]] || die "no $CONFIG build recorded by run-lbm.sh in $TARGET_DIR: run it once without --no-build"
-    APP="$(<"$RECORD")"
+    { IFS= read -r APP; IFS= read -r RECORDED; } <"$RECORD"
+    [[ "${RECORDED:-}" == "$FINGERPRINT" ]] \
+        || die "the cargo configuration changed since the last $CONFIG build ($RECORD): run it once without --no-build"
 fi
 
 BIN_DIR="${APP%/*}"
@@ -219,20 +267,30 @@ if [[ "$NO_LAUNCH" -ne 0 ]]; then
 fi
 
 # --- relaunch ------------------------------------------------------------------------
+# Again, now that the build is over: a window may have been opened meanwhile (from the
+# tray, a launcher), and nothing has been stopped yet.
+if [[ "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
+    window_note
+    exit 1
+fi
+
 step "Stopping the running agent and hook"
 # The old Avalonia UI relaunches its daemon as long as it lives: it goes first.
 stop "old Avalonia UI" legacy-window TERM
-stop_resident
+stop_resident || die "LittleBigMouse is not fully stopped: not launching on top of it"
 
-# --replace: a window opened meanwhile, or the one --replace-window lets through,
-# hands its layout draft to the new one and closes; with none open it just opens. The
-# new window finds no agent and starts the one beside it.
-if running rust-window; then
-    step "Replacing the open window  ($APP)"
+# --replace only when asked: the open window hands its layout draft to the new one
+# and closes. Without it, a window opened in the last instant is activated rather than
+# replaced, and the new one exits, so nothing is lost. The new window finds no agent
+# and starts the one beside it.
+LAUNCH=("$APP")
+if [[ "$REPLACE_WINDOW" -ne 0 ]]; then
+    LAUNCH+=(--replace)
+    if running rust-window; then step "Replacing the open window  ($APP)"; else step "Launching LittleBigMouse  ($APP)"; fi
 else
     step "Launching LittleBigMouse  ($APP)"
 fi
-nohup "$APP" --replace >"$LOG" 2>&1 &
+nohup "${LAUNCH[@]}" >"$LOG" 2>&1 &
 disown
 note "pid $! — window log: $LOG"
 

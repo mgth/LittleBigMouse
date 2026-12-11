@@ -90,9 +90,13 @@ makepkg -f            # or: extra-x86_64-build
 Notes:
 
 * Since v6 the package is Rust only: no .NET runtime, no HLab submodules. The
-  recipe clones the `lbm-<version>` tag (6.x tags are not `v*`, so that the 5.x
-  updaters never offer a 6.x) and builds the
+  recipe clones the `lbm-<version>` tag and builds the
   three binaries of the workspace in `rust/`.
+* 6.x releases must stay out of the 5.x updaters' way: tag them `lbm-<version>`
+  (not `v<version>`) **and** give the release a non-numeric title such as
+  `LittleBigMouse 6.0.0`. The 5.6 updater parses the release title first and
+  falls back to the tag only when that fails, so a release titled `6.0.0` would
+  still be offered to 5.x installs whatever its tag.
 * The window's GL context, keyboard map and display-server libraries are opened
   at run time (`dlopen`), so they are listed in `depends` by hand: `ldd` and
   namcap do not see them.

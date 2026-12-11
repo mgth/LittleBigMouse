@@ -47,15 +47,55 @@ pub struct PendingOptions {
     /// The agent configuration the changes were made over
     /// (`crate::refresh::Stamp::store`).
     store: Option<String>,
+    /// The options before the first of the changes: what the controls go back to when
+    /// the changes are not saved ([`Dropped`]).
+    before: Option<LayoutOptions>,
+}
+
+/// Preference changes that will not be saved — dropped for another configuration, or
+/// refused by the agent: the controls they changed go back to what they showed before,
+/// rather than show a value nothing holds (#849 review).
+#[derive(Debug)]
+pub struct Dropped {
+    request: Value,
+    before: LayoutOptions,
+}
+
+impl Dropped {
+    /// Puts back, in `options`, what the changes changed — and only that: a layout's
+    /// own edits made since stay.
+    pub fn revert(&self, options: &mut LayoutOptions) {
+        if let (Some(changed), Ok(Value::Object(before))) = (
+            self.request["Options"].as_object(),
+            serde_json::to_value(to_global_options_dto(&self.before, None)),
+        ) {
+            let back: serde_json::Map<String, Value> = before
+                .into_iter()
+                .filter(|(key, _)| changed.contains_key(key))
+                .collect();
+            if let Ok(dto) = serde_json::from_value(Value::Object(back)) {
+                lbm_store::layout_dto_mapper::apply_global_options(options, Some(&dto));
+            }
+        }
+        if self.request.get("LoadAtStartup").is_some() {
+            options.load_at_startup = self.before.load_at_startup;
+        }
+    }
+
+    /// Whether the excluded list was among the changes: it is read again from its file.
+    pub fn excluded_changed(&self) -> bool {
+        self.request.get("Excluded").is_some()
+    }
 }
 
 impl PendingOptions {
     /// Adds the changes of one [`save_options`] request, made over the agent
-    /// configuration `store`; the latest value of a field wins.
-    pub fn add(&mut self, extra: Value, store: Option<&str>) {
+    /// configuration `store` from the options `before`; the latest value of a field wins.
+    pub fn add(&mut self, extra: Value, store: Option<&str>, before: &LayoutOptions) {
         let Some(request) = self.request.as_mut() else {
             self.request = Some(extra);
             self.store = store.map(str::to_owned);
+            self.before = Some(before.clone());
             return;
         };
         let Value::Object(extra) = extra else {
@@ -93,24 +133,33 @@ impl PendingOptions {
 
     /// Connected to an agent on the configuration `store`: changes made over another
     /// one are dropped rather than written into this one — the excluded list of one
-    /// data directory replayed into another's (#849 review). Whether any were.
-    pub fn connected_to(&mut self, store: Option<&str>) -> bool {
+    /// data directory replayed into another's (#849 review). Those dropped, if any.
+    pub fn connected_to(&mut self, store: Option<&str>) -> Option<Dropped> {
         if self.request.is_some() && self.store.is_some() && self.store.as_deref() != store {
-            self.request = None;
-            self.sent = None;
-            self.store = None;
-            return true;
+            return self.drop_all();
         }
-        false
+        None
     }
 
     /// The agent answered the latest request. A refusal is final and reported like any
-    /// other, so it is not replayed; an older answer says nothing about later changes.
-    pub fn answered(&mut self, id: u64) {
-        if self.sent == Some(id) {
-            self.sent = None;
-            self.request = None;
+    /// other, so it is not replayed, and the changes refused are given back; an older
+    /// answer says nothing about later changes.
+    pub fn answered(&mut self, id: u64, refused: bool) -> Option<Dropped> {
+        if self.sent != Some(id) {
+            return None;
         }
+        let dropped = self.drop_all();
+        dropped.filter(|_| refused)
+    }
+
+    fn drop_all(&mut self) -> Option<Dropped> {
+        self.sent = None;
+        self.store = None;
+        let request = self.request.take()?;
+        Some(Dropped {
+            request,
+            before: self.before.take().unwrap_or_default(),
+        })
     }
 
     /// Puts the unanswered changes back over options freshly read from the store.

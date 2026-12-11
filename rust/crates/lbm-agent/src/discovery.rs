@@ -9,7 +9,7 @@ use lbm_layout::linux::LinuxMonitor;
 use lbm_layout::model::Layout;
 
 /// [`Discovery::signature`] when no backend answers: no output's connector name.
-pub const UNANSWERED: &str = "?unanswered";
+pub const UNANSWERED: &str = lbm_display::linux::UNANSWERED_OUTPUTS;
 
 /// How long a command waits for a fresh report of the outputs it acts on.
 pub const COMMAND_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);

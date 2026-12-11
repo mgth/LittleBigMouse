@@ -334,6 +334,30 @@ async fn a_remote_tells_its_screens_only_once_they_were_read() {
     assert_eq!(displays.len(), 1);
 }
 
+/// Screens read before the mode starts are told to a master that links, none at all
+/// included: a machine whose read found no screen says so (#849 review: an empty list
+/// handed over at start was taken for "not read").
+#[tokio::test]
+async fn a_remote_tells_an_empty_list_read_before_the_mode_started() {
+    let master_dir = tempfile::tempdir().unwrap();
+    let master = Identity::load_or_create(master_dir.path()).unwrap();
+    let tower_dir = tempfile::tempdir().unwrap();
+    pair(tower_dir.path(), master.fingerprint(), "", Role::Master);
+    let mut tower = Node::new(tower_dir.path(), None);
+    tower.service.local_displays(Vec::new());
+    let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
+    let mut link = master_connects(&master, &address)
+        .await
+        .accept()
+        .await
+        .unwrap();
+    let Control::Displays { displays, revision } = next_control(&mut link).await else {
+        panic!("the screens, as read");
+    };
+    assert!(displays.is_empty());
+    assert_eq!(revision, 1);
+}
+
 #[tokio::test]
 async fn an_unknown_machine_waits_for_the_user_and_is_told_nothing() {
     let tower_dir = tempfile::tempdir().unwrap();

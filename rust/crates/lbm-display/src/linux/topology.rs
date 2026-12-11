@@ -430,6 +430,26 @@ pub fn change(backend: super::Backend, change_: Change, connector: &str) -> Resu
 
 /// Re-read before acting and after the tool exits. A successful process is not proof
 /// that the compositor accepted the requested state. No shell interpolation is used.
+/// The backend a monitor action goes through: the one answering, unless the session's
+/// own (`preferred`, [`super::Backend::detect`]) is KScreen and only xrandr answers for
+/// now — a `kscreen-doctor` that did not answer is being asked again, and the outputs the
+/// session acts on are KScreen's (#849 review: a detach went through xrandr while
+/// KScreen was back). Refused then, to be tried again once it answers.
+pub fn action_backend(
+    answering: Option<super::Backend>,
+    preferred: Option<super::Backend>,
+) -> Result<super::Backend, String> {
+    use super::Backend::{KScreen, XRandR};
+    match (answering, preferred) {
+        (None, _) => Err("No display backend answers.".into()),
+        (Some(XRandR), Some(KScreen)) => Err(
+            "KScreen does not answer for now: monitor actions wait for it; try again in a moment"
+                .into(),
+        ),
+        (Some(backend), _) => Ok(backend),
+    }
+}
+
 pub fn change_checked(
     backend: super::Backend,
     action: Change,
@@ -441,6 +461,7 @@ pub fn change_checked(
         action,
         connector,
         signature,
+        &super::drm::read_all(),
         || backend.connected_outputs(),
         |program, args| {
             let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
@@ -459,11 +480,12 @@ pub fn change_checked_with(
     action: Change,
     connector: &str,
     signature: &str,
+    edids: &super::drm::EdidMap,
     mut query: impl FnMut() -> Result<Vec<LinuxMonitor>, String>,
     run: impl FnOnce(&str, &[String]) -> Result<(), String>,
 ) -> Result<Vec<LinuxMonitor>, String> {
     let before = query()?;
-    if super::inventory_signature(backend, &before) != signature {
+    if super::inventory_signature(backend, &before, edids) != signature {
         return Err("the displays changed; refresh the output list".into());
     }
     let matches: Vec<_> = before

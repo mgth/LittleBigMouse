@@ -199,6 +199,18 @@ mod tests {
         silent.observe(Stamp::from_snapshot(&json!({"LayoutId":"A"})), false, false);
         let read = silent.begin(false).unwrap();
         assert!(silent.complete_with(read, "A", Some("xrandr:DP-1")));
+
+        // An agent whose read no backend answered says so: a window that reads a
+        // backend's outputs disagrees with it, and asks it to read again (#849 review).
+        let mut fallback = Refresh::default();
+        fallback.observe(
+            Stamp::from_snapshot(&json!({"LayoutId":"FALLBACK",
+                "OutputsSignature": lbm_display::linux::UNANSWERED_OUTPUTS})),
+            false,
+            false,
+        );
+        assert!(fallback.outputs_disagree(Some("kscreen:DP-1")));
+        assert!(!fallback.outputs_disagree(Some(lbm_display::linux::UNANSWERED_OUTPUTS)));
     }
 
     #[test]

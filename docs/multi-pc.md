@@ -341,7 +341,8 @@ On a remote (`lbm-hook/src/remote`):
     the window judges a change said while its read is under way once the read is in, by
     the report it was made of — a reload it asked for is not read twice — and takes a
     read only when its outputs are those the agent's layout was made of
-    (`OutputsSignature` in the state; read again otherwise, and the agent is asked to
+    (`OutputsSignature` in the state, `?unanswered` for a fallback layout no backend
+    answered — the window says the same of such a read; read again otherwise, and the agent is asked to
     read again too — `ReadDisplays`, a display event that rebuilds only if the
     displays differ, once every few seconds at most; never `Refresh`, which rebuilds
     whatever they are; an agent without the capability is not asked). A Discard and reload
@@ -350,7 +351,8 @@ On a remote (`lbm-hook/src/remote`):
     profile identity (`source_id`), rotation and refresh rate; one Windows read of the
     system gives the layout, its signature and what a master is told. Before its first
     report the agent makes no layout, says its displays are not read yet (a signature of
-    its own, so the first report always builds), tells a master nothing of its screens,
+    its own, so the first report always builds), tells a master nothing of its screens
+    until they are read (none at all is a list it tells),
     and records the user's last Start or Stop in the first layout made. What acts on the outputs —
     `ApplyTopology`, decided on a fresh report read off the event loop and refused when
     none comes in time, when its revision is not the current one, or when the backend,
@@ -361,8 +363,10 @@ On a remote (`lbm-hook/src/remote`):
     then — unless the layout was made again meanwhile — the edit made again on the
     layout as it is and saved, then carried out, and the layout put back if the driver
     refuses it in the end; the outputs' list and `ChangeOutput`, run off the
-    event loop through the backend answering then and refused when that backend or the
-    panel any output shows is not the one of the list the user acted on; the KWin gaps, opened at Start and put
+    event loop through the backend answering then — refused while only xrandr answers
+    for a KScreen session — and refused when that backend or the panel any output shows
+    (its EDID's codes, serials and a fingerprint of the raw EDID) is not the one of the
+    list the user acted on; the KWin gaps, opened at Start and put
     back at Stop off the event loop from positions KScreen gives then (none, none
     opened; the journal kept while it gives none, and left to an engine started again
     meanwhile), never consumed by an Apply through another backend — never acts on the

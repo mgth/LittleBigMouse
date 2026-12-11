@@ -1291,11 +1291,12 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
                     lbm_ipc::displays::Change::Detach => Change::Detach,
                 };
                 Ok(Box::new(move || {
-                    let backend = match fresh {
+                    let answering = match fresh {
                         Some(fresh) => fresh().and_then(|(backend, _)| backend),
                         None => last,
-                    }
-                    .ok_or_else(|| "No display backend answers.".to_owned())?;
+                    };
+                    let backend =
+                        topology::action_backend(answering, lbm_display::linux::Backend::detect())?;
                     topology::change_checked(backend, action, &connector, &signature)
                         .map(|live| crate::displays::outputs(backend, live))
                 }))
@@ -1545,8 +1546,18 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
 
     fn outputs_signature(&self) -> Option<String> {
         match &self.adopted.report {
-            (backend, Some(outputs)) if self.layout.is_some() => {
-                Some(lbm_display::linux::backend_signature(*backend, outputs))
+            // The fallback layout of a read no backend answered is said too: a window
+            // that reads a backend's outputs asks this agent to read again rather than
+            // take the silence for an older agent's (#849 review).
+            (backend, outputs)
+                if self.layout.is_some()
+                    && (outputs.is_some()
+                        || (cfg!(target_os = "linux") && self.discovery.has_read())) =>
+            {
+                Some(lbm_display::linux::outputs_signature(
+                    *backend,
+                    outputs.as_deref(),
+                ))
             }
             _ => None,
         }

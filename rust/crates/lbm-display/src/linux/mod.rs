@@ -354,6 +354,22 @@ fn xrandr<S: Sources>(sources: &S) -> Report {
 /// agent publishes of the outputs its layout is made of (`OutputsSignature`), and what
 /// the window compares its own read with.
 ///
+/// What the agent and the window say of a completed read that no backend answered
+/// (the fallback output stands for the screens): not a backend's outputs, but no
+/// silence either — an agent that says nothing is one too old to say (#849 review).
+pub const UNANSWERED_OUTPUTS: &str = "?unanswered";
+
+/// What the agent publishes as `OutputsSignature` and the window compares its read with:
+/// [`backend_signature`] of the outputs a backend reported, or [`UNANSWERED_OUTPUTS`]
+/// when none answered — the same on both sides, so that they agree on the fallback and
+/// disagree with a backend's outputs (#849 review).
+pub fn outputs_signature(backend: Option<Backend>, outputs: Option<&[LinuxMonitor]>) -> String {
+    outputs.map_or_else(
+        || UNANSWERED_OUTPUTS.to_owned(),
+        |outputs| backend_signature(backend, outputs),
+    )
+}
+
 /// The C# signature, followed by each output's rotation and refresh rate (`#…`): both
 /// change the layout made of the outputs (a rotated panel is another rectangle, its id
 /// another) or what is published to a master, and neither is in the C# one (#849
@@ -400,11 +416,17 @@ pub fn display_signature(monitors: &[LinuxMonitor]) -> String {
 }
 
 /// What a monitor action is checked against: [`backend_signature`] of the backend that
-/// answers, followed by the panel each output shows (its EDID's codes and serials). The
-/// list the user acted on is the one of these panels through this backend: a panel
-/// replaced on the same output at the same geometry, or another backend answering, and
-/// the action is refused (#849 review: the replacement was detached from the old list).
-pub fn inventory_signature(backend: Backend, outputs: &[LinuxMonitor]) -> String {
+/// answers, followed by the panel each output shows (its EDID's codes and serials, and a
+/// fingerprint of the raw EDID `edids` holds for it). The list the user acted on is the
+/// one of these panels through this backend: a panel replaced on the same output at the
+/// same geometry — a unit of the same serial-less model included, which differs by its
+/// manufacture week and checksum — or another backend answering, and the action is
+/// refused (#849 review: the replacement was detached from the old list).
+pub fn inventory_signature(
+    backend: Backend,
+    outputs: &[LinuxMonitor],
+    edids: &drm::EdidMap,
+) -> String {
     let mut panels: Vec<String> = outputs
         .iter()
         .map(|m| {
@@ -412,8 +434,13 @@ pub fn inventory_signature(backend: Backend, outputs: &[LinuxMonitor]) -> String
             let field = |f: fn(&lbm_layout::linux::LinuxEdid) -> Option<&String>| {
                 edid.and_then(f).cloned().unwrap_or_default()
             };
+            let raw = edids
+                .get(&m.connector_name)
+                .filter(|e| !e.raw.is_empty())
+                .map(|e| drm::edid_fingerprint(&e.raw))
+                .unwrap_or_default();
             format!(
-                "{}={}:{}:{}:{}",
+                "{}={}:{}:{}:{}#{raw}",
                 m.connector_name,
                 field(|e| e.manufacturer_code.as_ref()),
                 field(|e| e.product_code.as_ref()),
@@ -481,6 +508,17 @@ mod signature_tests {
         assert_eq!(signature(&output), signature(&output.clone()));
     }
 
+    /// No backend answered: said so, never a backend's outputs nor nothing.
+    #[test]
+    fn a_read_no_backend_answered_is_said_so() {
+        let output = LinuxMonitor::fallback();
+        assert_eq!(outputs_signature(None, None), UNANSWERED_OUTPUTS);
+        assert_eq!(
+            outputs_signature(Some(Backend::KScreen), Some(std::slice::from_ref(&output))),
+            backend_signature(Some(Backend::KScreen), std::slice::from_ref(&output))
+        );
+    }
+
     /// What a monitor action is checked against tells another panel on the same output
     /// at the same geometry, and another backend, from the list the user acted on.
     #[test]
@@ -497,7 +535,9 @@ mod signature_tests {
         };
         let mut replaced = output.clone();
         replaced.edid.as_mut().unwrap().serial = Some("B".into());
-        let inventory = |b, o: &LinuxMonitor| inventory_signature(b, std::slice::from_ref(o));
+        let none = drm::EdidMap::default();
+        let inventory =
+            |b, o: &LinuxMonitor| inventory_signature(b, std::slice::from_ref(o), &none);
         assert_ne!(
             inventory(Backend::KScreen, &output),
             inventory(Backend::KScreen, &replaced)
@@ -510,5 +550,22 @@ mod signature_tests {
             inventory(Backend::KScreen, &output),
             inventory(Backend::KScreen, &output.clone())
         );
+
+        // Two units of one serial-less model: told apart by their raw EDID.
+        let unit = |week: u8| {
+            let mut raw = vec![0u8; 128];
+            raw[16] = week;
+            let mut edids = drm::EdidMap::default();
+            edids.insert(
+                "DP-1",
+                crate::edid::Edid {
+                    raw,
+                    ..Default::default()
+                },
+            );
+            inventory_signature(Backend::KScreen, std::slice::from_ref(&output), &edids)
+        };
+        assert_ne!(unit(1), unit(2));
+        assert_eq!(unit(1), unit(1));
     }
 }

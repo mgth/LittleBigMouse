@@ -5,7 +5,11 @@ use lbm_layout::linux::LinuxMonitor;
 /// against (`lbm_display::linux::inventory_signature`).
 pub fn outputs(backend: lbm_display::linux::Backend, live: Vec<LinuxMonitor>) -> Outputs {
     Outputs {
-        signature: lbm_display::linux::inventory_signature(backend, &live),
+        signature: lbm_display::linux::inventory_signature(
+            backend,
+            &live,
+            &lbm_display::linux::drm::read_all(),
+        ),
         outputs: live
             .into_iter()
             .map(|m| Output {

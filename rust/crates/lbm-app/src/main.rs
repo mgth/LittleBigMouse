@@ -449,9 +449,12 @@ fn detect(
                 .unwrap_or_else(lbm_display::linux::report_numbered);
         let read = Read {
             number,
-            outputs: reported
-                .as_deref()
-                .map(|outputs| lbm_display::linux::backend_signature(backend, outputs)),
+            // No backend answered: said as the agent says it, so that the two agree on
+            // the fallback, and disagree with a backend's outputs (#849 review).
+            outputs: Some(lbm_display::linux::outputs_signature(
+                backend,
+                reported.as_deref(),
+            )),
         };
         let outputs = reported.clone().unwrap_or_default();
         for output in &outputs {
@@ -849,13 +852,14 @@ impl App {
                 // Against the configuration this agent says it reads — known only once
                 // its state is — whether the changes queued were made over it or not,
                 // before any connection among them (#849 review).
-                if self
+                if let Some(dropped) = self
                     .pending_options
                     .connected_to(self.agent_store().as_deref())
                 {
                     eprintln!(
                         "[lbm-app] settings changed for another agent configuration were not sent"
                     );
+                    self.options_not_saved(&dropped);
                     self.agent.refused = Some(AGENT_STORE_UNSAID.to_owned());
                     self.refresh.invalidate();
                 }
@@ -1745,8 +1749,20 @@ impl App {
             self.agent.refused = Some(AGENT_STORE_UNSAID.to_owned());
             return;
         }
-        self.pending_options.add(extra, Some(&store));
+        self.pending_options.add(extra, Some(&store), before);
         self.send_pending_options();
+    }
+
+    /// Preference changes that will not be saved: the controls go back to what they
+    /// showed, the layout's other edits kept (#849 review: a checkbox kept a value
+    /// refused at connection, or by the agent).
+    fn options_not_saved(&mut self, dropped: &lbm_app::settings::Dropped) {
+        if let Some(layout) = self.layout.as_mut() {
+            layout.edit_options(|o| dropped.revert(o));
+        }
+        if dropped.excluded_changed() {
+            self.excluded = lbm_app::settings::read_excluded(self.excluded_file());
+        }
     }
 
     fn send_pending_options(&mut self) {
@@ -1757,7 +1773,7 @@ impl App {
         // write: an agent that does not say where it reads is written nothing — not the
         // excluded list this window read from the default file over an agent's other
         // one (#849 review).
-        if self
+        if let Some(dropped) = self
             .pending_options
             .connected_to(self.agent_store().as_deref())
         {
@@ -1765,6 +1781,7 @@ impl App {
                 "[lbm-app] settings changed over another agent configuration than the \
                  agent's, or one it does not say, were not sent"
             );
+            self.options_not_saved(&dropped);
             // Not left showing as if saved: the settings are read again from where they
             // are, and why they were not saved is said (#849 review).
             self.agent.refused = Some(AGENT_STORE_UNSAID.to_owned());
@@ -1852,7 +1869,9 @@ impl App {
                     self.detected.agent_holds(held);
                 }
             }
-            self.pending_options.answered(*id);
+            if let Some(refused) = self.pending_options.answered(*id, result.is_err()) {
+                self.options_not_saved(&refused);
+            }
             if self.topology_pending == Some(*id) {
                 self.topology_pending = None;
             }
@@ -4382,6 +4401,61 @@ mod lifecycle_tests {
         app.read_displays(&egui::Context::default(), true);
         app.read_displays(&egui::Context::default(), false);
         assert!(app.discarding, "the retry still discards");
+    }
+
+    /// A preference that will not be saved puts its control back: changed while
+    /// disconnected and dropped at connection to an agent that does not say where it
+    /// reads, or refused by the agent (#849 review: the checkbox kept the value).
+    #[test]
+    fn a_preference_not_saved_puts_its_control_back() {
+        use lbm_app::session::Event;
+        let mut app = App::with_config(egui::Context::default(), None);
+        let mut layout = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(
+            &mut layout,
+            &[lbm_layout::linux::LinuxMonitor::fallback()],
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        layout.id = "A".into();
+        app.saved = Some(lbm_app::saved::Reference::of(&layout));
+        app.layout = Some(Box::new(layout));
+        app.read_from = Some(app.store());
+        let toggle = |app: &mut App| {
+            let before = app.layout.as_ref().unwrap().options.clone();
+            app.layout
+                .as_mut()
+                .unwrap()
+                .edit_options(|o| o.load_at_startup = !o.load_at_startup);
+            app.save_options(&before, false);
+            before.load_at_startup
+        };
+        let shown = |app: &App| app.layout.as_ref().unwrap().options.load_at_startup;
+
+        // Changed while no agent is there, then an agent that does not say its store.
+        let was = toggle(&mut app);
+        assert_ne!(shown(&app), was, "kept while waiting for an agent");
+        let (requests, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        app.session_event(Event::Connected {
+            requests,
+            snapshot: json!({"LayoutId":"A", "LayoutRevision":1, "Engine":"Stopped"}),
+            capabilities: Vec::new(),
+        });
+        assert_eq!(shown(&app), was, "dropped at connection: put back");
+        while receiver.try_recv().is_ok() {}
+
+        // An agent that says its store, and refuses the change.
+        says_its_store(&mut app);
+        let was = toggle(&mut app);
+        let id = std::iter::from_fn(|| receiver.try_recv().ok())
+            .find(|(_, method, _)| *method == "SaveOptions")
+            .map(|(id, _, _)| id)
+            .expect("sent");
+        app.agent_said(Message::Answer {
+            id,
+            result: Err("the autostart entry could not be written".into()),
+        });
+        assert_eq!(shown(&app), was, "refused: put back");
     }
 
     /// The agent connected says where it reads, and it is where the layout was read.

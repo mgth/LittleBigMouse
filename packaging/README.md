@@ -90,7 +90,8 @@ makepkg -f            # or: extra-x86_64-build
 Notes:
 
 * Since v6 the package is Rust only: no .NET runtime, no HLab submodules. The
-  recipe clones the `lbm-<version>` tag (`docs/release-naming.md`) and builds the
+  recipe clones the `lbm-<version>` tag (6.x tags are not `v*`, so that the 5.x
+  updaters never offer a 6.x) and builds the
   three binaries of the workspace in `rust/`.
 * The window's GL context, keyboard map and display-server libraries are opened
   at run time (`dlopen`), so they are listed in `depends` by hand: `ldd` and

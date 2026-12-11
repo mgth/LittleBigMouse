@@ -811,10 +811,7 @@ impl<W: AgentWorld> Agent<W> {
                 Ok(serde_json::Value::Null)
             }
             Request::Quit => {
-                // The tray's Quit (C#: QuitAsync): the hook leaves, then the agent.
-                eprintln!("[lbm-agent] -> Quit");
-                self.hook.send(protocol::frame(&[Command::Quit]));
-                self.quitting = true;
+                self.quit("the tray's Quit");
                 Ok(serde_json::Value::Null)
             }
             // A command, not a question: the report comes back as a Probed event.
@@ -1725,6 +1722,18 @@ impl<W: AgentWorld> Agent<W> {
 
     /// Boots (the first layout), then handles inputs until `shutdown` completes or the
     /// hook connection and every input source are gone.
+    /// The agent's way out (C#: QuitAsync), for the tray's Quit and for a termination
+    /// signal alike: the hook is told to leave — it releases what it holds — and the
+    /// outputs the engine gapped go back where they were. The run loop then flushes the
+    /// Quit to the hook and returns.
+    fn quit(&mut self, why: &str) {
+        eprintln!("[lbm-agent] -> Quit ({why})");
+        self.hook.send(protocol::frame(&[Command::Quit]));
+        // The engine's epilogue, as a Stop has it: nothing to do when it never gapped.
+        self.world.restore_after_engine();
+        self.quitting = true;
+    }
+
     pub async fn run(
         &mut self,
         mut signals: crate::hook::HookSignals,
@@ -1761,7 +1770,13 @@ impl<W: AgentWorld> Agent<W> {
                 return;
             }
             let input = tokio::select! {
-                _ = &mut shutdown => return,
+                // SIGINT/SIGTERM take the tray's way out: returning straight away would
+                // leave the outputs gapped and the hook holding whatever it held. The
+                // next turn sees `quitting` and leaves before polling this again.
+                _ = &mut shutdown => {
+                    self.quit("a termination signal");
+                    continue;
+                },
                 call = async {
                     match &mut calls {
                         Some(calls) => calls.recv().await,

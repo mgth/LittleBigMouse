@@ -14,9 +14,11 @@
 # backend, and the window says so.
 #
 # Relaunching restarts this user's agent and hook, whichever build or install they
-# come from, since only one agent may hold the mice. An open Rust window hands its
-# unsaved layout over to the new one (lbm-app --replace) instead of being killed; an
-# old Avalonia UI is stopped.
+# come from, since only one agent may hold the mice. The agent is asked to quit the
+# way the tray's Quit does (SIGTERM: it tells the hook to quit and puts back the
+# outputs it gapped); signals at the hook are only the fallback. An old Avalonia UI is
+# stopped. An open Rust window is never closed behind your back: the launcher stops
+# and asks you to close it, since it may hold edits that only a save keeps.
 #
 # Usage (from anywhere):
 #   ./run-lbm.sh [options]
@@ -25,8 +27,14 @@
 #   -c, --config <Release|Debug>   build profile (default: Release)
 #       --no-build                 skip compilation, just relaunch
 #       --no-launch                build only: leave the running instance alone
-#       --stop                     stop the window, agent and hook, then exit
-#                                  (the end of a real-hook test session)
+#       --replace-window           relaunch even with a Rust window open: it hands
+#                                  its layout draft to the new one (lbm-app
+#                                  --replace); edits outside the layout (a wallpaper
+#                                  not applied yet, options queued while
+#                                  disconnected) are lost
+#       --stop                     stop the agent and the hook, then exit (the end of
+#                                  a real-hook test session); a Rust window stays
+#                                  open, disconnected, with its edits
 #   -h, --help                     show this help
 
 set -uo pipefail
@@ -35,6 +43,7 @@ CONFIG="Release"
 NO_BUILD=0
 NO_LAUNCH=0
 STOP_ONLY=0
+REPLACE_WINDOW=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -42,6 +51,7 @@ while [[ $# -gt 0 ]]; do
         --no-build)    NO_BUILD=1; shift ;;
         --no-launch)   NO_LAUNCH=1; shift ;;
         --stop)        STOP_ONLY=1; shift ;;
+        --replace-window) REPLACE_WINDOW=1; shift ;;
         -h|--help)     sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
@@ -90,32 +100,39 @@ pids_of() {  # pids_of window|rust-window|legacy-window|agent|hook
 
 running() { [[ -n "$(pids_of "$1")" ]]; }
 
-# stop <label> <kind> <first signal>: signal, wait up to 5 s, then SIGTERM, then SIGKILL.
+# stop <label> <kind> <first signal>: signal, wait up to 5 s, then SIGTERM, then
+# SIGKILL. A first signal of WAIT sends nothing: the process was told to leave already.
 stop() {
-    local label="$1" kind="$2" signal="$3" pids tries
+    local label="$1" kind="$2" signal="$3" pids tries next
     pids="$(pids_of "$kind")"
     if [[ -z "$pids" ]]; then note "no $label running"; return; fi
     for next in "$signal" TERM KILL; do
         # shellcheck disable=SC2086
-        kill "-$next" $pids 2>/dev/null
+        [[ "$next" == WAIT ]] || kill "-$next" $pids 2>/dev/null
         tries=50
         while (( tries-- > 0 )); do
             running "$kind" || { note "$label stopped"; return; }
             sleep 0.1
         done
         pids="$(pids_of "$kind")"
-        [[ "$next" == KILL ]] || warn "$label still up 5s after SIG$next"
+        [[ "$next" == KILL || "$next" == WAIT ]] || warn "$label still up 5s after SIG$next"
+        [[ "$next" == WAIT ]] && warn "$label still up 5s after its Quit"
     done
     warn "$label survived SIGKILL (pid $(echo $pids))"
 }
 
-# The agent, then the hook. The agent goes first: it supervises the hook and would
-# restart it, and SIGINT lets it shut down in order. A Rust window does not start a
-# second agent once it has talked to one, so it can stay up meanwhile. EVIOCGRAB
-# releases on process exit, so killing the hook also frees any grabbed mice.
+# The agent, then the hook. SIGTERM is the agent's ordered way out, the same as the
+# tray's Quit: it tells the hook to quit — which releases the grabbed devices and any
+# held button — and puts back the outputs the engine gapped (Plasma, portal fallback).
+# The hook is then given the time to leave on its own; signals at it are the fallback
+# for a hook the agent could not reach. An agent older than that way out dies on the
+# signal; the next agent's start puts the outputs back (recover_stale). A Rust window
+# does not start a second agent once it has talked to one, so it can stay up.
 stop_resident() {
-    stop "agent" agent INT
-    stop "hook" hook TERM
+    local hook_first=TERM
+    running agent && hook_first=WAIT  # an agent there tells its hook to quit
+    stop "agent" agent TERM
+    stop "hook" hook "$hook_first"
     # A hook back from the dead means something outside this script relaunched it.
     # Say so loudly: it is holding the mice.
     sleep 0.5
@@ -124,10 +141,21 @@ stop_resident() {
     fi
 }
 
+# An open Rust window may hold edits that only a save keeps: closing it is the user's
+# call. --replace hands over the layout draft and nothing else.
+window_note() {
+    warn "a LittleBigMouse window is open (pid $(echo $(pids_of rust-window)))"
+    note "Save or cancel your edits and close it, then run this again — or pass"
+    note "--replace-window to carry its layout draft over (other unsaved edits are lost)."
+}
+
 if [[ "$STOP_ONLY" -ne 0 ]]; then
     step "Stopping LittleBigMouse"
-    stop "window" window TERM
+    stop "old Avalonia UI" legacy-window TERM
     stop_resident
+    if running rust-window; then
+        note "the window stays open, disconnected, with its edits: close it yourself"
+    fi
     echo -e "\n${G}Done.${N}"
     exit 0
 fi
@@ -139,9 +167,23 @@ fi
 # or an explicit build target all move them. lbm-app, lbm-agent and lbm-hook are
 # packages of one workspace built in one go with one profile, so they land in one
 # directory — which is what lets lbm-app find the agent it starts.
+#
+# --no-build reuses the directory the last build reported, recorded in cargo's own
+# target directory (one record per profile): cargo has no stable way to say where a
+# build would go without building, and a guessed path picks a stale binary.
 command -v cargo >/dev/null 2>&1 || die "cargo not available"
 CARGO_ARGS=(--manifest-path "$MANIFEST" --bin lbm-app --bin lbm-agent --bin lbm-hook)
 [[ "$CONFIG" == "Release" ]] && CARGO_ARGS+=(--release)
+TARGET_DIR="$(cargo metadata --manifest-path "$MANIFEST" --format-version 1 --no-deps 2>/dev/null \
+    | grep -o '"target_directory":"[^"]*"' | sed 's/^"target_directory":"//; s/"$//')"
+[[ -n "$TARGET_DIR" ]] || die "cargo metadata failed"
+RECORD="$TARGET_DIR/run-lbm-$CONFIG.path"
+
+# Refuse before building or stopping anything: nothing is lost by asking first.
+if [[ "$NO_LAUNCH" -eq 0 && "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
+    window_note
+    exit 1
+fi
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
     # Dev version stamp for the About window: v5.6.0 + 12 commits -> 5.6.0.12 (tags
@@ -158,15 +200,13 @@ if [[ "$NO_BUILD" -eq 0 ]]; then
         | grep -o '"executable":"[^"]*"' | sed 's/^"executable":"//; s/"$//')"
     [[ "${PIPESTATUS[0]}" -eq 0 ]] || die "cargo build failed"
     APP="$(grep '/lbm-app$' <<<"$EXECUTABLES")"
+    [[ -n "$APP" ]] || die "cargo reported no lbm-app executable"
+    printf '%s\n' "$APP" >"$RECORD" || warn "could not record the build in $RECORD"
 else
-    # The same resolution as a build, without building: cargo's own target directory.
-    TARGET_DIR="$(cargo metadata --manifest-path "$MANIFEST" --format-version 1 --no-deps 2>/dev/null \
-        | grep -o '"target_directory":"[^"]*"' | sed 's/^"target_directory":"//; s/"$//')"
-    [[ -n "$TARGET_DIR" ]] || die "cargo metadata failed"
-    if [[ "$CONFIG" == "Release" ]]; then APP="$TARGET_DIR/release/lbm-app"; else APP="$TARGET_DIR/debug/lbm-app"; fi
+    [[ -f "$RECORD" ]] || die "no $CONFIG build recorded by run-lbm.sh in $TARGET_DIR: run it once without --no-build"
+    APP="$(<"$RECORD")"
 fi
 
-[[ -n "${APP:-}" ]] || die "cargo reported no lbm-app executable"
 BIN_DIR="${APP%/*}"
 for bin in lbm-app lbm-agent lbm-hook; do
     [[ -x "$BIN_DIR/$bin" ]] || die "missing $BIN_DIR/$bin"
@@ -184,9 +224,9 @@ step "Stopping the running agent and hook"
 stop "old Avalonia UI" legacy-window TERM
 stop_resident
 
-# --replace: an open Rust window (this build's, another worktree's or the package's)
-# hands its unsaved layout to the new one and closes; with none open it just opens.
-# The new window finds no agent and starts the one beside it.
+# --replace: a window opened meanwhile, or the one --replace-window lets through,
+# hands its layout draft to the new one and closes; with none open it just opens. The
+# new window finds no agent and starts the one beside it.
 if running rust-window; then
     step "Replacing the open window  ($APP)"
 else

@@ -141,7 +141,9 @@ running Little Big Mouse and launches the window, `lbm-app`, from `rust/target/r
 The window starts the agent beside it (`lbm-agent`), which starts the hook daemon
 (`lbm-hook`). The window's output lands in `/tmp/lbm-app.log`; the agent keeps its own
 log. `./run-lbm.sh --no-launch` only builds, `-c Debug` uses the debug profile, and
-`./run-lbm.sh --stop` stops the window, the agent and the hook. The `v6` branch is the
+`./run-lbm.sh --stop` stops the agent and the hook. The launcher never closes an open
+window for you, since it may hold unsaved edits: close it first, or pass
+`--replace-window` to carry its layout draft over. The `v6` branch is the
 one with the Rust window; the default branch still builds the 5.x application.
 
 ### Tests

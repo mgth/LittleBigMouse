@@ -490,6 +490,48 @@ async fn a_start_that_moves_the_outputs_waits_for_the_new_geometry() {
     agent.await.unwrap();
 }
 
+/// A termination signal (the run's shutdown future) leaves as the tray's Quit does: the
+/// hook is told to quit, and the outputs the engine gapped go back, before `run` returns.
+#[tokio::test]
+async fn a_termination_signal_quits_the_hook_and_closes_the_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = endpoint(&dir);
+    let fake = FakeHook::bind(&endpoint).unwrap();
+    let restores = Arc::new(Mutex::new(0));
+    let world = GappingWorld {
+        layout: None,
+        gapped: false,
+        rebuilds: Arc::new(Mutex::new(0)),
+        restores: restores.clone(),
+    };
+
+    let (hook, signals) = HookClient::spawn(endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let agent = tokio::spawn(async move {
+        let mut agent = Agent::new(world, quick(), hook, inputs);
+        agent
+            .run(signals, inputs_rx, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    until("running in the gapped geometry", || fake.hooked()).await;
+    assert_eq!(*restores.lock().unwrap(), 0);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent)
+        .await
+        .expect("the agent leaves")
+        .unwrap();
+    assert_eq!(*restores.lock().unwrap(), 1, "the gaps closed");
+    until("the hook told to quit", || {
+        fake.received().last() == Some(&Command::Quit)
+    })
+    .await;
+}
+
 /// The option reaches the hook, and reaches it again on a fresh connection.
 ///
 /// Declared rather than carried by the layout: a hook this agent took over from

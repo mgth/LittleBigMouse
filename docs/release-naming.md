@@ -21,27 +21,36 @@ All of them read `https://api.github.com/repos/mgth/LittleBigMouse/releases`.
 | --- | --- | --- |
 | 4.x to 5.3.0 | only the first entry of the list, pre-releases included, by its **name**, as it is | a name that is not a bare number such as `5.7.0` |
 | 5.4.0 to 5.6.0 | the first published, non-prerelease entry with a file, by its **name**, else by its **tag**, a leading `v` dropped | a name *and* a tag that are both unreadable |
+| 5.7 | the newest release of its own major (see above); a later major is only announced | |
 
-Both then offer whatever they read, whatever its major, and download the release's
-**first** file.
+All of them read **one page** of the list and never the next: thirty entries for 4.x
+to 5.6, a hundred for 5.7. 4.x to 5.6 then offer whatever they read, whatever its
+major, and download the release's **first** file. 4.x to 5.3.0 read that first file
+before the name, and fail outright on a release with no file at all.
 
 ## The naming that follows
 
 | Line | Tag | Release name | Files |
 | --- | --- | --- | --- |
 | 5.x | `v5.7.0` | `5.7.0` | the installer and nothing else |
-| 6.x and later | `lbm-6.0.0` | `LittleBigMouse 6.0.0` | free |
+| 6.x and later | `lbm-6.0.0` | `LittleBigMouse 6.0.0` | the installer `LittleBigMouse_6.0.0.exe` first; others may follow |
 
 - A 5.x release keeps the form every installed version reads, so that they all get the
   fixes. It carries the installer alone because 5.4.0 to 5.6.0 run its first file.
 - A release from 6.0 on has a tag and a name that **no** installed version reads as a
-  version. 5.4.0 to 5.6.0 skip it and fall back on the newest 5.x; 4.x to 5.3.0 see
-  nothing while it is on top of the list.
+  version. 5.4.0 to 5.6.0 skip it and fall back on the newest 5.x they find on their
+  page; 4.x to 5.3.0 see nothing while it is on top of the list.
+- A release from 6.0 on carries at least one file, the installer first: a release with
+  none breaks the check of 4.x to 5.3.0 outright. The 6.x updater installs the file
+  named `LittleBigMouse_<version>.exe` and nothing else; a release without it is not
+  offered as an update, and a later major is announced by its page whatever it carries.
+  The release workflow uploads the installer alone.
 
 Naming a 6.x release `6.0.0`, or tagging it `v6.0.0`, hands it to every 5.x user as an
 ordinary update. Both workflows refuse it: the 5.x one only releases a `v5.*` tag, the
-6.x one only runs on `lbm-*` tags and checks the name and the tag with the parser the
-installed versions use. A release is published by hand from a draft: do not rename it
+6.x one only runs on `lbm-*` tags, and `LittleBigMouse.Setup/Resolve-ReleaseTag.ps1` (on
+`v6`) refuses any tag that is not `lbm-` and a whole semantic version of major 6 or more,
+and any name or tag the parser of the installed versions reads. A release is published by hand from a draft: do not rename it
 there.
 
 `ReleaseCatalogTests` (on `master`) holds frozen copies of both installed updaters and
@@ -58,3 +67,24 @@ proves all of the above against them.
   it: `gh api repos/mgth/LittleBigMouse/releases --jq '.[0].tag_name'`.
 - When a 5.x release is published after 6.0 exists, it must not become the repository's
   "latest" release: untick *Set as the latest release* when publishing the draft.
+- The 5.x fix meant for 5.4.0 to 5.6.0 has to be on the first page of thirty, and be the
+  first stable 5.x entry there: those versions read nothing further. Thirty 6.x entries
+  above it, betas included, hide it from them. After publishing, check what they see:
+  `gh api repos/mgth/LittleBigMouse/releases --jq '[.[] | select(.draft or .prerelease | not) | select(.name | test("^v?[0-9]+(\\.[0-9]+){1,3}$"))][0].name'`
+  must print that release's name.
+
+## Accepted risk: a 5.0–5.3 session that kept an earlier offer
+
+Decided by the maintainer on 2026-12-11, against the alternatives of a separate release
+feed for 6.x or a first file that is not an executable.
+
+5.0 to 5.3.0 keep one updater for the whole session, and their check stores the
+address of the list's first entry's first file *before* reading its name; a name they
+cannot read leaves the version found earlier in place. So a user who was offered a 5.x
+update, dismissed it, kept the application running until a 6.x release reached the top
+of the list, then chose *Check for update* again, sees the 5.x version in the window
+while its Update button downloads and runs the 6.x installer.
+
+It takes all four conditions at once, on versions that 5.7 replaces as soon as it is
+installed. 4.x builds a new updater at each check, and 5.4.0 to 5.6.0 skip what they
+cannot read: neither is exposed.

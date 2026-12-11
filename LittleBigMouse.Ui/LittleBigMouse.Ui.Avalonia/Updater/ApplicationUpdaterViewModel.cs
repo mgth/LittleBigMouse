@@ -23,28 +23,19 @@ using ReactiveUI;
 namespace LittleBigMouse.Ui.Avalonia.Updater;
 
 
-/// <summary>
-/// The window the updater's own window belongs to, if one is open: the configuration
-/// window. Owned, the updater stays above it and only above it.
-/// </summary>
-public delegate Window? UpdaterOwner();
-
 public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
 {
     IMvvmService _mvvm;
     readonly IMajorAnnouncementStore _announcements;
-    readonly UpdaterOwner _owner;
 
-    public ApplicationUpdaterViewModel(IMvvmService mvvm, UpdaterOwner owner)
-        : this(mvvm, new MajorAnnouncementStore(), owner)
+    public ApplicationUpdaterViewModel(IMvvmService mvvm) : this(mvvm, new MajorAnnouncementStore())
     {
     }
 
-    internal ApplicationUpdaterViewModel(IMvvmService mvvm, IMajorAnnouncementStore announcements, UpdaterOwner owner)
+    internal ApplicationUpdaterViewModel(IMvvmService mvvm, IMajorAnnouncementStore announcements)
     {
         _mvvm = mvvm;
         _announcements = announcements;
-        _owner = owner;
         _newVersionFound = this.WhenAnyValue(
             e => e.CurrentVersion,
             e => e.NewVersion,
@@ -361,10 +352,12 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     }
 
     /// <summary>
-    /// Opens a window on this view-model, owned by the configuration window when that is
-    /// open: above it (at startup the update window opens after it), and below any other
-    /// application, such as the browser its links open. Each window follows the display
-    /// language while it is open, and no longer once closed: nothing outlives it.
+    /// Opens a window on this view-model, in front. It belongs to no other window: closing
+    /// the configuration window leaves it open, and a download it started in view. It is
+    /// not kept above everything either, so the browser its links open comes in front of
+    /// it. At startup it opens after the configuration window, hence above it. Each window
+    /// follows the display language while it is open, and no longer once closed: nothing
+    /// outlives it.
     /// </summary>
     ApplicationUpdaterView Open()
     {
@@ -375,8 +368,8 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         view.Closed += (_, _) => LbmLocalizer.Current.LanguageChanged -= OnLanguageChanged;
         Translate();
 
-        if (_owner() is { IsVisible: true } owner) view.Show(owner);
-        else view.Show();
+        view.Show();
+        view.Activate();
         return view;
     }
 

@@ -158,10 +158,6 @@ internal class Program
             var services = new ServiceCollection();
 
             services.AddSingleton<IApplicationUpdater, ApplicationUpdaterViewModel>();
-            // Resolved at each use, not at construction: the configuration window comes and
-            // goes, and MainService itself takes the updater's factory.
-            services.AddSingleton<UpdaterOwner>(sp =>
-                () => (sp.GetRequiredService<IMainService>() as MainService)?.ControlWindow);
             services.AddSingleton<IIconService, IconService>();
             services.AddSingleton<ILocalizationService>(_ =>
             {

@@ -31,8 +31,8 @@ public class MainBootloader(
             return BootState.Completed;
         }
 
-        // The configuration window first: the update window that may follow belongs to
-        // it and opens above it, rather than under a window opened after it.
+        // The configuration window first: the update window that may follow opens after
+        // it, hence above it, rather than under a window opened after it.
         await mainService.ShowControlAsync();
 
         if (options.AutoUpdate)

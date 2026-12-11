@@ -68,6 +68,32 @@ fn reference_shifts(monitors: &[LinuxMonitor]) -> BTreeMap<String, (i32, i32)> {
         .collect()
 }
 
+/// The number of the last prologue is read without waiting for the one running: the
+/// event loop asks it while a worker holds the gaps for a whole `kscreen-doctor`
+/// (#849 review).
+#[test]
+fn the_prologue_count_is_read_while_a_prologue_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = lbm_agent::gap_guard::GapGuard::new(dir.path().join("journal.json"), true);
+    let reader = guard.clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    guard.apply(
+        &[
+            m("A", 0.0, 0.0, 1920.0, 1080.0),
+            m("B", 1920.0, 0.0, 1920.0, 1080.0),
+        ],
+        |_| {
+            // From another thread, as the event loop would, with the lock held here.
+            let reader = reader.clone();
+            let seen_tx = seen_tx.clone();
+            std::thread::spawn(move || seen_tx.send(reader.prologues()).unwrap());
+            let seen = seen_rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert_eq!(seen, Ok(1), "read at once, and already counted");
+            true
+        },
+    );
+}
+
 fn shifts(monitors: &[LinuxMonitor]) -> BTreeMap<String, (i32, i32)> {
     let shifts: BTreeMap<_, _> = compute_shifts(monitors).into_iter().collect();
     assert_eq!(shifts, reference_shifts(monitors), "matches the reference");

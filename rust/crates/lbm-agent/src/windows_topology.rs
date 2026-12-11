@@ -16,11 +16,7 @@ pub(crate) fn prepare(
             "Scale adjustment is not supported on Windows; disable it before applying.".into(),
         );
     }
-    let mut edited = layout.clone();
-    document.apply(&mut edited);
-    // Stop may have happened after the frontend read its document. Applying positions
-    // must not resurrect that old Enabled flag when the saved layout is rebuilt.
-    edited.options.enabled = layout.options.enabled;
+    let edited = crate::world::positions_from(layout, document);
     let wanted = edited
         .compute_pixel_locations_from_physical(false)
         .into_iter()
@@ -71,6 +67,18 @@ mod tests {
         }
         layout.set_locations_from_system_configuration(true);
         layout
+    }
+
+    /// The document gives positions only: options saved after the frontend read it —
+    /// an excluded list, a Stop — are the layout's, kept (#849 review).
+    #[test]
+    fn the_layouts_options_are_kept_over_the_documents() {
+        let mut current = layout();
+        let read = LayoutDocument::of(&current);
+        current.options.enabled = !current.options.enabled;
+        current.options.excluded_list = vec!["game.exe".into()];
+        let (edited, _) = prepare(&current, &read, false).unwrap();
+        assert_eq!(edited.options, current.options);
     }
 
     #[test]

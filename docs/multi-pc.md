@@ -341,23 +341,36 @@ On a remote (`lbm-hook/src/remote`):
     the window judges a change said while its read is under way once the read is in, by
     the report it was made of — a reload it asked for is not read twice — and takes a
     read only when its outputs are those the agent's layout was made of
-    (`OutputsSignature` in the state; read again otherwise). The signature includes each
-    output's rotation and refresh rate, and on Windows each monitor's profile identity
-    (`source_id`); one Windows read gives the layout, its signature and what a master is
-    told. Before its first report the agent makes no layout, publishes nothing to a
-    master, and records a Stop in the first layout made. What acts on the outputs —
+    (`OutputsSignature` in the state; read again otherwise, and the agent is asked to
+    read again too — `Refresh`, once every few seconds at most). A Discard and reload
+    asked while a read cannot start is kept until a read is taken. The signature
+    includes each output's rotation and refresh rate, and on Windows each monitor's
+    profile identity (`source_id`), rotation and refresh rate; one Windows read of the
+    system gives the layout, its signature and what a master is told. Before its first
+    report the agent makes no layout, says its displays are not read yet (a signature of
+    its own, so the first report always builds), tells a master nothing of its screens,
+    and records the user's last Start or Stop in the first layout made. What acts on the outputs —
     `ApplyTopology`, decided on a fresh report read off the event loop and refused when
     none comes in time, when its revision is not the current one, or when the backend,
     the outputs or the panel each shows differ from those the layout was made of, the
-    edit adopted only once it passed; on Windows checked by the driver off the event
-    loop, then saved, then carried out; the outputs' list and `ChangeOutput`, run off the
-    event loop through the backend answering then; the KWin gaps, opened at Start and put
+    edit adopted only once it passed, positions only (the layout's options as they are
+    then, never the document's); on Windows checked by the driver off the event loop,
+    then — unless the layout was made again meanwhile — the edit made again on the
+    layout as it is and saved, then carried out, and the layout put back if the driver
+    refuses it in the end; the outputs' list and `ChangeOutput`, run off the
+    event loop through the backend answering then and refused when that backend or the
+    panel any output shows is not the one of the list the user acted on; the KWin gaps, opened at Start and put
     back at Stop off the event loop from positions KScreen gives then (none, none
     opened; the journal kept while it gives none, and left to an engine started again
     meanwhile), never consumed by an Apply through another backend — never acts on the
     last report. One display change at a time: a monitor action, a topology change, the
     gaps and the engine's Start hold the displays from their checks to their last write,
-    and a change asked meanwhile is refused (`another display change is under way`). A
+    and a change or a preview asked meanwhile is refused (`another display change is
+    under way`). A Start that waited is sent only if no Start nor Stop came since, the
+    display is not off, and no display change was made meanwhile (the rebuild that
+    change brings starts it again); its gaps are not opened once a Stop came. A
+    `kscreen-doctor` has failed when it exits with an error, as well as when it says
+    "failed". A
     `kscreen-doctor` that did not answer is asked again on its own thread, xrandr
     reporting meanwhile, and a report is KScreen's once it answers). Its
     remote monitors are still placed side

@@ -1087,6 +1087,23 @@ fn no_preview_while_the_display_is_off_or_of_a_foreign_layout() {
 /// again what the user stopped (#849 review: the Stop went to the fallback output's
 /// profile, and the real one started the hook).
 #[test]
+fn a_start_before_the_first_layout_is_recorded_in_it() {
+    let mut h = Harness::new(fast(), None);
+    h.send(Input::UserStart { keep_layout: false });
+    assert!(h.enabled_writes.is_empty(), "no profile to write it to yet");
+
+    // The first report makes the layout of a profile saved disabled: the user's Start
+    // stands.
+    h.world.layout = Some(layout(false));
+    h.set_signature("first-report");
+    h.send(Input::DisplayChanged);
+    h.settle();
+
+    assert_eq!(h.enabled_writes, vec![true]);
+    assert_eq!(h.starts(), 1, "{:?}", h.commands);
+}
+
+#[test]
 fn a_stop_before_the_first_layout_is_recorded_in_it() {
     let mut h = Harness::new(fast(), None);
     h.send(Input::UserStop);

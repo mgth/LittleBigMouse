@@ -1,9 +1,11 @@
 use lbm_ipc::displays::{Output, Outputs};
 use lbm_layout::linux::LinuxMonitor;
 
-pub fn outputs(live: Vec<LinuxMonitor>) -> Outputs {
+/// The outputs `backend` reports, with what a monitor action on them is checked
+/// against (`lbm_display::linux::inventory_signature`).
+pub fn outputs(backend: lbm_display::linux::Backend, live: Vec<LinuxMonitor>) -> Outputs {
     Outputs {
-        signature: lbm_display::linux::display_signature(&live),
+        signature: lbm_display::linux::inventory_signature(backend, &live),
         outputs: live
             .into_iter()
             .map(|m| Output {

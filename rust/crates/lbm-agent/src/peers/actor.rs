@@ -2132,6 +2132,11 @@ impl Actor {
     /// link, and this loop may not. Two sends can overtake each other that way, which
     /// the revision makes harmless — the master keeps the highest.
     fn send_displays(&self, sender: &LinkSender) {
+        // Nothing before this machine's screens were read once: an empty list would say
+        // "no screen" to a master (#849 review). They are sent when they are.
+        if self.revision == 0 {
+            return;
+        }
         let message = Control::Displays {
             revision: self.revision,
             displays: self.displays.clone(),

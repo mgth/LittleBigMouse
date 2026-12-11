@@ -49,10 +49,17 @@ async fn main() -> ExitCode {
 
     let mut service = Service::new(PathBuf::from(directory), Setup::new(None));
     let mut notices = service.take_notices().expect("the notices, once");
-    // The first report, not the cold cache before any probe answered (#849 review).
-    let reading = match discovery.fresh_probe().and_then(|probe| probe()) {
-        Some(report) => report.into(),
-        None => discovery.read(),
+    // The first report, not the cold cache before any probe answered — however long
+    // the tools take: a KScreen that times out leaves XRandR to answer after the read's
+    // own deadline (#849 review).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let reading = loop {
+        if let Some(report) = discovery.fresh_probe().and_then(|probe| probe()) {
+            break report.into();
+        }
+        if discovery.has_read() || std::time::Instant::now() >= deadline {
+            break discovery.read();
+        }
     };
     service.local_displays(discovery.peer_displays(&reading));
     let on = service.request(PeerRequest::Set {

@@ -81,7 +81,10 @@ impl AgentWorld for OutputWorld {
     fn display_outputs(
         &mut self,
     ) -> Result<lbm_agent::world::Job<lbm_ipc::displays::Outputs>, String> {
-        lbm_agent::world::done(Ok(lbm_agent::displays::outputs(self.live.clone())))
+        lbm_agent::world::done(Ok(lbm_agent::displays::outputs(
+            lbm_display::linux::Backend::KScreen,
+            self.live.clone(),
+        )))
     }
     fn change_output(
         &mut self,
@@ -123,7 +126,7 @@ impl AgentWorld for OutputWorld {
                 }
             },
         )
-        .map(lbm_agent::displays::outputs);
+        .map(|live| lbm_agent::displays::outputs(Backend::KScreen, live));
         lbm_agent::world::done(result)
     }
 }
@@ -1370,7 +1373,10 @@ impl AgentWorld for Stalled {
         let held = self.held.clone();
         Ok(Box::new(move || {
             drop(held.lock().unwrap());
-            Ok(lbm_agent::displays::outputs(Vec::new()))
+            Ok(lbm_agent::displays::outputs(
+                lbm_display::linux::Backend::KScreen,
+                Vec::new(),
+            ))
         }))
     }
     fn apply_topology(
@@ -1445,16 +1451,22 @@ async fn stalled_display_tools_hold_back_no_other_request() {
             "Signature":"", "Connector":"DP-1", "Change":"Detach"}),
         )
         .await;
+    // A preview starts the hook: not between the change's checks and its writes.
+    let preview = frontend
+        .send(json!({"Method":"Preview", "LayoutId":"x",
+            "Document": lbm_store::LayoutDocument::of(&lbm_layout::model::Layout::new(
+                lbm_layout::model::LayoutOptions::default()))}))
+        .await;
     // Answered while both wait.
     let mut early = std::collections::BTreeMap::new();
-    while early.len() < 3 {
+    while early.len() < 4 {
         let frame = frontend.receive().await;
         if let Some(id) = frame["Id"].as_u64() {
             early.insert(id, frame);
         }
     }
     assert!(early.contains_key(&snapshot), "{early:?}");
-    for refused in [second, change] {
+    for refused in [second, change, preview] {
         let why = early[&refused]["Error"].as_str().unwrap_or_default();
         assert!(why.contains("under way"), "{:?}", early[&refused]);
     }
@@ -2418,7 +2430,7 @@ fn a_gap_journal_is_kept_while_the_positions_cannot_be_read() {
     assert!(world.recover_stale().is_none());
     assert!(world.restore_after_engine().is_none());
     assert!(
-        world.engine_prologue().is_none(),
+        world.engine_prologue(Box::new(|| true)).is_none(),
         "no gap opened on positions unknown"
     );
     assert!(file.exists());

@@ -135,6 +135,14 @@ impl Refresh {
         self.generation == generation
     }
 
+    /// Whether a read made of `outputs` is of other outputs than the agent says its
+    /// layout was made of. Not when either side does not say them.
+    pub fn outputs_disagree(&self, outputs: Option<&str>) -> bool {
+        self.stamp.as_ref().is_some_and(|stamp| {
+            matches!((stamp.outputs.as_deref(), outputs), (Some(agent), Some(read)) if agent != read)
+        })
+    }
+
     pub fn complete(&mut self, generation: u64, layout_id: &str) -> bool {
         self.complete_with(generation, layout_id, None)
     }
@@ -148,10 +156,7 @@ impl Refresh {
         layout_id: &str,
         outputs: Option<&str>,
     ) -> bool {
-        let other_outputs = self.stamp.as_ref().is_some_and(|stamp| {
-            matches!((stamp.outputs.as_deref(), outputs), (Some(agent), Some(read)) if agent != read)
-        });
-        if other_outputs
+        if self.outputs_disagree(outputs)
             || !self.accepts(generation)
             || self.stamp.as_ref().is_some_and(|stamp| {
                 stamp

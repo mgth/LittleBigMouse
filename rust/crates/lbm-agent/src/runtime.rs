@@ -149,15 +149,18 @@ pub struct Agent<W> {
     display_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// A Start once the displays are free and its prologue done, with its generation
     /// ([`Self::start_generation`]) and the display change kept off until it is sent.
-    started: UnboundedSender<(u64, Reserved)>,
-    started_rx: Option<UnboundedReceiver<(u64, Reserved)>>,
+    started: UnboundedSender<Started>,
+    started_rx: Option<UnboundedReceiver<Started>>,
     /// Counts the Starts and Stops: a Start that comes back from waiting after a later
-    /// Start or Stop is not sent.
-    start_generation: u64,
+    /// Start or Stop is not sent, and its prologue moves nothing.
+    start_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Says a display change made by a job, and counts them: a Start that waited
+    /// through one is not sent on the layout of before (#849 review).
+    moved: DisplaysMoved,
     /// Topology changes checked off the event loop, back to be saved and adopted
-    /// ([`crate::world::Applied::SaveThen`]).
-    commits: UnboundedSender<Commit>,
-    commits_rx: Option<UnboundedReceiver<Commit>>,
+    /// ([`crate::world::Applied::SaveThen`]), or put back.
+    commits: UnboundedSender<Committing>,
+    commits_rx: Option<UnboundedReceiver<Committing>>,
     /// The property panel's monitor control, when this agent offers it
     /// (`with_monitor_control`); the lock is also the one DDC/CI bus of this machine, so
     /// the input switching holds it too, with or without a panel to serve.
@@ -264,6 +267,7 @@ impl<W: AgentWorld> Agent<W> {
         let (freshened, freshened_rx) = tokio::sync::mpsc::unbounded_channel();
         let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
         let (commits, commits_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hook_inputs = inputs.clone();
         Agent {
             reconciler: Reconciler::new(timings),
             world,
@@ -298,7 +302,11 @@ impl<W: AgentWorld> Agent<W> {
             display_lock: Default::default(),
             started,
             started_rx: Some(started_rx),
-            start_generation: 0,
+            start_generation: Default::default(),
+            moved: DisplaysMoved {
+                inputs: hook_inputs,
+                count: Default::default(),
+            },
             commits,
             commits_rx: Some(commits_rx),
             vcp: Default::default(),
@@ -877,12 +885,12 @@ impl<W: AgentWorld> Agent<W> {
                     match self.world.change_output(&connector, change, &signature) {
                         Err(error) => Err(error),
                         Ok(job) => {
-                            let inputs = self.inputs.clone();
+                            let moved = self.moved.clone();
                             tokio::spawn(async move {
                                 let _reserved = reservation;
                                 let result = run_job(job).await;
                                 // Even a failed tool may have partially changed the desktop.
-                                let _ = inputs.send(Input::DisplayChanged);
+                                moved.say();
                                 client.send(api::answer(
                                     id,
                                     result.and_then(|outputs| {
@@ -974,7 +982,8 @@ impl<W: AgentWorld> Agent<W> {
                     // unless the outputs the edit names are no longer the ones reported,
                     // when the layout itself is out of date (#849 review).
                     let stale = self.world.take_stale_displays();
-                    let changed = (!dry_run || stale).then(|| self.inputs.clone());
+                    let changed = (!dry_run || stale).then(|| self.moved.clone());
+                    let revision = state.layout_revision;
                     let job = match decided {
                         Ok(job) => job,
                         Err(error) => Box::new(move || Err(error)) as crate::world::Job<_>,
@@ -983,16 +992,22 @@ impl<W: AgentWorld> Agent<W> {
                     tokio::spawn(async move {
                         let reserved = reservation;
                         match run_job(job).await {
-                            Ok(crate::world::Applied::SaveThen { layout, apply }) => {
+                            Ok(crate::world::Applied::SaveThen {
+                                layout_id,
+                                document,
+                                apply,
+                            }) => {
                                 // Saved and adopted on the loop, then carried out.
-                                let _ = commits.send(Commit {
-                                    layout,
+                                let _ = commits.send(Committing::Commit(Commit {
+                                    layout_id,
+                                    document,
+                                    revision,
                                     apply,
                                     reserved,
                                     id,
                                     client,
                                     changed,
-                                });
+                                }));
                             }
                             done => {
                                 let result = done.map(|applied| match applied {
@@ -1005,6 +1020,11 @@ impl<W: AgentWorld> Agent<W> {
                     });
                     return;
                 }
+            }
+            // The preview starts the hook: not between a display change's checks and its
+            // writes (#849 review).
+            Request::Preview { .. } if self.display_lock.try_lock().is_err() => {
+                Err(DISPLAYS_BUSY.to_owned())
             }
             Request::Preview {
                 layout_id,
@@ -2013,13 +2033,13 @@ impl<W: AgentWorld> Agent<W> {
         // built on top (C#: LinuxDisplayController's constructor).
         // Off the event loop, on the positions as they are then (#849 review).
         if let Some(job) = self.world.recover_stale() {
-            let inputs = self.inputs.clone();
+            let moved = self.moved.clone();
             let lock = self.display_lock.clone();
             tokio::spawn(async move {
                 let _reserved = lock.lock_owned().await;
                 if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
                     eprintln!("[lbm-agent] restored the outputs a previous run left gapped");
-                    let _ = inputs.send(Input::DisplayChanged);
+                    moved.say();
                 }
             });
         }
@@ -2083,7 +2103,7 @@ impl<W: AgentWorld> Agent<W> {
                     }
                 } => {
                     match back {
-                        Some((generation, reserved)) => self.started(generation, reserved),
+                        Some(started) => self.started(started),
                         None => started = None,
                     }
                     continue;
@@ -2450,9 +2470,20 @@ impl<W: AgentWorld> Agent<W> {
     }
 
     /// A Start back from waiting for the displays: sent unless a Start or a Stop came
-    /// since, the displays kept for it until it is.
-    fn started(&mut self, generation: u64, reserved: Reserved) {
-        if generation == self.start_generation {
+    /// since, the display went off, or a display change was made meanwhile — then the
+    /// zones are of a desktop that is going away, and the rebuild that change brings
+    /// starts the engine again (#849 review). The displays are kept for it until then.
+    fn started(&mut self, started: Started) {
+        let Started {
+            generation,
+            moves,
+            reserved,
+        } = started;
+        use std::sync::atomic::Ordering::SeqCst;
+        if generation == self.start_generation.load(SeqCst)
+            && moves == self.moved.count.load(SeqCst)
+            && !self.reconciler.suspended()
+        {
             self.load_and_run();
         }
         drop(reserved);
@@ -2460,22 +2491,46 @@ impl<W: AgentWorld> Agent<W> {
 
     /// A topology change checked off the event loop: saved and adopted here, then
     /// carried out off it.
-    fn commit(&mut self, commit: Commit) {
+    ///
+    /// Refused when the layout was made again since it was asked for; made again on the
+    /// layout as it is, so what was saved meanwhile stays; put back when the placements
+    /// are refused in the end (#849 review).
+    fn commit(&mut self, committing: Committing) {
+        let commit = match committing {
+            Committing::Commit(commit) => commit,
+            Committing::RollBack(previous) => return self.world.roll_back_topology(previous),
+        };
         let Commit {
-            layout,
+            layout_id,
+            document,
+            revision,
             apply,
             reserved,
             id,
             client,
             changed,
         } = commit;
-        if let Err(error) = self.world.commit_topology(layout) {
-            client.send(api::answer(id, Err(error)));
+        if revision != self.reconciler.rebuild_count() {
+            client.send(api::answer(
+                id,
+                Err("the displays changed; reload the layout before applying".into()),
+            ));
             return;
         }
+        let previous = match self.world.commit_topology(&layout_id, &document) {
+            Ok(previous) => previous,
+            Err(error) => {
+                client.send(api::answer(id, Err(error)));
+                return;
+            }
+        };
+        let back = self.commits.clone();
         tokio::spawn(async move {
             let _reserved = reserved;
             let result = run_job(apply).await;
+            if result.is_err() {
+                let _ = back.send(Committing::RollBack(previous));
+            }
             topology_answered(id, &client, result, false, changed);
         });
     }
@@ -2484,7 +2539,9 @@ impl<W: AgentWorld> Agent<W> {
         match effect {
             Effect::Start => {
                 self.look_for_input_sharing("the engine starts");
-                self.start_generation += 1;
+                use std::sync::atomic::Ordering::SeqCst;
+                let generation = self.start_generation.fetch_add(1, SeqCst) + 1;
+                let moves = self.moved.count.load(SeqCst);
                 let Some((_, foreign)) = self.world.zones() else {
                     return;
                 };
@@ -2495,15 +2552,16 @@ impl<W: AgentWorld> Agent<W> {
                 let prologue = if foreign {
                     None
                 } else {
-                    self.world.engine_prologue()
+                    let current = self.start_generation.clone();
+                    self.world
+                        .engine_prologue(Box::new(move || current.load(SeqCst) == generation))
                 };
                 match (prologue, self.reserve_display()) {
                     (None, Some(_free)) => self.load_and_run(),
                     (prologue, reserved) => {
                         let lock = self.display_lock.clone();
                         let started = self.started.clone();
-                        let inputs = self.inputs.clone();
-                        let generation = self.start_generation;
+                        let said = self.moved.clone();
                         tokio::spawn(async move {
                             let reserved = match reserved {
                                 Some(reserved) => reserved,
@@ -2522,9 +2580,13 @@ impl<W: AgentWorld> Agent<W> {
                                 eprintln!(
                                     "[lbm-agent] outputs moved for the engine: waiting for them"
                                 );
-                                let _ = inputs.send(Input::DisplayChanged);
+                                said.say();
                             } else {
-                                let _ = started.send((generation, reserved));
+                                let _ = started.send(Started {
+                                    generation,
+                                    moves,
+                                    reserved,
+                                });
                             }
                         });
                     }
@@ -2562,7 +2624,8 @@ impl<W: AgentWorld> Agent<W> {
             Effect::Stop => {
                 eprintln!("[lbm-agent] -> Stop");
                 // A Start still waiting is not sent after it.
-                self.start_generation += 1;
+                self.start_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.hook.send(protocol::frame(&[Command::Stop]));
                 // Nobody to deliver it to: end the hook this agent launched instead (C#:
                 // a lost IPC Stop falls back to stopping the process).
@@ -2576,12 +2639,12 @@ impl<W: AgentWorld> Agent<W> {
                 // The epilogue: the outputs go back where they were (C#: StopAsync).
                 // Off the event loop, on the positions as they are then (#849 review).
                 if let Some(job) = self.world.restore_after_engine() {
-                    let inputs = self.inputs.clone();
+                    let moved = self.moved.clone();
                     let lock = self.display_lock.clone();
                     tokio::spawn(async move {
                         let _reserved = lock.lock_owned().await;
                         if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
-                            let _ = inputs.send(Input::DisplayChanged);
+                            moved.say();
                         }
                     });
                 }
@@ -2655,12 +2718,45 @@ const DISPLAYS_BUSY: &str = "another display change is under way; try again once
 /// A topology change checked off the event loop, to be saved and adopted on it before
 /// `apply` carries it out ([`crate::world::Applied::SaveThen`]).
 struct Commit {
-    layout: Box<lbm_layout::model::Layout>,
+    layout_id: String,
+    document: Box<lbm_store::LayoutDocument>,
+    /// The layout revision it was asked of.
+    revision: u64,
     apply: crate::world::Job<Vec<String>>,
     reserved: Option<Reserved>,
     id: u64,
     client: api::Client,
-    changed: Option<UnboundedSender<Input>>,
+    changed: Option<DisplaysMoved>,
+}
+
+/// Back to the event loop from a topology change's jobs.
+enum Committing {
+    /// Checked: to be saved and adopted, then carried out.
+    Commit(Commit),
+    /// Refused in the end: the layout as it was before the commit.
+    RollBack(Box<lbm_layout::model::Layout>),
+}
+
+/// A Start back from waiting for the displays ([`Agent::started`]).
+struct Started {
+    generation: u64,
+    /// Display changes said when it was decided ([`DisplaysMoved::count`]).
+    moves: u64,
+    reserved: Reserved,
+}
+
+/// Says a display change a job made, and counts it.
+#[derive(Clone)]
+struct DisplaysMoved {
+    inputs: UnboundedSender<Input>,
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl DisplaysMoved {
+    fn say(&self) {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.inputs.send(Input::DisplayChanged);
+    }
 }
 
 /// A topology change's answer: the commands, run or not, logged and sent; and the
@@ -2670,7 +2766,7 @@ fn topology_answered(
     client: &api::Client,
     result: Result<Vec<String>, String>,
     dry_run: bool,
-    changed: Option<UnboundedSender<Input>>,
+    changed: Option<DisplaysMoved>,
 ) {
     let result = result.map(|commands| {
         for line in &commands {
@@ -2683,8 +2779,8 @@ fn topology_answered(
         // remember what it asked for to label it.
         serde_json::json!({ "Commands": commands, "DryRun": dry_run })
     });
-    if let Some(inputs) = changed {
-        let _ = inputs.send(Input::DisplayChanged);
+    if let Some(moved) = changed {
+        moved.say();
     }
     client.send(api::answer(id, result));
 }

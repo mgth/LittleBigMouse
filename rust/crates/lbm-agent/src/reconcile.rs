@@ -250,10 +250,10 @@ pub struct Reconciler {
     resume_after: Vec<u64>,
     last_built_signature: String,
     rebuild_count: u64,
-    /// The user stopped before there was a layout to record it in — the displays not
-    /// read yet: recorded in the first one made, so its profile does not start again
-    /// what the user stopped (#849 review).
-    stop_unrecorded: bool,
+    /// The user stopped or started before there was a layout to record it in — the
+    /// displays not read yet: recorded in the first one made, so that its profile does
+    /// not undo what the user asked (#849 review). The last one asked.
+    unrecorded: Option<bool>,
     watchdog_generation: u64,
     watchdog: Watchdog,
     /// A frontend's edit is what the hook runs.
@@ -273,7 +273,7 @@ impl Reconciler {
             resume_after: Vec::new(),
             last_built_signature: String::new(),
             rebuild_count: 0,
-            stop_unrecorded: false,
+            unrecorded: None,
             watchdog_generation: 0,
             watchdog: Watchdog::default(),
             previewing: false,
@@ -537,10 +537,11 @@ impl Reconciler {
     fn rebuild(&mut self, world: &mut impl World, out: &mut Vec<Effect>) {
         world.rebuild_layout();
         self.rebuild_count += 1;
-        if self.stop_unrecorded && world.layout().is_some_and(|l| !l.is_virtual) {
-            self.stop_unrecorded = false;
-            world.set_enabled(false);
-            out.push(Effect::SaveEnabled);
+        if world.layout().is_some_and(|l| !l.is_virtual) {
+            if let Some(enabled) = self.unrecorded.take() {
+                world.set_enabled(enabled);
+                out.push(Effect::SaveEnabled);
+            }
         }
         out.push(Effect::Wallpaper);
     }
@@ -610,8 +611,10 @@ impl Reconciler {
     fn user_start(&mut self, keep_layout: bool, world: &mut impl World, out: &mut Vec<Effect>) {
         // What is started is the current layout (an editor's edit is applied to it first).
         self.stop_previewing(world);
-        self.stop_unrecorded = false;
-        let Some(layout) = world.layout() else { return };
+        let Some(layout) = world.layout() else {
+            self.unrecorded = Some(true);
+            return;
+        };
         if layout.is_virtual {
             out.push(Effect::Start);
             return;
@@ -635,7 +638,7 @@ impl Reconciler {
             world.set_enabled(false);
             out.push(Effect::SaveEnabled);
         } else {
-            self.stop_unrecorded = true;
+            self.unrecorded = Some(false);
         }
         out.push(Effect::Stop);
     }

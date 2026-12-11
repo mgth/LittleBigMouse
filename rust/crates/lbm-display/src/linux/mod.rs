@@ -399,6 +399,37 @@ pub fn display_signature(monitors: &[LinuxMonitor]) -> String {
         .join("|")
 }
 
+/// What a monitor action is checked against: [`backend_signature`] of the backend that
+/// answers, followed by the panel each output shows (its EDID's codes and serials). The
+/// list the user acted on is the one of these panels through this backend: a panel
+/// replaced on the same output at the same geometry, or another backend answering, and
+/// the action is refused (#849 review: the replacement was detached from the old list).
+pub fn inventory_signature(backend: Backend, outputs: &[LinuxMonitor]) -> String {
+    let mut panels: Vec<String> = outputs
+        .iter()
+        .map(|m| {
+            let edid = m.edid.as_ref();
+            let field = |f: fn(&lbm_layout::linux::LinuxEdid) -> Option<&String>| {
+                edid.and_then(f).cloned().unwrap_or_default()
+            };
+            format!(
+                "{}={}:{}:{}:{}",
+                m.connector_name,
+                field(|e| e.manufacturer_code.as_ref()),
+                field(|e| e.product_code.as_ref()),
+                field(|e| e.serial.as_ref()),
+                field(|e| e.serial_number.as_ref()),
+            )
+        })
+        .collect();
+    panels.sort();
+    format!(
+        "{}@{}",
+        backend_signature(Some(backend), outputs),
+        panels.join(",")
+    )
+}
+
 /// An output as the domain oracle's `input.json` holds it (C# `OracleInput`, and
 /// `DisplayDump.Display` on the C# side of `--dump-displays`).
 pub fn display_json(m: &LinuxMonitor) -> serde_json::Value {
@@ -448,5 +479,36 @@ mod signature_tests {
         assert_ne!(signature(&output), signature(&rotated));
         assert_ne!(signature(&output), signature(&faster));
         assert_eq!(signature(&output), signature(&output.clone()));
+    }
+
+    /// What a monitor action is checked against tells another panel on the same output
+    /// at the same geometry, and another backend, from the list the user acted on.
+    #[test]
+    fn another_panel_or_another_backend_is_another_inventory() {
+        let output = LinuxMonitor {
+            connector_name: "DP-1".into(),
+            edid: Some(lbm_layout::linux::LinuxEdid {
+                manufacturer_code: Some("SAM".into()),
+                product_code: Some("1".into()),
+                serial: Some("A".into()),
+                ..Default::default()
+            }),
+            ..LinuxMonitor::fallback()
+        };
+        let mut replaced = output.clone();
+        replaced.edid.as_mut().unwrap().serial = Some("B".into());
+        let inventory = |b, o: &LinuxMonitor| inventory_signature(b, std::slice::from_ref(o));
+        assert_ne!(
+            inventory(Backend::KScreen, &output),
+            inventory(Backend::KScreen, &replaced)
+        );
+        assert_ne!(
+            inventory(Backend::KScreen, &output),
+            inventory(Backend::XRandR, &output)
+        );
+        assert_eq!(
+            inventory(Backend::KScreen, &output),
+            inventory(Backend::KScreen, &output.clone())
+        );
     }
 }

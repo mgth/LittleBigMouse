@@ -172,6 +172,9 @@ pub struct GapGuard {
     needed: bool,
     /// Prologues run so far, under the lock every write to the outputs takes.
     prologues: std::sync::Arc<std::sync::Mutex<u64>>,
+    /// The same number, read without the lock: the event loop asks it while a worker
+    /// may hold the lock for a whole `kscreen-doctor` (#849 review: 650 ms).
+    counted: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl GapGuard {
@@ -182,6 +185,7 @@ impl GapGuard {
             journal,
             needed: is_wayland_kde() && !evdev_likely_active(),
             prologues: std::sync::Arc::default(),
+            counted: std::sync::Arc::default(),
         }
     }
 
@@ -191,6 +195,7 @@ impl GapGuard {
             journal,
             needed,
             prologues: std::sync::Arc::default(),
+            counted: std::sync::Arc::default(),
         }
     }
 
@@ -206,7 +211,7 @@ impl GapGuard {
 
     /// The number of the last prologue, for [`Self::restore_since`].
     pub fn prologues(&self) -> u64 {
-        *self.lock()
+        self.counted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
@@ -221,6 +226,8 @@ impl GapGuard {
         }
         let mut prologues = self.lock();
         *prologues += 1;
+        self.counted
+            .store(*prologues, std::sync::atomic::Ordering::SeqCst);
         let enabled: Vec<LinuxMonitor> = monitors.iter().filter(|m| m.enabled).cloned().collect();
         let Some((journal, args)) = plan_apply(&enabled, &load(&self.journal)) else {
             return false;
@@ -320,9 +327,11 @@ pub fn run_kscreen_doctor(args: &[String]) -> bool {
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     // With a deadline: a compositor that does not answer must not hold the gaps' lock
     // for ever (#849 review).
-    match lbm_display::linux::probe::run_with_stderr("kscreen-doctor", &borrowed, KSCREEN_DOCTOR) {
-        Some(said) if !said.to_lowercase().contains("failed") => true,
-        Some(said) => {
+    // Succeeded by its exit code and by its words: either alone has said "done" while
+    // the output stayed where it was, and the journal went with it (#849 review).
+    match lbm_display::linux::probe::run_checked("kscreen-doctor", &borrowed, KSCREEN_DOCTOR) {
+        Some((true, said)) if !said.to_lowercase().contains("failed") => true,
+        Some((_, said)) => {
             eprintln!(
                 "[lbm-agent] kscreen-doctor {} failed: {said}",
                 args.join(" ")

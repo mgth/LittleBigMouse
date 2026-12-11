@@ -412,10 +412,13 @@ pub fn change(backend: super::Backend, change_: Change, connector: &str) -> Resu
     }
     let (program, args) = command(backend, change_, connector);
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(output) = super::probe::run_with_stderr(program, &borrowed, APPLYING) else {
+    let Some((succeeded, output)) = super::probe::run_checked(program, &borrowed, APPLYING) else {
         return Err(format!("{program} {} did not answer", args.join(" ")));
     };
-    if output.to_lowercase().contains("failed") {
+    // By its exit code as well as by its words: `kscreen-doctor` says "failed" and
+    // exits 0 when the compositor rejects a configuration, and exits 1 without saying
+    // it when there is no compositor to talk to (#849 review).
+    if !succeeded || output.to_lowercase().contains("failed") {
         return Err(format!(
             "{program} {} failed: {}",
             args.join(" "),
@@ -441,9 +444,9 @@ pub fn change_checked(
         || backend.connected_outputs(),
         |program, args| {
             let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
-            let text = super::probe::run_with_stderr(program, &borrowed, APPLYING)
+            let (succeeded, text) = super::probe::run_checked(program, &borrowed, APPLYING)
                 .ok_or_else(|| format!("{program} failed or did not answer"))?;
-            if text.to_lowercase().contains("failed") {
+            if !succeeded || text.to_lowercase().contains("failed") {
                 return Err(text);
             }
             Ok(())
@@ -460,7 +463,7 @@ pub fn change_checked_with(
     run: impl FnOnce(&str, &[String]) -> Result<(), String>,
 ) -> Result<Vec<LinuxMonitor>, String> {
     let before = query()?;
-    if super::display_signature(&before) != signature {
+    if super::inventory_signature(backend, &before) != signature {
         return Err("the displays changed; refresh the output list".into());
     }
     let matches: Vec<_> = before
@@ -553,10 +556,13 @@ const APPLYING: std::time::Duration = std::time::Duration::from_secs(10);
 /// the config**: the only failure signal is the word "failed" on its output.
 fn run_for_real(program: &str, arguments: &[String]) -> Result<(), String> {
     let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let Some(output) = super::probe::run_with_stderr(program, &args, APPLYING) else {
+    let Some((succeeded, output)) = super::probe::run_checked(program, &args, APPLYING) else {
         return Err(format!("{program} {} did not answer", args.join(" ")));
     };
-    if output.to_lowercase().contains("failed") {
+    // By its exit code as well as by its words: `kscreen-doctor` says "failed" and
+    // exits 0 when the compositor rejects a configuration, and exits 1 without saying
+    // it when there is no compositor to talk to (#849 review).
+    if !succeeded || output.to_lowercase().contains("failed") {
         return Err(format!(
             "{program} {} failed: {}",
             args.join(" "),

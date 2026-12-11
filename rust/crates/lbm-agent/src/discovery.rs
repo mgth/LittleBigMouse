@@ -109,12 +109,22 @@ impl Discovery {
     pub fn read(&self) -> Reading {
         match self {
             #[cfg(windows)]
-            Discovery::Windows => Reading {
-                report: (None, None),
-                signature: lbm_display::windows::current_display_signature(),
-                tree: lbm_display::windows::discover()
-                    .map_err(|error| eprintln!("[lbm-agent] display discovery failed: {error}"))
-                    .ok(),
+            // The tree and its signature from one read (#849 review: a second
+            // enumeration could see a dock changed meanwhile).
+            Discovery::Windows => match lbm_display::windows::discover_with_signature() {
+                Ok((tree, signature)) => Reading {
+                    report: (None, None),
+                    signature,
+                    tree: Some(tree),
+                },
+                Err(error) => {
+                    eprintln!("[lbm-agent] display discovery failed: {error}");
+                    Reading {
+                        report: (None, None),
+                        signature: lbm_display::windows::current_display_signature(),
+                        tree: None,
+                    }
+                }
             },
             _ => self.report().into(),
         }
@@ -203,9 +213,23 @@ impl Discovery {
                                 None,
                             )
                         });
+                        // With its rotation and refresh rate: both change the layout or
+                        // what a master is told, and neither is in the C# signature.
+                        let mode = m
+                            .active_connection
+                            .as_ref()
+                            .and_then(|c| c.adapter.current_mode.as_ref())
+                            .map(|mode| {
+                                format!("r{}f{}", mode.display_orientation, mode.display_frequency)
+                            })
+                            .unwrap_or_default();
                         (
                             m.id.clone(),
-                            Some(format!("{}~{}", m.source_id, panel.unwrap_or_default())),
+                            Some(format!(
+                                "{}~{}~{mode}",
+                                m.source_id,
+                                panel.unwrap_or_default()
+                            )),
                         )
                     })),
                     // Unknown, as the signature of a backend that does not answer.

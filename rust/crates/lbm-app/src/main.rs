@@ -162,6 +162,13 @@ struct App {
     /// reads the displays again, once that read is in.
     report_read: u64,
     report_newer: u64,
+    /// The user asked to discard the edits and read the displays: kept until a read is
+    /// taken, so that a read refused while the agent settles is made again without
+    /// asking a second time (#849 review).
+    discarding: bool,
+    /// When the agent was last asked to read the displays again, its layout made of
+    /// other outputs than this window's read.
+    asked_agent_to_read: Option<std::time::Instant>,
     retry_display_at: std::time::Instant,
     display_error: Option<String>,
     /// Everything the agent has said, and the requests still out.
@@ -704,6 +711,8 @@ impl App {
             detecting: None,
             report_read: 0,
             report_newer: 0,
+            discarding: false,
+            asked_agent_to_read: None,
             retry_display_at: std::time::Instant::now(),
             display_error: None,
             layout: None,
@@ -954,6 +963,8 @@ impl App {
     }
 
     fn read_displays(&mut self, ctx: &egui::Context, discard_edits: bool) {
+        self.discarding |= discard_edits;
+        let discard_edits = self.discarding;
         if self.detecting.is_some() || std::time::Instant::now() < self.retry_display_at {
             return;
         }
@@ -1196,6 +1207,23 @@ impl App {
         let id = self.send(method, extra);
         self.held_pending.insert(id, held);
         self.previewed = Some((document, std::time::Instant::now()));
+    }
+
+    /// This window's read and the agent's layout are of other outputs: the agent is
+    /// asked to read them again too — it may hold a report from before a backend came
+    /// back, with no display event to make it read again (#849 review). Once every few
+    /// seconds at most, while they disagree.
+    fn ask_agent_to_read(&mut self) {
+        let now = std::time::Instant::now();
+        if self.requests.is_none()
+            || self
+                .asked_agent_to_read
+                .is_some_and(|asked| now < asked + std::time::Duration::from_secs(5))
+        {
+            return;
+        }
+        self.asked_agent_to_read = Some(now);
+        self.send("Refresh", serde_json::json!({}));
     }
 
     /// A report of this machine's outputs differs from the one before it: the displays
@@ -1677,6 +1705,20 @@ impl App {
         debug_assert_eq!(method, "SaveOptions");
         // Made over what was read, and before anything was, over what would be.
         let store = self.read_from.clone().unwrap_or_else(|| self.store());
+        // An agent connected that will not be written to: the change is taken back here
+        // and now, the layout's other edits kept, and why is said — not left showing as
+        // if saved until a read nothing may come to (#849 review).
+        if self.requests.is_some() && self.agent_store().as_deref() != Some(store.as_str()) {
+            if let Some(layout) = self.layout.as_mut() {
+                let before = before.clone();
+                layout.edit_options(|o| *o = before);
+            }
+            if excluded_changed {
+                self.excluded = lbm_app::settings::read_excluded(self.excluded_file());
+            }
+            self.agent.refused = Some(AGENT_STORE_UNSAID.to_owned());
+            return;
+        }
         self.pending_options.add(extra, Some(&store));
         self.send_pending_options();
     }
@@ -3525,11 +3567,15 @@ impl eframe::App for App {
                         // The agent's layout, made of the same outputs: a report the
                         // agent has not taken, or no longer has, is read again (#849
                         // review: XRandR kept here, KScreen there).
+                        let disagrees = self.refresh.outputs_disagree(read.outputs.as_deref());
                         if !self.refresh.complete_with(
                             generation,
                             &layout.id,
                             read.outputs.as_deref(),
                         ) {
+                            if disagrees {
+                                self.ask_agent_to_read();
+                            }
                             self.retry_display_at =
                                 std::time::Instant::now() + std::time::Duration::from_millis(500);
                             self.display_error =
@@ -3537,6 +3583,7 @@ impl eframe::App for App {
                             continue;
                         }
                         self.took_report(read.number);
+                        self.discarding = false;
                         self.pending_options.apply(&mut layout.options);
                         let excluded = self.pending_options.excluded().or(excluded);
                         self.saved = Some(lbm_app::saved::Reference::of(&layout));
@@ -4275,6 +4322,31 @@ mod lifecycle_tests {
         assert!(!app.refresh.pending());
         app.report_changed(7);
         assert!(app.refresh.pending());
+    }
+
+    /// A read of other outputs than the agent's layout asks the agent to read them
+    /// again — once in a while, not at every frame (#849 review).
+    #[test]
+    fn a_disagreement_with_the_agent_asks_it_to_read_once_in_a_while() {
+        let mut app = App::with_config(egui::Context::default(), None);
+        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        app.requests = Some(requests);
+        app.ask_agent_to_read();
+        app.ask_agent_to_read();
+        let first = incoming.try_recv().expect("asked");
+        assert!(format!("{first:?}").contains("Refresh"), "{first:?}");
+        assert!(incoming.try_recv().is_err(), "not again so soon");
+    }
+
+    /// Discard and reload, asked while a read cannot start, is kept for the read that
+    /// does — not lost to a retry that would keep the edits (#849 review).
+    #[test]
+    fn a_reload_asked_for_is_kept_until_a_read_is_taken() {
+        let mut app = App::with_config(egui::Context::default(), None);
+        app.detecting = Some(1);
+        app.read_displays(&egui::Context::default(), true);
+        app.read_displays(&egui::Context::default(), false);
+        assert!(app.discarding, "the retry still discards");
     }
 
     /// The agent connected says where it reads, and it is where the layout was read.
@@ -5172,6 +5244,10 @@ mod lifecycle_tests {
 
             app.excluded = Some(vec![r"\steamapps\".to_owned()]);
             let before = app.layout.as_ref().unwrap().options.clone();
+            app.layout
+                .as_mut()
+                .unwrap()
+                .edit_options(|o| o.start_minimized = !before.start_minimized);
             app.save_options(&before, true);
             let mut written = Vec::new();
             while let Ok((_, method, extra)) = receiver.try_recv() {
@@ -5194,7 +5270,17 @@ mod lifecycle_tests {
                 sent == 0,
                 "agent: {agent}"
             );
-            assert_eq!(app.refresh.pending(), sent == 0, "agent: {agent}");
+            let options = &app.layout.as_ref().unwrap().options;
+            assert_eq!(
+                options.start_minimized != before.start_minimized,
+                sent == 1,
+                "taken back at once, or kept as sent — agent: {agent}"
+            );
+            assert_eq!(
+                app.excluded.as_deref() == Some(&[r"\steamapps\".to_owned()][..]),
+                sent == 1,
+                "agent: {agent}"
+            );
 
             // Nor any document made of this window's profile (#849 review: Save, Apply
             // and Preview carried it to an agent on another folder).

@@ -307,6 +307,33 @@ async fn two_machines_pair_once_both_users_accept_and_stay_paired_after_a_restar
     tower.until(|s| linked(s, &desk_id)).await;
 }
 
+/// Before this machine's screens were read once, a master that links is told nothing
+/// of them — an empty list would say "no screen" — and is told them once they are
+/// (#849 review).
+#[tokio::test]
+async fn a_remote_tells_its_screens_only_once_they_were_read() {
+    let master_dir = tempfile::tempdir().unwrap();
+    let master = Identity::load_or_create(master_dir.path()).unwrap();
+    let tower_dir = tempfile::tempdir().unwrap();
+    pair(tower_dir.path(), master.fingerprint(), "", Role::Master);
+    let mut tower = Node::new(tower_dir.path(), None);
+    let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
+    let mut link = master_connects(&master, &address)
+        .await
+        .accept()
+        .await
+        .unwrap();
+    tower.until(|s| linked(s, master.fingerprint())).await;
+    let early = tokio::time::timeout(Duration::from_millis(300), link.next()).await;
+    assert!(early.is_err(), "nothing told yet: {early:?}");
+
+    tower.service.local_displays(vec![display("A", 0)]);
+    let Control::Displays { displays, .. } = next_control(&mut link).await else {
+        panic!("the screens, once read");
+    };
+    assert_eq!(displays.len(), 1);
+}
+
 #[tokio::test]
 async fn an_unknown_machine_waits_for_the_user_and_is_told_nothing() {
     let tower_dir = tempfile::tempdir().unwrap();
@@ -478,6 +505,8 @@ async fn a_masters_batches_reach_the_remotes_hook_in_order_and_its_end_releases_
     let mut hook = endpoint::serve(tower_dir.path(), "input.sock");
 
     let mut tower = Node::new(tower_dir.path(), Some(hook.path.clone()));
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await
@@ -511,6 +540,8 @@ async fn the_remotes_state_says_which_master_drives_it() {
     let mut hook = endpoint::serve(tower_dir.path(), "input.sock");
 
     let mut tower = Node::new(tower_dir.path(), Some(hook.path.clone()));
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let on = tower.turn_on(0, "tower").await;
     assert_eq!(on.driven_by, None, "nobody drives it yet");
     let address = on.listen_address.unwrap();
@@ -585,6 +616,8 @@ async fn a_master_that_goes_ends_the_session_of_the_one_driving_and_both_states_
     pair(tower_dir.path(), beta.fingerprint(), "", Role::Master);
     let mut hook = endpoint::serve(tower_dir.path(), "input.sock");
     let mut tower = Node::new(tower_dir.path(), Some(hook.path.clone()));
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut alpha_link = master_linked(&alpha, &address).await;
     let beta_link = master_linked(&beta, &address).await;
@@ -622,6 +655,8 @@ async fn a_master_that_left_cleanly_and_goes_releases_the_remotes_hook() {
     let mut hook = endpoint::serve(tower_dir.path(), "input.sock");
 
     let mut tower = Node::new(tower_dir.path(), Some(hook.path.clone()));
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await
@@ -1294,6 +1329,8 @@ async fn a_batch_the_remotes_hook_has_no_room_for_ends_its_stream_so_the_hook_re
     let mut hook =
         endpoint::serve_after(tower_dir.path(), "input.sock", Duration::from_millis(700));
     let mut tower = Node::new(tower_dir.path(), Some(hook.path.clone()));
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await
@@ -2290,6 +2327,8 @@ async fn a_remote_hook_that_goes_in_a_session_makes_the_remote_say_input_reset_o
         tower_dir.path(),
         Some(hook_path.to_string_lossy().into_owned()),
     );
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await
@@ -2348,6 +2387,8 @@ async fn a_remote_hook_that_goes_out_of_a_session_makes_no_input_reset() {
         tower_dir.path(),
         Some(hook_path.to_string_lossy().into_owned()),
     );
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await
@@ -2495,6 +2536,8 @@ async fn a_crossing_the_remotes_hook_is_not_there_for_makes_the_remote_say_input
         tower_dir.path(),
         Some(hook_path.to_string_lossy().into_owned()),
     );
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await
@@ -2617,6 +2660,8 @@ async fn a_remote_strips_the_lock_keys_for_a_hook_that_has_not_said_it_reads_the
         tower_dir.path(),
         Some(hook_path.to_string_lossy().into_owned()),
     );
+    // Its screens read: a master is told them once linked.
+    tower.service.local_displays(vec![display("A", 0)]);
     let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
     let mut link = master_connects(&master, &address)
         .await

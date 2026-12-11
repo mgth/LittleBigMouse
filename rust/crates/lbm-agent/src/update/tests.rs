@@ -897,6 +897,47 @@ async fn a_click_installs_the_release_its_notice_offered() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_update_offered_earlier_in_the_run_still_gives_the_major_its_turn() {
+    let list = json!([
+        later("7.0.0"),
+        entry("6.1.0-beta.1", "v6.1.0-beta.1", true),
+        later("6.0.1")
+    ]);
+    let mut h = Harness::start("6.0.0", list).await;
+    let daily = |h: &Harness, beta: bool| {
+        h.state(json!({ "Engine": "Running", "AutoUpdate": true, "IncludeBetaUpdates": beta }));
+    };
+    daily(&h, false);
+    h.settle().await;
+    tokio::time::advance(FIRST_CHECK).await;
+    h.settle().await;
+    let first = h.notices.try_recv().unwrap();
+    assert_eq!(first.title, "Little Big Mouse 6.0.1 is available");
+    shown(&h, &first);
+
+    // Betas on: the beta is offered, and the file now remembers it, not 6.0.1.
+    daily(&h, true);
+    h.settle().await;
+    tokio::time::advance(DAY).await;
+    h.settle().await;
+    let beta = h.notices.try_recv().unwrap();
+    assert_eq!(beta.title, "Little Big Mouse 6.1.0-beta.1 is available");
+    shown(&h, &beta);
+    h.settle().await;
+    assert_eq!(*h.fake.offered.lock().unwrap(), Some(v("6.1.0-beta.1")));
+
+    // Betas off again: 6.0.1 was displayed in this run, so 7.x has its turn.
+    daily(&h, false);
+    h.settle().await;
+    tokio::time::advance(DAY).await;
+    h.settle().await;
+    assert_eq!(
+        h.notices.try_recv().unwrap().title,
+        "Little Big Mouse 7.0.0 exists"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_check_is_said_only_when_asked_for() {
     let mut h = Harness::start("5.6.0", json!([])).await;
     *h.fake.releases.lock().unwrap() = Err("HTTP 403".to_owned());

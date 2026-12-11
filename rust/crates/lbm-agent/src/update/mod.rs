@@ -445,6 +445,7 @@ pub async fn run(
         platform,
         current,
         settings: None,
+        offered: Vec::new(),
         notices,
     };
     let mut next = Instant::now() + FIRST_CHECK;
@@ -492,6 +493,10 @@ struct Checker<P> {
     platform: P,
     current: Version,
     settings: Option<Settings>,
+    /// Every update whose notice was displayed in this run, not only the latest the
+    /// file keeps: a user who saw 6.0.1, then 6.1.0-beta.1, then turned betas off is
+    /// not offered 6.0.1 again in place of the later major.
+    offered: Vec<Version>,
     notices: UnboundedSender<Notice>,
 }
 
@@ -520,7 +525,12 @@ impl<P: Platform> Checker<P> {
                     self.platform.open(&page);
                 }
             }
-            Command::Offered(version) => self.platform.remember_offered(&version),
+            Command::Offered(version) => {
+                self.platform.remember_offered(&version);
+                if !self.offered.contains(&version) {
+                    self.offered.push(version);
+                }
+            }
             Command::Announced(major) => {
                 if major > self.platform.announced_major() {
                     self.platform.remember_major(major);
@@ -574,7 +584,9 @@ impl<P: Platform> Checker<P> {
         // shown, in this run or an earlier one, an automatic check may announce a
         // later major in its place: a user who leaves the update aside still hears of
         // it, logging out every evening or not.
-        if !manual && self.platform.offered_update().as_ref() == Some(&release.version) {
+        let told = self.offered.contains(&release.version)
+            || self.platform.offered_update().as_ref() == Some(&release.version);
+        if !manual && told {
             self.announce(next);
             return;
         }

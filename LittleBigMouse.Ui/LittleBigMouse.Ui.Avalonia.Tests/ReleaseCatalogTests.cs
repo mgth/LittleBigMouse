@@ -8,7 +8,7 @@ namespace LittleBigMouse.Ui.Avalonia.Tests;
 /// The update rule and the release naming that carries it to versions that predate it.
 /// <para>
 /// The rule: an updater stays within its own major; a later major is announced, never
-/// offered as the update. 5.7 applies it itself. The 4.x–5.6 already installed cannot, so
+/// offered as the update. 5.7 applies it itself. The 4.1–5.6 already installed cannot, so
 /// a 6.x release is named in a form they do not read (docs/release-naming.md), and that is
 /// proved here against frozen copies of their code (<see cref="LegacyUpdaters"/>).
 /// </para>
@@ -46,7 +46,7 @@ public sealed class ReleaseCatalogTests
     // The 5.x line keeps the naming every installed version reads.
     static JsonObject V5(string version) => Release($"v{version}", version);
 
-    // From 6.0 on: a tag and a name no installed 4.x–5.6 reads as a version.
+    // From 6.0 on: a tag and a name no installed 4.1–5.6 reads as a version.
     static JsonObject V6(string version, bool prerelease = false)
         => Release($"lbm-{version}", $"LittleBigMouse {version}", prerelease);
 
@@ -70,7 +70,7 @@ public sealed class ReleaseCatalogTests
     {
         var list = List(V6(beta ? "6.0.0-beta.1" : "6.0.0", prerelease: beta), V5("5.7.0"), V5("5.6.0"));
 
-        // 4.x–5.3.0 read only the top of the list: they are offered nothing at all, the
+        // 4.1–5.3.0 read only the top of the list: they are offered nothing at all, the
         // 5.7.0 below it included. That is why 5.7.0 goes out first, on its own.
         Assert.False(LegacyUpdaters.UpTo530(list).Offered);
 
@@ -133,8 +133,8 @@ public sealed class ReleaseCatalogTests
     }
 
     /// <summary>
-    /// Whether some installed 4.x–5.6 reads this release as a version: its name as it is
-    /// (4.x–5.3.0), or its name or tag with a leading "v" dropped (5.4.0–5.6.0).
+    /// Whether some installed 4.1–5.6 reads this release as a version: its name as it is
+    /// (4.1–5.3.0), or its name or tag with a leading "v" dropped (5.4.0–5.6.0).
     /// </summary>
     static bool ReadByAnInstalledVersion(string tag, string name)
     {
@@ -302,6 +302,33 @@ public sealed class ReleaseCatalogTests
     }
 
     // ---- when the window opens by itself ----------------------------------------------
+
+    [Fact]
+    public void A5xFixOnALaterPageIsStillFound()
+    {
+        // A hundred 6.x entries above it: the fix is on page two, which is read too.
+        var page1 = Enumerable.Range(0, 100).Select(i => Release($"lbm-6.{i}.0", $"LittleBigMouse 6.{i}.0"));
+        var page2 = new[] { Release("v5.7.1", "5.7.1"), Release("v5.7.0", "5.7.0") };
+        var choice = ReleaseCatalog.Choose(List(page1.Concat(page2).ToArray()), V("5.7.0"));
+        Assert.Equal(V("5.7.1"), choice.SameMajor?.Version);
+        Assert.Equal(V("6.99.0"), choice.NextMajor?.Version);
+    }
+
+    [Theory]
+    [InlineData(
+        "<https://api.github.com/repositories/30456575/releases?per_page=100&page=2>; rel=\"next\", <https://api.github.com/repositories/30456575/releases?per_page=100&page=3>; rel=\"last\"",
+        "https://api.github.com/repositories/30456575/releases?per_page=100&page=2")]
+    [InlineData(
+        "<https://api.github.com/repositories/30456575/releases?per_page=100&page=1>; rel=\"prev\", <https://api.github.com/repositories/30456575/releases?per_page=100&page=3>; rel=\"next\"",
+        "https://api.github.com/repositories/30456575/releases?per_page=100&page=3")]
+    [InlineData("<https://api.github.com/repositories/30456575/releases?page=1>; rel=\"first\"", null)]
+    [InlineData("<https://example.com/releases?page=2>; rel=\"next\"", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void TheNextPageIsTheOneGitHubLinks(string? link, string? expected)
+    {
+        Assert.Equal(expected, ReleaseCatalog.NextPage(link));
+    }
 
     [Fact]
     public void TheWindowOpensUnaskedForAnUpdateAndOncePerLaterMajor()

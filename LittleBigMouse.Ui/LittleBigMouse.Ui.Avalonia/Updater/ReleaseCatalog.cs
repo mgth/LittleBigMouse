@@ -38,11 +38,40 @@ public sealed record ReleaseChoice(ReleaseOffer? SameMajor, ReleaseOffer? NextMa
 public static class ReleaseCatalog
 {
     /// <summary>
-    /// A hundred releases rather than GitHub's default thirty: once 6.x releases pile up
-    /// on top of the list, the 5.x ones must still be on the page that is read.
+    /// The list's first page: a hundred releases rather than GitHub's default thirty, and
+    /// every further page GitHub links (<see cref="NextPage"/>), so that 5.x fixes stay
+    /// found however many 6.x releases pile up above them.
     /// </summary>
     public const string ReleasesUrl =
         "https://api.github.com/repos/mgth/LittleBigMouse/releases?per_page=100";
+
+    /// <summary>
+    /// More pages than any real list (a thousand releases): past that the answer is taken
+    /// for a loop, and the check fails rather than say what it saw.
+    /// </summary>
+    public const int MaxPages = 10;
+
+    /// <summary>
+    /// The next page GitHub's <c>Link</c> header names (<c>&lt;url&gt;; rel="next"</c>), if
+    /// it is on GitHub's API; <c>null</c> at the last page.
+    /// </summary>
+    public static string? NextPage(string? link)
+    {
+        if (string.IsNullOrEmpty(link)) return null;
+        foreach (var part in link.Split(','))
+        {
+            var fields = part.Split(';');
+            if (fields.Length < 2) continue;
+            var target = fields[0].Trim();
+            var isNext = false;
+            for (var i = 1; i < fields.Length; i++)
+                if (fields[i].Trim() is "rel=\"next\"" or "rel=next") isNext = true;
+            if (!isNext || target.Length < 2 || target[0] != '<' || target[^1] != '>') continue;
+            var url = target[1..^1];
+            return url.StartsWith("https://api.github.com/", StringComparison.Ordinal) ? url : null;
+        }
+        return null;
+    }
 
     /// <summary>Where a release's page and files must be, compared without regard to case.</summary>
     const string ReleasePages = "https://github.com/mgth/littlebigmouse/releases/";

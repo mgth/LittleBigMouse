@@ -25,7 +25,8 @@ static class LegacyUpdaters
     }
 
     /// <summary>
-    /// 4.x to 5.3.0 (tags 4.2.7124.42685, v5.0-beta5 … v5.3.0): only the first entry of
+    /// 4.1 to 5.3.0 (tags 4.1.6581.3033 … 4.2.7124.42685, v5.0-beta1 … v5.3.0; the 4.0
+    /// betas and earlier have no check): only the first entry of
     /// the list, whatever it is (a pre-release too), read by its name alone, and its first
     /// asset.
     /// </summary>

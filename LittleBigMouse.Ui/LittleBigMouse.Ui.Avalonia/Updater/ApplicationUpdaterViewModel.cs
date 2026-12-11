@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reactive;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -46,7 +47,16 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
             .Select(next => next is not null)
             .ToProperty(this, e => e.NextMajorFound);
 
+        // Formatted again when the display language changes, not only when the release
+        // does: the window may be open while the user switches language.
+        var languageChanged = Observable
+            .FromEventPattern(
+                h => LbmLocalizer.Current.LanguageChanged += h,
+                h => LbmLocalizer.Current.LanguageChanged -= h)
+            .Select(_ => Unit.Default)
+            .StartWith(Unit.Default);
         _nextMajorText = this.WhenAnyValue(e => e.NextMajor)
+            .CombineLatest(languageChanged, (next, _) => next)
             .Select(next => next is null
                 ? ""
                 : LbmLocalizer.Current.Format("Updater.NextMajor.Text", next.Version))
@@ -125,6 +135,17 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     string _message;
 
     public ICommand UpdateCommand { get; }
+
+    /// <summary>
+    /// The last check could not read the list (no network, GitHub refusing, an answer
+    /// that is not a list): the window says so instead of an online version of 0.0.
+    /// </summary>
+    public bool CheckFailed
+    {
+        get => _checkFailed;
+        set => this.RaiseAndSetIfChanged(ref _checkFailed, value);
+    }
+    bool _checkFailed;
 
     public bool NewVersionFound => _newVersionFound.Value;
     readonly ObservableAsPropertyHelper<bool> _newVersionFound;
@@ -213,26 +234,31 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         }
     }
 
-    public async Task CheckVersion()
+    /// <summary>
+    /// Reads every page of the list and chooses from all of it. <c>false</c> when the list
+    /// could not be read: <see cref="CheckFailed"/> is then set and <see cref="Message"/>
+    /// says why, for a window that shows it.
+    /// </summary>
+    public async Task<bool> CheckVersion()
     {
-        JsonNode? json;
+        JsonArray releases;
         try
         {
-            using var client = new HttpClient();
-
-            client.DefaultRequestHeaders.Add("User-Agent", "LittleBigMouse");
-            var r = await client.GetAsync(ReleaseCatalog.ReleasesUrl);
-            json = JsonNode.Parse(await r.Content.ReadAsStringAsync());
+            releases = await ReadReleases();
         }
-        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException
+                                          or JsonException or ReleaseListException)
         {
-            // No network, or an answer that is not a list: nothing is known, which is not
-            // an error worth failing the startup this check is part of.
+            // Nothing is known, which is not an error worth failing the startup this check
+            // is part of; a window opened by the user says it.
             Console.Error.WriteLine($"Updater: the list of releases could not be read: {error.Message}");
-            return;
+            CheckFailed = true;
+            Message = LbmLocalizer.Current.Format("Updater.CheckFailed", error.Message);
+            return false;
         }
 
-        var choice = ReleaseCatalog.Choose(json, CurrentVersion);
+        CheckFailed = false;
+        var choice = ReleaseCatalog.Choose(releases, CurrentVersion);
 
         if (choice.SameMajor is { } update)
         {
@@ -242,6 +268,41 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         }
 
         NextMajor = choice.NextMajor;
+        return true;
+    }
+
+    sealed class ReleaseListException(string message) : Exception(message);
+
+    /// <summary>
+    /// Every page GitHub links from <see cref="ReleaseCatalog.ReleasesUrl"/>, as one list.
+    /// A page refused or not a list fails the whole check: never "up to date" on part of
+    /// the list.
+    /// </summary>
+    static async Task<JsonArray> ReadReleases()
+    {
+        using var client = new HttpClient();
+        client.DefaultRequestHeaders.Add("User-Agent", "LittleBigMouse");
+
+        var all = new JsonArray();
+        string? url = ReleaseCatalog.ReleasesUrl;
+        for (var page = 0; url is not null; page++)
+        {
+            if (page == ReleaseCatalog.MaxPages)
+                throw new ReleaseListException($"GitHub lists more than {ReleaseCatalog.MaxPages} pages of releases");
+
+            using var response = await client.GetAsync(url);
+            if (!response.IsSuccessStatusCode)
+                throw new ReleaseListException($"GitHub answered {(int)response.StatusCode} {response.ReasonPhrase}");
+
+            if (JsonNode.Parse(await response.Content.ReadAsStringAsync()) is not JsonArray list)
+                throw new ReleaseListException("GitHub's answer is not a list of releases");
+            foreach (var release in list)
+                all.Add(release?.DeepClone());
+
+            url = ReleaseCatalog.NextPage(
+                response.Headers.TryGetValues("Link", out var links) ? string.Join(",", links) : null);
+        }
+        return all;
     }
 
     /// <summary>
@@ -256,33 +317,37 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     {
         if (!IsSupported) return;
 
-        if(show)
-        {
-            var updaterView = new ApplicationUpdaterView
-            {
-                DataContext = this
-            };
-            updaterView.Show();
-        }
+        // Asked, the window opens at once and fills in when the answer comes.
+        var view = show ? Open(unasked: false) : null;
 
-        await CheckVersion();
+        if (!await CheckVersion()) return;
 
         // Unasked, the window opens for an update, and once for each later major the
         // first time it is seen. After that the announcement is only read by someone who
         // opens the window themselves.
-        var shown = show;
-        if (!show && ReleaseCatalog.OpensUnasked(NewVersionFound, NextMajor, _announcements.LastAnnouncedMajor))
-        {
-            var updaterView = new ApplicationUpdaterView
-            {
-                DataContext = this
-            };
-            updaterView.Show();
-            shown = true;
-        }
+        if (view is null && ReleaseCatalog.OpensUnasked(NewVersionFound, NextMajor, _announcements.LastAnnouncedMajor))
+            view = Open(unasked: true);
 
-        if (shown && NextMajor is { } next && next.Version.Major > _announcements.LastAnnouncedMajor)
-            _announcements.Remember(next.Version.Major);
+        if (view is not null) RememberWhenSeen(view);
     }
-    
+
+    ApplicationUpdaterView Open(bool unasked)
+    {
+        var view = new ApplicationUpdaterView { DataContext = this };
+        // Unasked, it opens at startup just before the configuration window, which is
+        // larger and centred the same: it stays above it, and everything, until closed.
+        if (unasked) view.Topmost = true;
+        view.Show();
+        return view;
+    }
+
+    /// <summary>
+    /// The later major is remembered as announced only from a window still open that
+    /// shows it: one the user closed before the answer came has told nothing.
+    /// </summary>
+    void RememberWhenSeen(Window view)
+    {
+        if (NextMajor is not { } next || next.Version.Major <= _announcements.LastAnnouncedMajor) return;
+        if (view.IsVisible) _announcements.Remember(next.Version.Major);
+    }
 }

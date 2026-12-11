@@ -122,6 +122,7 @@
   "Updater.DownloadFailed": "Download failed",
   "Updater.NextMajor.Text": "Little Big Mouse {0} is available. It is a new major version: it is never installed as an update, only if you choose to.",
   "Updater.NextMajor.Open": "Learn more",
+  "Updater.CheckFailed": "Could not check for updates: {0}",
 
   "MonitorFrame.ContextMenu.PlaceFromSystem": "Place from system config",
   "MonitorFrame.ContextMenu.ApplyToSystem": "Apply layout to system config",

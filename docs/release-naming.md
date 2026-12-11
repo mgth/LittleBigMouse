@@ -15,17 +15,18 @@ choice.
 
 ## What the installed versions do
 
-All of them read `https://api.github.com/repos/mgth/LittleBigMouse/releases`.
+All of them read `https://api.github.com/repos/mgth/LittleBigMouse/releases`. Versions
+before 4.1 (the 4.0 betas and earlier) have no update check at all.
 
 | Installed | Reads | Stops at |
 | --- | --- | --- |
-| 4.x to 5.3.0 | only the first entry of the list, pre-releases included, by its **name**, as it is | a name that is not a bare number such as `5.7.0` |
+| 4.1 to 5.3.0 | only the first entry of the list, pre-releases included, by its **name**, as it is | a name that is not a bare number such as `5.7.0` |
 | 5.4.0 to 5.6.0 | the first published, non-prerelease entry with a file, by its **name**, else by its **tag**, a leading `v` dropped | a name *and* a tag that are both unreadable |
 | 5.7 | the newest release of its own major (see above); a later major is only announced | |
 
-All of them read **one page** of the list and never the next: thirty entries for 4.x
-to 5.6, a hundred for 5.7. 4.x to 5.6 then offer whatever they read, whatever its
-major, and download the release's **first** file. 4.x to 5.3.0 read that first file
+4.1 to 5.6 read **one page** of the list and never the next: thirty entries (5.7 reads
+every page). They then offer whatever they read, whatever its major, and download the
+release's **first** file. 4.1 to 5.3.0 read that first file
 before the name, and fail outright on a release with no file at all.
 
 ## The naming that follows
@@ -39,18 +40,22 @@ before the name, and fail outright on a release with no file at all.
   fixes. It carries the installer alone because 5.4.0 to 5.6.0 run its first file.
 - A release from 6.0 on has a tag and a name that **no** installed version reads as a
   version. 5.4.0 to 5.6.0 skip it and fall back on the newest 5.x they find on their
-  page; 4.x to 5.3.0 see nothing while it is on top of the list.
+  page; 4.1 to 5.3.0 see nothing while it is on top of the list.
 - A release from 6.0 on carries at least one file, the installer first: a release with
-  none breaks the check of 4.x to 5.3.0 outright. The 6.x updater installs the file
+  none breaks the check of 4.1 to 5.3.0 outright. The 6.x updater installs the file
   named `LittleBigMouse_<version>.exe` and nothing else; a release without it is not
   offered as an update, and a later major is announced by its page whatever it carries.
   The release workflow uploads the installer alone.
 
-Naming a 6.x release `6.0.0`, or tagging it `v6.0.0`, hands it to every 5.x user as an
-ordinary update. Both workflows refuse it: the 5.x one only releases a `v5.*` tag, the
-6.x one only runs on `lbm-*` tags, and `LittleBigMouse.Setup/Resolve-ReleaseTag.ps1` (on
-`v6`) refuses any tag that is not `lbm-` and a whole semantic version of major 6 or more,
-and any name or tag the parser of the installed versions reads. A release is published by hand from a draft: do not rename it
+Naming a 6.x release `6.0.0` hands it to every installed 4.1 to 5.6 as an ordinary
+update; tagging it `v6.0.0` hands it to 5.4.0 to 5.6.0, which fall back on the tag (5.7
+keeps to its own major whatever the naming). Both workflows refuse it:
+`LittleBigMouse.Setup/Resolve-ReleaseTag-5x.ps1` (on `master`) releases only `v5.x.y`
+tags, a pre-release label allowed (`v5.7.0-beta.1`, drafted as a pre-release) and
+nothing else after the number, so every installed version reads the release;
+`LittleBigMouse.Setup/Resolve-ReleaseTag.ps1` (on `v6`) refuses any tag that is not
+`lbm-` and a whole semantic version of major 6 or more, and any name or tag the parser
+of the installed versions reads. A release is published by hand from a draft: do not rename it
 there.
 
 `ReleaseCatalogTests` (on `master`) holds frozen copies of both installed updaters and
@@ -58,13 +63,14 @@ proves all of the above against them.
 
 ## Order of publication
 
-- 4.x to 5.3.0 read only the top of the list. A 6.x release on top, a beta included,
+- 4.1 to 5.3.0 read only the top of the list. A 6.x release on top, a beta included,
   hides the 5.x releases from them until a 5.x release sits above it. A 5.x release
   that these versions should receive needs some time on top, alone.
 - The order of the list is GitHub's, and it is not the order of publication: a
   release's `created_at` follows the tagged commit (v5.0-beta4.1 was "created" the day
-  after it was published). After publishing, read the top of the list rather than assume
-  it: `gh api repos/mgth/LittleBigMouse/releases --jq '.[0].tag_name'`.
+  after it was published). After publishing, read the top of the **public** list rather
+  than assume it, with the check below (not `gh api`, whose authenticated answer also
+  lists drafts, which no installed version sees).
 - When a 5.x release is published after 6.0 exists, it must not become the repository's
   "latest" release: untick *Set as the latest release* when publishing the draft.
 - The 5.x fix meant for 5.4.0 to 5.6.0 has to be on the first page of thirty, and be the
@@ -79,7 +85,7 @@ proves all of the above against them.
       then (gsub("^\\s+|\\s+$"; "") | sub("^[vV]"; "")) as $t
            | if ($t | test("^[0-9]+(\\.[0-9]+){1,3}$")) then $t else null end
       else null end;
-    "4.x-5.3.0 read: \(.[0].name) -> \(.[0].assets[0].name)",
+    "4.1-5.3.0 read: \(.[0].name) -> \(.[0].assets[0].name)",
     "5.4.0-5.6.0 take: " + ([.[] | select((.draft or .prerelease) | not)
       | select((.assets | length) > 0)
       | {v: ((.name | ver) // (.tag_name | ver)), file: .assets[0].name}
@@ -95,7 +101,7 @@ proves all of the above against them.
 The 5.0 to 5.3.0 check stores the address of the list's first entry's first file *before*
 reading its name, and a name it cannot read leaves the version found earlier in place. It
 would offer a 5.x version and download the 6.x installer if the same updater checked
-twice. None does: 4.x to 5.2.3 build a new updater at each check, and 5.3.0-beta.1 and
+twice. None does: 4.1 to 5.2.3 build a new updater at each check, and 5.3.0-beta.1 and
 5.3.0 keep their container's single one for the check made at start only, the menu's
 *Check for update* locating the concrete `ApplicationUpdaterViewModel`, which the
 container builds anew each time (it is exported as `IApplicationUpdater` alone).

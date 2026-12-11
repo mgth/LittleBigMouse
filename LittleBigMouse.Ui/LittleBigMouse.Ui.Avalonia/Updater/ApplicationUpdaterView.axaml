@@ -21,7 +21,9 @@
             <Label Content="{Binding CurrentVersion}"/>
         </StackPanel>
 
-        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal">
+        <!-- Hidden when the list could not be read: the message below says why, rather
+             than an online version of 0.0. -->
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" IsVisible="{Binding !CheckFailed}">
             <Label Content="{loc:Tr Updater.OnlineVersion}"/>
             <Label Content="{Binding NewVersion}"/>
         </StackPanel>

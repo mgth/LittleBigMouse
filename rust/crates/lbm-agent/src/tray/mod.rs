@@ -23,7 +23,6 @@
 //! [`TrayModel`] is all of that; `linux` and `windows` only draw it.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -133,23 +132,10 @@ pub struct TrayModel {
     updates: Option<UnboundedSender<update::Command>>,
     /// The check's notice waiting to be shown.
     notice: Option<Notice>,
-    /// Since when the last notice shown is on screen, until the shell says it is gone.
-    on_screen: Option<Instant>,
+    /// The last notice shown is on screen, until the shell says it is gone.
+    on_screen: bool,
     /// What a click on the notice last shown does.
     clicked: Option<update::Command>,
-}
-
-/// The longest a balloon holds the next back, should the shell never say it left the
-/// screen: Windows' own balloons and toasts are gone well before.
-pub const BALLOON_HOLD: Duration = Duration::from_secs(60);
-
-/// What [`TrayModel::next_notice`] says to do.
-#[derive(Debug, PartialEq, Eq)]
-pub enum NextNotice {
-    Nothing,
-    /// A balloon is on screen: look again after this long, or when it is gone.
-    Wait(Duration),
-    Show(Box<Notice>),
 }
 
 impl TrayModel {
@@ -171,7 +157,7 @@ impl TrayModel {
             open,
             updates: None,
             notice: None,
-            on_screen: None,
+            on_screen: false,
             clicked: None,
         }
     }
@@ -188,36 +174,30 @@ impl TrayModel {
         self.notice = Some(notice);
     }
 
-    /// What to do with the notice waiting, at `now`. One balloon at a time: the shell
-    /// says a click on the icon's balloon, not on which, so the next waits until the one
-    /// on screen is clicked or gone ([`TrayModel::notice_gone`]), or has been up for
-    /// [`BALLOON_HOLD`] without the shell saying so.
+    /// The notice to show now, if any. One balloon at a time: the shell says a click
+    /// on the icon's balloon, not on which, and Windows may keep one on screen for
+    /// minutes or queue it. So the next waits until the one shown is clicked or gone
+    /// ([`TrayModel::notice_gone`]), however long that takes: a click always does what
+    /// the balloon it lands on says. Should the shell never say so, the notice waits
+    /// for the agent's next start; it was never acknowledged, so the check tells it
+    /// again then.
     ///
-    /// A notice shown changes nothing until the platform hands it to
+    /// A notice taken changes nothing until the platform hands it to
     /// [`TrayModel::notice_shown`]: one it could not show leaves the click of the one
     /// before in place.
-    pub fn next_notice(&mut self, now: Instant) -> NextNotice {
-        if self.notice.is_none() {
-            return NextNotice::Nothing;
+    pub fn next_notice(&mut self) -> Option<Notice> {
+        if self.on_screen {
+            return None;
         }
-        if let Some(since) = self.on_screen {
-            let held = now.saturating_duration_since(since);
-            if held < BALLOON_HOLD {
-                return NextNotice::Wait(BALLOON_HOLD - held);
-            }
-        }
-        match self.notice.take() {
-            Some(notice) => NextNotice::Show(Box::new(notice)),
-            None => NextNotice::Nothing,
-        }
+        self.notice.take()
     }
 
     /// `notice` is on screen: a click now does what it says, and the check hears it
     /// was told. Not called for a notice the platform could not show, which the check
     /// then tells again at a later time.
-    pub fn notice_shown(&mut self, notice: Notice, now: Instant) {
+    pub fn notice_shown(&mut self, notice: Notice) {
         self.clicked = notice.click;
-        self.on_screen = Some(now);
+        self.on_screen = true;
         if let (Some(shown), Some(updates)) = (notice.shown, &self.updates) {
             let _ = updates.send(shown);
         }
@@ -225,7 +205,7 @@ impl TrayModel {
 
     /// The notice last shown was clicked: it is gone, and its click done, once.
     pub fn notice_clicked(&mut self) {
-        self.on_screen = None;
+        self.on_screen = false;
         if let (Some(command), Some(updates)) = (self.clicked.take(), &self.updates) {
             let _ = updates.send(command);
         }
@@ -234,7 +214,7 @@ impl TrayModel {
     /// The notice last shown left the screen unclicked (timed out, closed, or the shell
     /// restarted): the next may be shown.
     pub fn notice_gone(&mut self) {
-        self.on_screen = None;
+        self.on_screen = false;
     }
 
     /// A menu entry (or a click on the icon: Open).
@@ -478,7 +458,6 @@ mod tests {
         assert_eq!(opened.load(Ordering::Relaxed), 0, "nor the frontend opened");
 
         // A notice shown, then clicked: what it says it does is done, once.
-        let t0 = Instant::now();
         let offered = release("6.0.1");
         tray.tell(Notice {
             title: "Little Big Mouse 6.0.1 is available".to_owned(),
@@ -487,16 +466,16 @@ mod tests {
             click: Some(update::Command::Install(offered.clone())),
             shown: Some(update::Command::Offered(offered.version.clone())),
         });
-        let shown = show(&mut tray, t0);
+        let shown = show(&mut tray);
         assert_eq!(shown.title, "Little Big Mouse 6.0.1 is available");
-        assert_eq!(tray.next_notice(t0), NextNotice::Nothing, "shown once");
+        assert_eq!(tray.next_notice(), None, "shown once");
         assert!(commands.try_recv().is_err(), "taken, not shown yet");
         tray.notice_clicked();
         assert!(
             commands.try_recv().is_err(),
             "no click before it is on screen"
         );
-        tray.notice_shown(shown, t0);
+        tray.notice_shown(shown);
         assert_eq!(
             commands.try_recv().ok(),
             Some(update::Command::Offered(offered.version.clone())),
@@ -518,8 +497,8 @@ mod tests {
             click: None,
             shown: None,
         });
-        let notice = show(&mut tray, t0);
-        tray.notice_shown(notice, t0);
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
         tray.notice_clicked();
         assert!(commands.try_recv().is_err());
 
@@ -532,8 +511,8 @@ mod tests {
             click: Some(update::Command::Open(page.to_owned())),
             shown: Some(update::Command::Announced(7)),
         });
-        let notice = show(&mut tray, t0);
-        tray.notice_shown(notice, t0);
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
         assert_eq!(
             commands.try_recv().ok(),
             Some(update::Command::Announced(7))
@@ -548,20 +527,23 @@ mod tests {
             click: Some(update::Command::Install(release("6.0.2"))),
             shown: Some(update::Command::Offered(release("6.0.2").version)),
         });
-        let t1 = t0 + Duration::from_secs(5);
-        assert_eq!(
-            tray.next_notice(t1),
-            NextNotice::Wait(BALLOON_HOLD - Duration::from_secs(5))
-        );
+        // However long it stays: minutes, if the user set notifications to last.
+        for _ in 0..3 {
+            assert_eq!(
+                tray.next_notice(),
+                None,
+                "held while the announcement is up"
+            );
+        }
         tray.notice_clicked();
         assert_eq!(
             commands.try_recv().ok(),
             Some(update::Command::Open(page.to_owned())),
             "the click of the balloon that was on screen"
         );
-        let notice = show(&mut tray, t1);
+        let notice = show(&mut tray);
         assert_eq!(notice.title, "Little Big Mouse 6.0.2 is available");
-        tray.notice_shown(notice, t1);
+        tray.notice_shown(notice);
         assert_eq!(
             commands.try_recv().ok(),
             Some(update::Command::Offered(release("6.0.2").version))
@@ -576,11 +558,10 @@ mod tests {
             click: None,
             shown: None,
         });
-        let notice = show(&mut tray, t1);
-        tray.notice_shown(notice, t1);
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
 
-        // The shell never says it left: the next waits no longer than BALLOON_HOLD. A
-        // notice it then refuses leaves the click before it in place.
+        // A notice the shell refuses leaves the click before it in place.
         tray.tell(Notice {
             title: "Little Big Mouse 6.0.3 is available".to_owned(),
             text: "Click to download and install it.".to_owned(),
@@ -588,8 +569,13 @@ mod tests {
             click: Some(update::Command::Install(release("6.0.3"))),
             shown: Some(update::Command::Offered(release("6.0.3").version)),
         });
-        assert!(matches!(tray.next_notice(t1), NextNotice::Wait(_)));
-        let _refused = show(&mut tray, t1 + BALLOON_HOLD);
+        assert_eq!(
+            tray.next_notice(),
+            None,
+            "the up-to-date notice is on screen"
+        );
+        tray.notice_gone();
+        let _refused = show(&mut tray);
         assert!(
             commands.try_recv().is_err(),
             "the refused notice says nothing"
@@ -597,16 +583,13 @@ mod tests {
         tray.notice_clicked();
         assert!(
             commands.try_recv().is_err(),
-            "the up-to-date notice leads nowhere"
+            "the up-to-date notice led nowhere"
         );
     }
 
-    /// The notice the model says to show at `now`.
-    fn show(tray: &mut TrayModel, now: Instant) -> Notice {
-        match tray.next_notice(now) {
-            NextNotice::Show(notice) => *notice,
-            other => panic!("nothing to show: {other:?}"),
-        }
+    /// The notice the model says to show now.
+    fn show(tray: &mut TrayModel) -> Notice {
+        tray.next_notice().expect("a notice to show")
     }
 
     #[test]

@@ -13,7 +13,6 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use windows::core::{w, PCWSTR};
@@ -32,14 +31,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetMenuItemInfoW, SetTimer, TrackPopupMenu, TranslateMessage,
-    CW_USEDEFAULT, HICON, ICONINFO, MENUITEMINFOW, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
-    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    SetMenuItemInfoW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, ICONINFO,
+    MENUITEMINFOW, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, SM_CXSMICON, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
-use super::{follow, Action, NextNotice, TrayModel};
+use super::{follow, Action, TrayModel};
 use crate::api::{self, Call};
 use crate::icons::{self, Badge, MenuIcon, Pixmap, TrayIcon};
 use crate::update::{Command, Notice};
@@ -51,8 +50,6 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_REDRAW: u32 = WM_APP + 2;
 /// The update check's: a notice waits in the model.
 const WM_NOTICE: u32 = WM_APP + 3;
-/// The timer that looks again at a notice held back by the balloon on screen.
-const NOTICE_TIMER: usize = 1;
 /// The icon's id within the window.
 const ICON_ID: u32 = 1;
 
@@ -251,15 +248,8 @@ fn show_notice(window: HWND) {
             return;
         };
         let mut model = tray.model.lock().unwrap_or_else(|p| p.into_inner());
-        let notice = match model.next_notice(Instant::now()) {
-            NextNotice::Nothing => return,
-            NextNotice::Wait(held) => {
-                let millis = u32::try_from(held.as_millis()).unwrap_or(u32::MAX).max(1);
-                // SAFETY: a timer of this thread's window; WM_TIMER brings it back here.
-                unsafe { SetTimer(window, NOTICE_TIMER, millis, None) };
-                return;
-            }
-            NextNotice::Show(notice) => *notice,
+        let Some(notice) = model.next_notice() else {
+            return;
         };
         if !tray.shown {
             eprintln!(
@@ -284,7 +274,7 @@ fn show_notice(window: HWND) {
         fill(&mut data.szInfo, &notice.text);
         // SAFETY: a filled NOTIFYICONDATAW of this window's icon.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-            model.notice_shown(notice, Instant::now());
+            model.notice_shown(notice);
         } else {
             eprintln!("[lbm-agent] {}: {} (not shown)", notice.title, notice.text);
         }
@@ -363,11 +353,6 @@ unsafe extern "system" fn window_procedure(
             refresh(window);
         }
         WM_NOTICE => show_notice(window),
-        WM_TIMER if wparam.0 == NOTICE_TIMER => {
-            // SAFETY: the timer set by show_notice on this window.
-            let _ = unsafe { KillTimer(window, NOTICE_TIMER) };
-            show_notice(window);
-        }
         _ if Some(msg) == taskbar_created => {
             // Explorer restarted: it has forgotten the icon, whatever we believed, and
             // any balloon with it.

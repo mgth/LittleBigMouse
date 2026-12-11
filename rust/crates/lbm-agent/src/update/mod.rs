@@ -196,11 +196,31 @@ pub fn read_announced(file: &Path) -> u64 {
 
 /// Remembers `major` as announced.
 pub fn write_announced(file: &Path, major: u64) {
+    write_record(file, &major.to_string());
+}
+
+/// The file the latest update offered is remembered in, in the data directory.
+pub fn offered_file() -> PathBuf {
+    lbm_store::lbm_paths::data_dir().join("offered-update.txt")
+}
+
+/// The latest update whose notice was shown unasked or asked; `None` when none was, or
+/// when the record cannot be read (which costs that update one more notice).
+pub fn read_offered(file: &Path) -> Option<Version> {
+    parse_version(std::fs::read_to_string(file).ok()?.trim())
+}
+
+/// Remembers `version` as offered.
+pub fn write_offered(file: &Path, version: &Version) {
+    write_record(file, &version.to_string());
+}
+
+fn write_record(file: &Path, text: &str) {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(error) = std::fs::write(file, major.to_string()) {
-        eprintln!("[lbm-agent] the announced major was not recorded: {error}");
+    if let Err(error) = std::fs::write(file, text) {
+        eprintln!("[lbm-agent] {} was not recorded: {error}", file.display());
     }
 }
 
@@ -313,15 +333,21 @@ pub async fn releases(platform: &impl Platform) -> Result<Value, String> {
 
 /// What the tray tells the check: an entry of its menu, a click on a notice, or that
 /// a notice was shown.
+///
+/// A click acts on what its notice named, never on what a later check found: the
+/// release a click installs or the page it opens travel in the command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Look now and say what was found, "up to date" included.
     Check,
-    /// Download, check and run the installer of the release last found.
-    Install,
-    /// Open this page: the one of the release the clicked notice named, whatever was
-    /// found since. Opened only if it is one of this project's release pages.
+    /// Download, check and run the installer of this release, the one the clicked
+    /// notice offered.
+    Install(Release),
+    /// Open this page. Opened only if it is one of this project's release pages.
     Open(String),
+    /// The notice offering this update was shown: an automatic check does not offer
+    /// it again, in this run or a later one.
+    Offered(Version),
     /// The notice announcing this major was shown: it is not announced again.
     Announced(u64),
 }
@@ -334,10 +360,10 @@ pub struct Notice {
     /// A warning rather than news.
     pub warning: bool,
     pub click: Option<Command>,
-    /// The later major this notice announces: the tray answers
-    /// [`Command::Announced`] once it has shown it, and only then is it remembered.
-    /// A notice the tray could not show leaves the major to announce again.
-    pub announces: Option<u64>,
+    /// What the tray answers once the notice is on screen ([`Command::Offered`],
+    /// [`Command::Announced`]): only then is it remembered as told. A notice the tray
+    /// could not show is told again at a later check.
+    pub shown: Option<Command>,
 }
 
 /// What a platform does for the loop: Windows' network, signature check and shell.
@@ -358,6 +384,15 @@ pub trait Platform: Send + Sync {
     /// Remembers that `major` was announced.
     fn remember_major(&self, major: u64) {
         write_announced(&announced_file(), major);
+    }
+    /// The latest update offered, across runs: a file of the data directory, like
+    /// the announced major.
+    fn offered_update(&self) -> Option<Version> {
+        read_offered(&offered_file())
+    }
+    /// Remembers that `version` was offered.
+    fn remember_offered(&self, version: &Version) {
+        write_offered(&offered_file(), version);
     }
 }
 
@@ -404,8 +439,6 @@ pub async fn run(
         platform,
         current,
         settings: None,
-        found: None,
-        announced: None,
         notices,
     };
     let mut next = Instant::now() + FIRST_CHECK;
@@ -453,10 +486,6 @@ struct Checker<P> {
     platform: P,
     current: Version,
     settings: Option<Settings>,
-    /// The newer release of this major the last check found.
-    found: Option<Release>,
-    /// The version an automatic check last told about: told once, not every day.
-    announced: Option<Version>,
     notices: UnboundedSender<Notice>,
 }
 
@@ -464,10 +493,7 @@ impl<P: Platform> Checker<P> {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Check => self.check(true).await,
-            Command::Install => {
-                let Some(release) = self.found.clone() else {
-                    return;
-                };
+            Command::Install(release) => {
                 if let Err(why) = self.platform.install(&release).await {
                     eprintln!(
                         "[lbm-agent] update {} not installed: {why}",
@@ -478,7 +504,7 @@ impl<P: Platform> Checker<P> {
                         text: format!("{why}. Click to open the release page."),
                         warning: true,
                         click: Some(Command::Open(release.page.clone())),
-                        announces: None,
+                        shown: None,
                     });
                 }
             }
@@ -487,6 +513,7 @@ impl<P: Platform> Checker<P> {
                     self.platform.open(&page);
                 }
             }
+            Command::Offered(version) => self.platform.remember_offered(&version),
             Command::Announced(major) => {
                 if major > self.platform.announced_major() {
                     self.platform.remember_major(major);
@@ -508,14 +535,13 @@ impl<P: Platform> Checker<P> {
                         text: why,
                         warning: true,
                         click: None,
-                        announces: None,
+                        shown: None,
                     });
                 }
                 return;
             }
         };
         let choice = choose(&releases, beta, &self.current);
-        self.found = choice.update;
         let next = choice.next_major;
         if let Some(next) = &next {
             eprintln!(
@@ -523,7 +549,7 @@ impl<P: Platform> Checker<P> {
                 next.version
             );
         }
-        let Some(release) = self.found.clone() else {
+        let Some(release) = choice.update else {
             eprintln!(
                 "[lbm-agent] update check: {} is the newest of its major",
                 self.current
@@ -536,20 +562,20 @@ impl<P: Platform> Checker<P> {
             return;
         };
         eprintln!("[lbm-agent] update check: {} is available", release.version);
-        // The update comes first, one notice at a time. Once it has been told, an
-        // automatic check may announce a later major in its place: a user who leaves
-        // the update aside still hears of it.
-        if !manual && self.announced.as_ref() == Some(&release.version) {
+        // The update comes first, one notice at a time. Once its notice has been
+        // shown, in this run or an earlier one, an automatic check may announce a
+        // later major in its place: a user who leaves the update aside still hears of
+        // it, logging out every evening or not.
+        if !manual && self.platform.offered_update().as_ref() == Some(&release.version) {
             self.announce(next);
             return;
         }
-        self.announced = Some(release.version.clone());
         self.tell(Notice {
             title: format!("Little Big Mouse {} is available", release.version),
             text: "Click to download and install it.".to_owned(),
             warning: false,
-            click: Some(Command::Install),
-            announces: None,
+            shown: Some(Command::Offered(release.version.clone())),
+            click: Some(Command::Install(release)),
         });
     }
 
@@ -567,7 +593,7 @@ impl<P: Platform> Checker<P> {
                 text: version,
                 warning: false,
                 click: None,
-                announces: None,
+                shown: None,
             },
             Some(next) => Notice {
                 title: "Little Big Mouse is up to date".to_owned(),
@@ -576,7 +602,7 @@ impl<P: Platform> Checker<P> {
                     next.version
                 ),
                 warning: false,
-                announces: Some(next.version.major),
+                shown: Some(Command::Announced(next.version.major)),
                 click: Some(Command::Open(next.page)),
             },
         });
@@ -594,7 +620,7 @@ impl<P: Platform> Checker<P> {
             text: "A new major version. It is not installed as an update: click to read about it."
                 .to_owned(),
             warning: false,
-            announces: Some(next.version.major),
+            shown: Some(Command::Announced(next.version.major)),
             click: Some(Command::Open(next.page)),
         });
     }

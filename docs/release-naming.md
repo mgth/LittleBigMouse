@@ -68,23 +68,41 @@ proves all of the above against them.
 - When a 5.x release is published after 6.0 exists, it must not become the repository's
   "latest" release: untick *Set as the latest release* when publishing the draft.
 - The 5.x fix meant for 5.4.0 to 5.6.0 has to be on the first page of thirty, and be the
-  first stable 5.x entry there: those versions read nothing further. Thirty 6.x entries
-  above it, betas included, hide it from them. After publishing, check what they see:
-  `gh api repos/mgth/LittleBigMouse/releases --jq '[.[] | select(.draft or .prerelease | not) | select(.name | test("^v?[0-9]+(\\.[0-9]+){1,3}$"))][0].name'`
-  must print that release's name.
+  first entry there they can take: published, not a pre-release, with a file, its version
+  read from the name and else from the tag (a leading `v` dropped). Thirty 6.x entries
+  above it, betas included, hide it from them. After publishing, read the **public** page
+  (not `gh api`, whose authenticated page also lists drafts) with their rules:
 
-## Accepted risk: a 5.0–5.3 session that kept an earlier offer
+  ```sh
+  curl -s https://api.github.com/repos/mgth/LittleBigMouse/releases | jq -r '
+    def ver: if type == "string"
+      then (gsub("^\\s+|\\s+$"; "") | sub("^[vV]"; "")) as $t
+           | if ($t | test("^[0-9]+(\\.[0-9]+){1,3}$")) then $t else null end
+      else null end;
+    "4.x-5.3.0 read: \(.[0].name) -> \(.[0].assets[0].name)",
+    "5.4.0-5.6.0 take: " + ([.[] | select((.draft or .prerelease) | not)
+      | select((.assets | length) > 0)
+      | {v: ((.name | ver) // (.tag_name | ver)), file: .assets[0].name}
+      | select(.v != null)][0] | "\(.v) -> \(.file)")'
+  ```
+
+  Both lines must name the 5.x release and its installer while it is the newest; once a
+  6.x release is on top, the first must show a name that is not a version, and the second
+  still the 5.x release.
+
+## Accepted risk: a 5.3.0 session that kept an earlier offer
 
 Decided by the maintainer on 2026-12-11, against the alternatives of a separate release
 feed for 6.x or a first file that is not an executable.
 
-5.0 to 5.3.0 keep one updater for the whole session, and their check stores the
-address of the list's first entry's first file *before* reading its name; a name they
-cannot read leaves the version found earlier in place. So a user who was offered a 5.x
+5.3.0-beta.1 and 5.3.0, and only they, keep one updater for the whole session (a
+singleton of their container), and their check stores the address of the list's first
+entry's first file *before* reading its name; a name they cannot read leaves the version
+found earlier in place. So a user who was offered a 5.x
 update, dismissed it, kept the application running until a 6.x release reached the top
 of the list, then chose *Check for update* again, sees the 5.x version in the window
 while its Update button downloads and runs the 6.x installer.
 
 It takes all four conditions at once, on versions that 5.7 replaces as soon as it is
-installed. 4.x builds a new updater at each check, and 5.4.0 to 5.6.0 skip what they
-cannot read: neither is exposed.
+installed. 4.x and 5.0-beta1 to 5.2.3 build a new updater at each check, and 5.4.0 to
+5.6.0 skip what they cannot read: none of them is exposed.

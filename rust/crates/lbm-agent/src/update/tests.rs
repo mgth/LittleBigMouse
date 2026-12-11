@@ -139,6 +139,13 @@ fn the_announced_major_is_remembered_in_a_file() {
     assert_eq!(read_announced(&file), 7);
     std::fs::write(&file, "not a number").unwrap();
     assert_eq!(read_announced(&file), 0, "an unreadable record");
+
+    let file = dir.path().join("data").join("offered-update.txt");
+    assert_eq!(read_offered(&file), None, "no record yet");
+    write_offered(&file, &v("6.0.1-beta.2"));
+    assert_eq!(read_offered(&file), Some(v("6.0.1-beta.2")));
+    std::fs::write(&file, "not a version").unwrap();
+    assert_eq!(read_offered(&file), None, "an unreadable record");
 }
 
 #[test]
@@ -227,8 +234,9 @@ fn this_build_is_of_the_6x_line_tagged_or_not() {
         current.major >= 6,
         "this build says {current}: the update check would stay in the 5.x line"
     );
-    let list = json!([later("7.0.0"), five("5.7.0"), five("5.9.9")]);
-    assert_eq!(choose(&list, false, &current).update, None);
+    // Whatever this build is (a 7.0 beta is offered 7.0.0, rightly), 5.x never is.
+    let list = json!([five("5.7.0"), five("5.9.9")]);
+    assert_eq!(choose(&list, true, &current).update, None);
 }
 
 /// The tags LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 accepts, as its self-test lists
@@ -321,6 +329,8 @@ struct Fake {
     opened: Arc<Mutex<Vec<String>>>,
     /// The latest major announced, as the file would hold it.
     announced: Arc<Mutex<u64>>,
+    /// The latest update offered, as the file would hold it.
+    offered: Arc<Mutex<Option<Version>>>,
 }
 
 impl Default for Fake {
@@ -334,6 +344,7 @@ impl Default for Fake {
             install_fails: Default::default(),
             opened: Default::default(),
             announced: Default::default(),
+            offered: Default::default(),
         }
     }
 }
@@ -387,6 +398,14 @@ impl Platform for Fake {
     fn remember_major(&self, major: u64) {
         *self.announced.lock().unwrap() = major;
     }
+
+    fn offered_update(&self) -> Option<Version> {
+        self.offered.lock().unwrap().clone()
+    }
+
+    fn remember_offered(&self, version: &Version) {
+        *self.offered.lock().unwrap() = Some(version.clone());
+    }
 }
 
 struct Harness {
@@ -402,6 +421,12 @@ impl Harness {
     async fn start(current: &str, releases: Value) -> Harness {
         let fake = Fake::default();
         *fake.releases.lock().unwrap() = Ok(releases);
+        Harness::resume(current, fake).await
+    }
+
+    /// A new agent (the next logon) on what the earlier ones left: the same network,
+    /// the same files.
+    async fn resume(current: &str, fake: Fake) -> Harness {
         let (calls, mut calls_rx) = tokio::sync::mpsc::unbounded_channel();
         let (commands, commands_rx) = tokio::sync::mpsc::unbounded_channel();
         let (notices_tx, notices) = tokio::sync::mpsc::unbounded_channel();
@@ -458,7 +483,8 @@ async fn the_automatic_check_runs_a_minute_in_then_daily_and_tells_once() {
     assert_eq!(h.fetched(), 1);
     let notice = h.notices.try_recv().expect("a newer version is told");
     assert_eq!(notice.title, "Little Big Mouse 6.0.1 is available");
-    assert_eq!(notice.click, Some(Command::Install));
+    assert_eq!(install_of(&notice), v("6.0.1"));
+    shown(&h, &notice);
 
     tokio::time::advance(DAY / 2).await;
     h.settle().await;
@@ -473,6 +499,7 @@ async fn the_automatic_check_runs_a_minute_in_then_daily_and_tells_once() {
     );
 
     // A newer one is.
+    assert_eq!(*h.fake.offered.lock().unwrap(), Some(v("6.0.1")));
     *h.fake.releases.lock().unwrap() = Ok(json!([later("6.0.2")]));
     tokio::time::advance(DAY).await;
     h.settle().await;
@@ -573,17 +600,12 @@ async fn the_beta_option_reaches_the_check() {
 async fn a_click_installs_what_was_found_and_a_refused_installer_offers_the_page() {
     let mut h = Harness::start("6.0.0", json!([later("6.0.1")])).await;
     h.state(json!({ "AutoUpdate": false }));
-    // Nothing found yet: nothing to install.
-    h.commands.send(Command::Install).unwrap();
-    h.settle().await;
-    assert!(h.fake.installed.lock().unwrap().is_empty());
-
     h.commands.send(Command::Check).unwrap();
     h.settle().await;
-    let _ = h.notices.try_recv().unwrap();
+    let offer = h.notices.try_recv().unwrap();
     *h.fake.install_fails.lock().unwrap() =
         Some("The installer is not signed by SignPath Foundation".to_owned());
-    h.commands.send(Command::Install).unwrap();
+    h.commands.send(offer.click.unwrap()).unwrap();
     h.settle().await;
     assert_eq!(*h.fake.installed.lock().unwrap(), [v("6.0.1")]);
     let notice = h.notices.try_recv().unwrap();
@@ -607,10 +629,18 @@ async fn a_click_installs_what_was_found_and_a_refused_installer_offers_the_page
     );
 }
 
-/// What the tray does with a notice it shows: says so, for an announcement.
+/// What the tray does with a notice once the shell has taken it: says so.
 fn shown(h: &Harness, notice: &Notice) {
-    if let Some(major) = notice.announces {
-        h.commands.send(Command::Announced(major)).unwrap();
+    if let Some(shown) = notice.shown.clone() {
+        h.commands.send(shown).unwrap();
+    }
+}
+
+/// The release a notice's click would install.
+fn install_of(notice: &Notice) -> Version {
+    match &notice.click {
+        Some(Command::Install(release)) => release.version.clone(),
+        other => panic!("not an install: {other:?}"),
     }
 }
 
@@ -629,7 +659,7 @@ async fn a_later_major_is_announced_once_ever_and_never_installed() {
     let notice = h.notices.try_recv().expect("the later major is announced");
     assert_eq!(notice.title, "Little Big Mouse 7.0.0 exists");
     assert_eq!(notice.click, Some(Command::Open(page("7.0.0"))));
-    assert_eq!(notice.announces, Some(7));
+    assert_eq!(notice.shown, Some(Command::Announced(7)));
     assert_eq!(
         *h.fake.announced.lock().unwrap(),
         0,
@@ -643,9 +673,8 @@ async fn a_later_major_is_announced_once_ever_and_never_installed() {
         "remembered once shown"
     );
 
-    // A click reads about it. Nothing installs it, not even the command that installs.
+    // A click reads about it; nothing installs it.
     h.commands.send(notice.click.unwrap()).unwrap();
-    h.commands.send(Command::Install).unwrap();
     h.settle().await;
     assert_eq!(*h.fake.opened.lock().unwrap(), [page("7.0.0")]);
     assert!(h.fake.installed.lock().unwrap().is_empty());
@@ -741,11 +770,11 @@ async fn an_update_in_this_major_is_told_before_a_later_major() {
 
     let notice = h.notices.try_recv().unwrap();
     assert_eq!(notice.title, "Little Big Mouse 6.0.1 is available");
-    assert_eq!(notice.click, Some(Command::Install));
-    assert_eq!(notice.announces, None);
+    assert_eq!(install_of(&notice), v("6.0.1"));
+    assert_eq!(notice.shown, Some(Command::Offered(v("6.0.1"))));
     assert!(h.notices.try_recv().is_err(), "one notice at a time");
 
-    h.commands.send(Command::Install).unwrap();
+    h.commands.send(notice.click.unwrap()).unwrap();
     h.settle().await;
     assert_eq!(*h.fake.installed.lock().unwrap(), [v("6.0.1")]);
 }
@@ -759,6 +788,7 @@ async fn a_user_who_leaves_the_update_aside_still_hears_of_the_later_major() {
     h.settle().await;
     let first = h.notices.try_recv().unwrap();
     assert_eq!(first.title, "Little Big Mouse 6.0.1 is available");
+    shown(&h, &first);
 
     // 6.0.1 dismissed, not installed: the next day's check announces 7.x instead.
     tokio::time::advance(DAY).await;
@@ -776,6 +806,92 @@ async fn a_user_who_leaves_the_update_aside_still_hears_of_the_later_major() {
     h.settle().await;
     assert!(h.notices.try_recv().is_err());
     assert_eq!(h.fetched(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_later_major_gets_its_turn_across_logons() {
+    let list = json!([later("7.0.0"), later("6.0.1")]);
+    let mut h = Harness::start("6.0.0", list).await;
+    h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
+    h.settle().await;
+    tokio::time::advance(FIRST_CHECK).await;
+    h.settle().await;
+    let first = h.notices.try_recv().unwrap();
+    assert_eq!(first.title, "Little Big Mouse 6.0.1 is available");
+    shown(&h, &first);
+    h.settle().await;
+    let fake = h.fake.clone();
+    drop(h);
+
+    // Logged out that evening, back the next morning: a new agent, the same files.
+    for (logon, expected) in [
+        (1, Some("Little Big Mouse 7.0.0 exists")),
+        (2, None),
+        (3, None),
+    ] {
+        let mut h = Harness::resume("6.0.0", fake.clone()).await;
+        h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
+        h.settle().await;
+        tokio::time::advance(FIRST_CHECK).await;
+        h.settle().await;
+        let notice = h.notices.try_recv().ok();
+        assert_eq!(
+            notice.as_ref().map(|n| n.title.as_str()),
+            expected,
+            "logon {logon}"
+        );
+        if let Some(notice) = &notice {
+            shown(&h, notice);
+            h.settle().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_notice_the_tray_could_not_show_is_made_again() {
+    let mut h = Harness::start("6.0.0", json!([later("7.0.0"), later("6.0.1")])).await;
+    h.state(json!({ "Engine": "Running", "AutoUpdate": true }));
+    h.settle().await;
+    tokio::time::advance(FIRST_CHECK).await;
+    h.settle().await;
+    // Refused by the shell: the tray says nothing back.
+    let _ = h.notices.try_recv().unwrap();
+
+    tokio::time::advance(DAY).await;
+    h.settle().await;
+    let again = h.notices.try_recv().expect("the update, not the major");
+    assert_eq!(again.title, "Little Big Mouse 6.0.1 is available");
+    shown(&h, &again);
+
+    tokio::time::advance(DAY).await;
+    h.settle().await;
+    assert_eq!(
+        h.notices.try_recv().unwrap().title,
+        "Little Big Mouse 7.0.0 exists"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_click_installs_the_release_its_notice_offered() {
+    let list = json!([entry("6.1.0-beta.1", "v6.1.0-beta.1", true), later("6.0.1")]);
+    let mut h = Harness::start("6.0.0", list).await;
+    h.state(json!({ "AutoUpdate": false, "IncludeBetaUpdates": false }));
+    h.settle().await;
+    h.commands.send(Command::Check).unwrap();
+    h.settle().await;
+    let offer = h.notices.try_recv().unwrap();
+    assert_eq!(offer.title, "Little Big Mouse 6.0.1 is available");
+
+    // Betas switched on and checked before the click: the click still installs 6.0.1.
+    h.state(json!({ "AutoUpdate": false, "IncludeBetaUpdates": true }));
+    h.settle().await;
+    h.commands.send(Command::Check).unwrap();
+    h.settle().await;
+    let beta = h.notices.try_recv().unwrap();
+    assert_eq!(beta.title, "Little Big Mouse 6.1.0-beta.1 is available");
+    h.commands.send(offer.click.unwrap()).unwrap();
+    h.settle().await;
+    assert_eq!(*h.fake.installed.lock().unwrap(), [v("6.0.1")]);
 }
 
 #[tokio::test(start_paused = true)]

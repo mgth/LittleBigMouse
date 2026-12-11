@@ -109,6 +109,11 @@ pub fn report_numbered() -> (u64, Report) {
 /// when none came in time. Off any event loop: the window's display read, a command's
 /// check of the outputs it acts on.
 pub fn report_fresh(budget: std::time::Duration) -> Option<Report> {
+    reader().fresh(budget).map(|(_, report)| report)
+}
+
+/// [`report_fresh`], with the number of the probe that made it ([`Reader::latest`]).
+pub fn report_fresh_numbered(budget: std::time::Duration) -> Option<(u64, Report)> {
     reader().fresh(budget)
 }
 
@@ -117,9 +122,10 @@ pub type Report = (Option<Backend>, Option<Vec<LinuxMonitor>>);
 
 /// `changed` is called, on a thread of its own, whenever a probe makes a report of this
 /// machine's outputs that differs from the one before ([`report_now`]): what was read
-/// before it is out of date, and the displays are to be read again. One callback per
-/// process; a later one replaces it.
-pub fn on_report_changed(changed: impl Fn() + Send + Sync + 'static) {
+/// before it is out of date, and the displays are to be read again. It is given the
+/// report's number ([`report_numbered`]): a read that took that report or a later one
+/// already has the change. One callback per process; a later one replaces it.
+pub fn on_report_changed(changed: impl Fn(u64) + Send + Sync + 'static) {
     reader().on_change(changed);
 }
 
@@ -176,7 +182,7 @@ pub struct Reader<S: Sources> {
     shared: std::sync::Arc<Shared>,
 }
 
-type Callback = Box<dyn Fn() + Send + Sync>;
+type Callback = Box<dyn Fn(u64) + Send + Sync>;
 
 #[derive(Default)]
 struct Shared {
@@ -210,7 +216,7 @@ impl<S: Sources> Reader<S> {
     }
 
     /// See [`on_report_changed`].
-    pub fn on_change(&self, changed: impl Fn() + Send + Sync + 'static) {
+    pub fn on_change(&self, changed: impl Fn(u64) + Send + Sync + 'static) {
         *lock(&self.shared.changed) = Some(std::sync::Arc::new(Box::new(changed)));
     }
 
@@ -225,9 +231,9 @@ impl<S: Sources> Reader<S> {
         state.last.clone().unwrap_or((0, (None, None)))
     }
 
-    /// A report made by a probe started after this call, waiting `budget` at most;
-    /// `None` when none came in time.
-    pub fn fresh(&self, budget: std::time::Duration) -> Option<Report> {
+    /// A report made by a probe started after this call, with its number, waiting
+    /// `budget` at most; `None` when none came in time.
+    pub fn fresh(&self, budget: std::time::Duration) -> Option<(u64, Report)> {
         let mut state = lock(&self.shared.state);
         let wanted = if state.probing {
             // The running probe may have read before this call: the next one is its.
@@ -243,9 +249,7 @@ impl<S: Sources> Reader<S> {
             .reported
             .wait_timeout_while(state, budget, |s| !made(s))
             .unwrap_or_else(|p| p.into_inner());
-        made(&state)
-            .then(|| state.last.clone().map(|(_, r)| r))
-            .flatten()
+        made(&state).then(|| state.last.clone()).flatten()
     }
 
     /// No probe and no question to `kscreen-doctor` is running (tests wait on it).
@@ -306,7 +310,7 @@ fn probe<S: Sources>(sources: &std::sync::Arc<S>, shared: &std::sync::Arc<Shared
         if changed {
             let callback = lock(&shared.changed).clone();
             if let Some(callback) = callback {
-                callback();
+                callback(number);
             }
         }
         let mut state = lock(&shared.state);
@@ -349,8 +353,18 @@ fn xrandr<S: Sources>(sources: &S) -> Report {
 /// though it reports the same connectors at the same geometry (#849 review). What the
 /// agent publishes of the outputs its layout is made of (`OutputsSignature`), and what
 /// the window compares its own read with.
+///
+/// The C# signature, followed by each output's rotation and refresh rate (`#…`): both
+/// change the layout made of the outputs (a rotated panel is another rectangle, its id
+/// another) or what is published to a master, and neither is in the C# one (#849
+/// review: a rotation and 60 Hz to 120 Hz were no change).
 pub fn backend_signature(backend: Option<Backend>, outputs: &[LinuxMonitor]) -> String {
-    let signature = display_signature(outputs);
+    let mut modes: Vec<String> = outputs
+        .iter()
+        .map(|m| format!("{}:r{}f{}", m.connector_name, m.orientation, m.frequency))
+        .collect();
+    modes.sort();
+    let signature = format!("{}#{}", display_signature(outputs), modes.join(","));
     match backend {
         Some(backend) => format!("{}:{signature}", backend.name()),
         None => signature,
@@ -414,4 +428,25 @@ pub fn display_json(m: &LinuxMonitor) -> serde_json::Value {
             "VideoInterface": e.video_interface,
         })),
     })
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    /// A rotation and a refresh rate are changes of the outputs: the layout made of
+    /// them is another, and so is what a master is told (#849 review).
+    #[test]
+    fn a_rotation_or_a_refresh_rate_changes_the_signature() {
+        let output = LinuxMonitor::fallback();
+        let signature =
+            |o: &LinuxMonitor| backend_signature(Some(Backend::KScreen), std::slice::from_ref(o));
+        let mut rotated = output.clone();
+        rotated.orientation = (output.orientation + 2) % 4;
+        let mut faster = output.clone();
+        faster.frequency = output.frequency * 2 + 1;
+        assert_ne!(signature(&output), signature(&rotated));
+        assert_ne!(signature(&output), signature(&faster));
+        assert_eq!(signature(&output), signature(&output.clone()));
+    }
 }

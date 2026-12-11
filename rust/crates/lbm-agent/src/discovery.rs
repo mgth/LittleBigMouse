@@ -22,6 +22,30 @@ pub type FreshProbe = Box<dyn FnOnce() -> Option<Report> + Send>;
 /// ([`Discovery::kscreen_reader`]).
 pub type KScreenReader = Box<dyn Fn() -> Option<Vec<LinuxMonitor>> + Send>;
 
+/// One read of this machine's displays: the Linux report, or on Windows the device tree
+/// and its signature, read together. What a layout is made of, and kept with it: its
+/// signature and what is published to a master come from the same read, never a second
+/// one that could see a dock changed meanwhile (#849 review).
+#[derive(Clone, Debug, Default)]
+pub struct Reading {
+    pub report: Report,
+    #[cfg(windows)]
+    pub tree: Option<lbm_display::windows::tree::DisplayTree>,
+    #[cfg(windows)]
+    pub signature: String,
+}
+
+impl From<Report> for Reading {
+    // The Windows fields are there only on Windows.
+    #[allow(clippy::needless_update)]
+    fn from(report: Report) -> Self {
+        Reading {
+            report,
+            ..Default::default()
+        }
+    }
+}
+
 /// How the agent finds the displays.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Discovery {
@@ -68,6 +92,31 @@ impl Discovery {
             Discovery::Linux(backend) => (Some(*backend), self.reported()),
             Discovery::LinuxNow => lbm_display::linux::report_now(),
             _ => (None, self.reported()),
+        }
+    }
+
+    /// Whether the displays were read once: the Linux reader starts with no report
+    /// until its first probe ends — not the same as a probe that found no backend.
+    pub fn has_read(&self) -> bool {
+        match self {
+            Discovery::LinuxNow => lbm_display::linux::report_numbered().0 > 0,
+            _ => true,
+        }
+    }
+
+    /// One read of the displays ([`Reading`]): the last Linux report, or the Windows
+    /// device tree now.
+    pub fn read(&self) -> Reading {
+        match self {
+            #[cfg(windows)]
+            Discovery::Windows => Reading {
+                report: (None, None),
+                signature: lbm_display::windows::current_display_signature(),
+                tree: lbm_display::windows::discover()
+                    .map_err(|error| eprintln!("[lbm-agent] display discovery failed: {error}"))
+                    .ok(),
+            },
+            _ => self.report().into(),
         }
     }
 
@@ -129,58 +178,59 @@ impl Discovery {
     /// was, and so do two panels swapped between two outputs; the layout made of them
     /// is another, and so is what this machine publishes to a master (#849 review). On
     /// Windows a walk of the device tree, `report` unused.
-    pub fn signature_and_panels(&self, report: Option<&Report>) -> (String, Vec<String>) {
+    pub fn signature_and_panels(&self, reading: Option<&Reading>) -> (String, Vec<String>) {
+        let latest;
+        let reading = match reading {
+            Some(reading) => reading,
+            None => {
+                latest = self.read();
+                &latest
+            }
+        };
         match self {
+            // The identity each monitor's profile is kept under (`source_id`, which a
+            // serial-less EDID's week and checksum make), with its panel (#849 review).
             #[cfg(windows)]
             Discovery::Windows => (
-                lbm_display::windows::current_display_signature(),
-                match lbm_display::windows::discover() {
-                    Ok(tree) => panels_by_output(tree.layout_input().iter().map(|m| {
+                reading.signature.clone(),
+                match &reading.tree {
+                    Some(tree) => panels_by_output(tree.layout_input().iter().map(|m| {
+                        let panel = m.edid.as_ref().and_then(|e| {
+                            panel_line(
+                                e.panel_key(),
+                                e.manufacturer_code.as_deref(),
+                                e.product_code.as_deref(),
+                                None,
+                            )
+                        });
                         (
                             m.id.clone(),
-                            m.edid.as_ref().and_then(|e| {
-                                panel_line(
-                                    e.panel_key(),
-                                    e.manufacturer_code.as_deref(),
-                                    e.product_code.as_deref(),
-                                    None,
-                                )
-                            }),
+                            Some(format!("{}~{}", m.source_id, panel.unwrap_or_default())),
                         )
                     })),
                     // Unknown, as the signature of a backend that does not answer.
-                    Err(_) => vec![UNANSWERED.to_owned()],
+                    None => vec![UNANSWERED.to_owned()],
                 },
             ),
-            _ => {
-                let latest;
-                let report = match report {
-                    Some(report) => report,
-                    None => {
-                        latest = self.report();
-                        &latest
-                    }
-                };
-                match report {
-                    (backend, Some(outputs)) => {
-                        let edids = self.edids();
-                        let panels = panels_by_output(outputs.iter().map(|o| {
-                            let raw = edids.get(&o.connector_name).map(|e| e.raw.as_slice());
-                            (
-                                o.connector_name.clone(),
-                                panel_line(
-                                    o.edid.as_ref().and_then(|e| e.panel_key()),
-                                    o.edid.as_ref().and_then(|e| e.manufacturer_code.as_deref()),
-                                    o.edid.as_ref().and_then(|e| e.product_code.as_deref()),
-                                    raw,
-                                ),
-                            )
-                        }));
-                        (backend_signature(*backend, outputs), panels)
-                    }
-                    (_, None) => (UNANSWERED.to_owned(), Vec::new()),
+            _ => match &reading.report {
+                (backend, Some(outputs)) => {
+                    let edids = self.edids();
+                    let panels = panels_by_output(outputs.iter().map(|o| {
+                        let raw = edids.get(&o.connector_name).map(|e| e.raw.as_slice());
+                        (
+                            o.connector_name.clone(),
+                            panel_line(
+                                o.edid.as_ref().and_then(|e| e.panel_key()),
+                                o.edid.as_ref().and_then(|e| e.manufacturer_code.as_deref()),
+                                o.edid.as_ref().and_then(|e| e.product_code.as_deref()),
+                                raw,
+                            ),
+                        )
+                    }));
+                    (backend_signature(*backend, outputs), panels)
                 }
-            }
+                (_, None) => (UNANSWERED.to_owned(), Vec::new()),
+            },
         }
     }
 
@@ -201,7 +251,7 @@ impl Discovery {
         layout: &mut Layout,
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.populate_merged(&self.report(), layout, |_| {}, load)
+        self.populate_merged(&self.read(), layout, |_| {}, load)
     }
 
     /// [`Self::populate`] with the remotes merged by `merge` once this machine's
@@ -218,7 +268,7 @@ impl Discovery {
     /// (#849 review: the layout stayed the fallback while the peers got the real output).
     pub fn populate_merged(
         &self,
-        report: &Report,
+        reading: &Reading,
         layout: &mut Layout,
         merge: impl FnOnce(&mut Layout),
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
@@ -226,7 +276,10 @@ impl Discovery {
         match self {
             #[cfg(windows)]
             Discovery::Windows => {
-                let tree = lbm_display::windows::discover().map_err(io::Error::other)?;
+                let tree = reading
+                    .tree
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("display discovery failed"))?;
                 lbm_layout::windows::populate_merged(
                     layout,
                     lbm_display::windows::thread_dpi_awareness(),
@@ -237,7 +290,7 @@ impl Discovery {
             }
             _ => lbm_layout::linux::populate_merged(
                 layout,
-                &lbm_layout::linux::reported_or_fallback(report.1.clone()),
+                &lbm_layout::linux::reported_or_fallback(reading.report.1.clone()),
                 merge,
                 load,
             ),
@@ -247,18 +300,15 @@ impl Discovery {
     /// This machine's screens as a remote reports them to its master (multi-PC), with
     /// their raw EDIDs: the outputs of `adopted`, the report the layout was made of —
     /// what the detection read, not what this layout made of it, and the same read.
-    pub fn peer_displays(&self, adopted: &Report) -> Vec<lbm_ipc::peer::PeerDisplay> {
+    pub fn peer_displays(&self, adopted: &Reading) -> Vec<lbm_ipc::peer::PeerDisplay> {
         match self {
             #[cfg(windows)]
-            Discovery::Windows => match lbm_display::windows::discover() {
-                Ok(tree) => crate::peers::local::windows_displays(&tree),
-                Err(error) => {
-                    eprintln!("[lbm-agent] display discovery failed: {error}");
-                    Vec::new()
-                }
+            Discovery::Windows => match &adopted.tree {
+                Some(tree) => crate::peers::local::windows_displays(tree),
+                None => Vec::new(),
             },
             Discovery::Linux(_) | Discovery::LinuxNow => crate::peers::local::linux_displays(
-                adopted.1.as_deref().unwrap_or_default(),
+                adopted.report.1.as_deref().unwrap_or_default(),
                 &lbm_display::linux::drm::read_all(),
             ),
             // Outputs given by hand have no EDID in sysfs: whatever is there belongs to
@@ -445,6 +495,6 @@ mod tests {
     #[test]
     fn an_unanswered_backend_is_told_from_a_report_of_no_output() {
         assert_eq!(Discovery::Fallback.signature(), UNANSWERED);
-        assert_eq!(Discovery::Given(&[]).signature(), "");
+        assert_ne!(Discovery::Given(&[]).signature(), UNANSWERED);
     }
 }

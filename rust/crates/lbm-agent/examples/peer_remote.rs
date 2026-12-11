@@ -49,7 +49,12 @@ async fn main() -> ExitCode {
 
     let mut service = Service::new(PathBuf::from(directory), Setup::new(None));
     let mut notices = service.take_notices().expect("the notices, once");
-    service.local_displays(discovery.peer_displays(&discovery.report()));
+    // The first report, not the cold cache before any probe answered (#849 review).
+    let reading = match discovery.fresh_probe().and_then(|probe| probe()) {
+        Some(report) => report.into(),
+        None => discovery.read(),
+    };
+    service.local_displays(discovery.peer_displays(&reading));
     let on = service.request(PeerRequest::Set {
         enabled: true,
         port: Some(port),

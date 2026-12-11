@@ -10,6 +10,9 @@ pub struct Stamp {
     /// Where the agent keeps the profiles and the excluded list ([`store_of`]): an agent
     /// on another configuration is another document, whatever its displays.
     pub store: Option<String>,
+    /// The outputs the agent's layout was made of (`OutputsSignature`): `None` from an
+    /// agent that does not say them.
+    pub outputs: Option<String>,
 }
 
 impl Stamp {
@@ -22,6 +25,7 @@ impl Stamp {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             store: store_of(snapshot),
+            outputs: snapshot["OutputsSignature"].as_str().map(str::to_owned),
         }
     }
 }
@@ -132,7 +136,23 @@ impl Refresh {
     }
 
     pub fn complete(&mut self, generation: u64, layout_id: &str) -> bool {
-        if !self.accepts(generation)
+        self.complete_with(generation, layout_id, None)
+    }
+
+    /// [`Self::complete`], the read made of `outputs` ([`Stamp::outputs`]): refused
+    /// while the agent says its layout was made of other outputs — the read is then
+    /// made again. Not compared when either side does not say them.
+    pub fn complete_with(
+        &mut self,
+        generation: u64,
+        layout_id: &str,
+        outputs: Option<&str>,
+    ) -> bool {
+        let other_outputs = self.stamp.as_ref().is_some_and(|stamp| {
+            matches!((stamp.outputs.as_deref(), outputs), (Some(agent), Some(read)) if agent != read)
+        });
+        if other_outputs
+            || !self.accepts(generation)
             || self.stamp.as_ref().is_some_and(|stamp| {
                 stamp
                     .layout_id
@@ -151,6 +171,30 @@ impl Refresh {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A read made of other outputs than the agent's layout is read again; one of the
+    /// same outputs, or from an agent that does not say them, completes (#849 review:
+    /// XRandR's report kept here while the agent had KScreen's).
+    #[test]
+    fn a_read_of_other_outputs_than_the_agents_is_made_again() {
+        let mut refresh = Refresh::default();
+        refresh.observe(
+            Stamp::from_snapshot(&json!({"LayoutId":"A", "LayoutRevision":1,
+                "OutputsSignature":"kscreen:DP-1"})),
+            false,
+            false,
+        );
+        let read = refresh.begin(false).unwrap();
+        assert!(!refresh.complete_with(read, "A", Some("xrandr:DP-1")));
+        assert!(refresh.pending());
+        let read = refresh.begin(false).unwrap();
+        assert!(refresh.complete_with(read, "A", Some("kscreen:DP-1")));
+
+        let mut silent = Refresh::default();
+        silent.observe(Stamp::from_snapshot(&json!({"LayoutId":"A"})), false, false);
+        let read = silent.begin(false).unwrap();
+        assert!(silent.complete_with(read, "A", Some("xrandr:DP-1")));
+    }
 
     #[test]
     fn a_resolution_change_invalidates_a_read_even_with_the_same_monitors() {

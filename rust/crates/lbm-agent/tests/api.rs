@@ -50,7 +50,7 @@ impl AgentWorld for OutputWorld {
         _: &lbm_store::LayoutDocument,
         _: bool,
         how: lbm_display::linux::topology::How,
-    ) -> Result<lbm_agent::world::Job<Vec<String>>, String> {
+    ) -> Result<lbm_agent::world::Job<lbm_agent::world::Applied>, String> {
         use std::sync::atomic::Ordering::SeqCst;
         if how == lbm_display::linux::topology::How::ForReal {
             self.commands.fetch_add(1, SeqCst);
@@ -59,7 +59,9 @@ impl AgentWorld for OutputWorld {
                 return lbm_agent::world::done(Err("partially applied topology".into()));
             }
         }
-        lbm_agent::world::done(Ok(vec!["place Windows screens".into()]))
+        lbm_agent::world::done(Ok(lbm_agent::world::Applied::Done(vec![
+            "place Windows screens".into(),
+        ])))
     }
     fn desktop(&self) -> Option<lbm_ipc::protocol::Desktop> {
         None
@@ -1377,7 +1379,7 @@ impl AgentWorld for Stalled {
         _: &lbm_store::LayoutDocument,
         _: bool,
         _: lbm_display::linux::topology::How,
-    ) -> Result<lbm_agent::world::Job<Vec<String>>, String> {
+    ) -> Result<lbm_agent::world::Job<lbm_agent::world::Applied>, String> {
         self.decided
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err("this agent cannot change the display topology".to_owned())
@@ -1428,14 +1430,34 @@ async fn stalled_display_tools_hold_back_no_other_request() {
         )
         .await;
     let snapshot = frontend.send(json!({"Method":"Snapshot"})).await;
+    // The displays are the waiting change's: another is refused at once, whichever it
+    // is (#849 review: two Detach both passed the last-screen check).
+    let second = frontend
+        .send(
+            json!({"Method":"ApplyTopology", "LayoutId":"x", "DryRun":true,
+            "Document": lbm_store::LayoutDocument::of(&lbm_layout::model::Layout::new(
+                lbm_layout::model::LayoutOptions::default()))}),
+        )
+        .await;
+    let change = frontend
+        .send(
+            json!({"Method":"ChangeOutput", "LayoutId":"x", "LayoutRevision":0,
+            "Signature":"", "Connector":"DP-1", "Change":"Detach"}),
+        )
+        .await;
     // Answered while both wait.
-    let answer = loop {
+    let mut early = std::collections::BTreeMap::new();
+    while early.len() < 3 {
         let frame = frontend.receive().await;
-        if frame.get("Id").is_some() {
-            break frame;
+        if let Some(id) = frame["Id"].as_u64() {
+            early.insert(id, frame);
         }
-    };
-    assert_eq!(answer["Id"], snapshot, "{answer}");
+    }
+    assert!(early.contains_key(&snapshot), "{early:?}");
+    for refused in [second, change] {
+        let why = early[&refused]["Error"].as_str().unwrap_or_default();
+        assert!(why.contains("under way"), "{:?}", early[&refused]);
+    }
     assert_eq!(
         decided.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -1457,6 +1479,85 @@ async fn stalled_display_tools_hold_back_no_other_request() {
     );
     let refused = answered[&apply]["Error"].as_str().unwrap_or_default();
     assert!(refused.contains("cannot change"), "{:?}", answered[&apply]);
+
+    // Asked of a layout made again since: refused before anything is decided.
+    let old = frontend
+        .send(
+            json!({"Method":"ApplyTopology", "LayoutId":"x", "LayoutRevision":99, "DryRun":true,
+            "Document": lbm_store::LayoutDocument::of(&lbm_layout::model::Layout::new(
+                lbm_layout::model::LayoutOptions::default()))}),
+        )
+        .await;
+    let answer = loop {
+        let frame = frontend.receive().await;
+        if frame["Id"].as_u64() == Some(old) {
+            break frame;
+        }
+    };
+    let refused = answer["Error"].as_str().unwrap_or_default();
+    assert!(refused.contains("reload the layout"), "{answer}");
+    assert_eq!(decided.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A Start while a display change is under way waits for it: the engine does not start
+/// between a change's checks — the engine stopped — and its writes (#849 review).
+#[tokio::test]
+// The lock is the stalled tool, as above.
+#[allow(clippy::await_holding_lock)]
+async fn a_start_waits_for_the_display_change_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hook_endpoint, api_endpoint) = endpoints(&dir);
+    let fake = FakeHook::bind(&hook_endpoint).unwrap();
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, _listener) = listen(&api_endpoint);
+    let held = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let stall = held.lock().unwrap();
+    let world = Stalled {
+        inner: Enabled(Some(LayoutState {
+            enabled: false,
+            is_virtual: false,
+            saved: true,
+        })),
+        held: held.clone(),
+        decided: Default::default(),
+    };
+    tokio::spawn(async move {
+        let mut agent = Agent::new(world, Timings::default(), hook, inputs).with_api(calls);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+    let mut frontend = Frontend::connect(&api_endpoint).await;
+    let loads = || {
+        fake.received()
+            .iter()
+            .filter(|c| matches!(c, lbm_ipc::protocol::Command::Load { .. }))
+            .count()
+    };
+    frontend
+        .send(
+            json!({"Method":"ApplyTopology", "LayoutId":"x", "DryRun":true,
+            "Document": lbm_store::LayoutDocument::of(&lbm_layout::model::Layout::new(
+                lbm_layout::model::LayoutOptions::default()))}),
+        )
+        .await;
+    let start = frontend.send(json!({"Method":"Start"})).await;
+    loop {
+        if frontend.receive().await["Id"].as_u64() == Some(start) {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(loads(), 0, "not while the displays are another change's");
+
+    drop(stall);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while loads() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "started once it is done"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -2247,6 +2348,54 @@ fn a_topology_change_is_decided_on_a_fresh_report_only() {
     assert!(world.take_stale_displays(), "the layout is made again");
 }
 
+/// A topology change refused leaves the layout as it was: the edit is made on a copy,
+/// adopted only once the displays are found to be those it was made for (#849 review:
+/// a monitor stayed at -600 mm after the refusal, and a later Start ran it).
+#[test]
+fn a_refused_topology_change_leaves_the_layout_as_it_was() {
+    use lbm_display::linux::{topology::How, Backend};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(true)),
+        persistence(tmp.path()),
+    );
+    world.rebuild_layout();
+    let layout = world.layout().unwrap().clone();
+    let monitor = layout.monitors()[1].id.clone();
+    let before = layout.monitors()[1].location();
+    let mut edited = layout.clone();
+    edited.set_location(&monitor, lbm_layout::geo::Point::new(-600.0, 0.0));
+    let document = lbm_store::LayoutDocument::of(&edited);
+    let location = |world: &lbm_agent::world::SystemWorld<_, _>| {
+        world
+            .layout()
+            .unwrap()
+            .monitors()
+            .iter()
+            .find(|m| m.id == monitor)
+            .unwrap()
+            .location()
+    };
+
+    world.fresh_report(None);
+    assert!(world
+        .apply_topology(&layout.id, &document, false, How::ForReal)
+        .is_err());
+    assert_eq!(
+        location(&world),
+        before,
+        "kept after the tools did not answer"
+    );
+
+    let mut now = desk_with_g80sd(true).to_vec();
+    now[0].connector_name = "HDMI-9".into();
+    world.fresh_report(Some((Some(Backend::XRandR), Some(now))));
+    assert!(world
+        .apply_topology(&layout.id, &document, false, How::ForReal)
+        .is_err());
+    assert_eq!(location(&world), before, "kept after the displays changed");
+}
+
 /// The gaps an engine opened are put back from the outputs' positions as they are
 /// then, or not at all: a world that cannot read them now has no epilogue to run, and
 /// the journal — the only record of the original positions — stays (#849 review: an
@@ -2269,7 +2418,7 @@ fn a_gap_journal_is_kept_while_the_positions_cannot_be_read() {
     assert!(world.recover_stale().is_none());
     assert!(world.restore_after_engine().is_none());
     assert!(
-        !world.prepare_for_engine(),
+        world.engine_prologue().is_none(),
         "no gap opened on positions unknown"
     );
     assert!(file.exists());

@@ -206,8 +206,27 @@ pub trait AgentWorld: World {
         _document: &LayoutDocument,
         _adjust_scale: bool,
         _how: lbm_display::linux::topology::How,
-    ) -> Result<Job<Vec<String>>, String> {
+    ) -> Result<Job<Applied>, String> {
         Err("this agent cannot change the display topology".to_owned())
+    }
+
+    /// Saves and adopts the layout a topology change's job checked
+    /// ([`Applied::SaveThen`]), on the event loop, before the job that carries it out.
+    fn commit_topology(&mut self, _layout: Box<Layout>) -> Result<(), String> {
+        Err("this agent cannot change the display topology".to_owned())
+    }
+
+    /// Whether this machine's displays were read at all: until the first report, the
+    /// layout is not made, nothing is published to a master, and no profile is acted
+    /// on (#849 review: a Stop was saved to the fallback output's profile).
+    fn displays_read(&self) -> bool {
+        true
+    }
+
+    /// The outputs the layout was made of, as the display report said them
+    /// (`Snapshot::outputs_signature`). `None` off Linux, and before a layout.
+    fn outputs_signature(&self) -> Option<String> {
+        None
     }
 
     /// Whether a topology change refused found the outputs other than those the layout
@@ -294,11 +313,13 @@ pub trait AgentWorld: World {
         None
     }
 
-    /// The engine's topology prologue (the KWin gaps, `gap_guard`): whether it moved
-    /// outputs — then the layout at hand describes a desktop that is going away, and the
-    /// Start waits for the display change that follows.
-    fn prepare_for_engine(&mut self) -> bool {
-        false
+    /// The engine's topology prologue (the KWin gaps, `gap_guard`): a [`GapJob`] run off
+    /// the event loop, on the outputs' positions read then — never a report that may be
+    /// out of date (#849 review) — which says whether it moved outputs: then the layout
+    /// at hand describes a desktop that is going away, and the Start waits for the
+    /// display change that follows. `None` when there is no gap to open.
+    fn engine_prologue(&mut self) -> Option<GapJob> {
+        None
     }
 
     /// The epilogue, once the engine stopped: a [`GapJob`] that puts the outputs back,
@@ -318,6 +339,19 @@ pub trait AgentWorld: World {
 
 /// Work that asks the display tools, run off the event loop; its result is the answer.
 pub type Job<T> = Box<dyn FnOnce() -> Result<T, String> + Send>;
+
+/// What a topology change's [`Job`] comes back with.
+pub enum Applied {
+    /// Carried out — or, for a dry run, what would be: the command lines, in order.
+    Done(Vec<String>),
+    /// Checked against the displays, nothing written: `layout` is saved and adopted on
+    /// the event loop ([`AgentWorld::commit_topology`]), then `apply` carries it out —
+    /// saved first, as the C# does, and only once it was found to apply.
+    SaveThen {
+        layout: Box<Layout>,
+        apply: Job<Vec<String>>,
+    },
+}
 
 /// The gaps put back off the event loop: whether outputs moved.
 pub type GapJob = Box<dyn FnOnce() -> bool + Send>;
@@ -371,7 +405,7 @@ pub struct SystemWorld<S, P> {
     /// [`Self::adopted_signature`] — what the settle loop compares a later report with
     /// (#849 review: a second read could see another, newer report, and take it for
     /// the one built).
-    adopted: lbm_display::linux::Report,
+    adopted: crate::discovery::Reading,
     /// [`Discovery::signature_and_panels`] of [`Self::adopted`], taken when it was: the
     /// panels' EDIDs read then, not at the comparison.
     adopted_signature: Option<(String, Vec<String>)>,
@@ -450,7 +484,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             panels: None,
             panels_unsaved: false,
             panels_read: false,
-            adopted: (None, None),
+            adopted: Default::default(),
             adopted_signature: None,
             fresh: None,
             stale_displays: false,
@@ -705,6 +739,13 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
     /// [`World::rebuild_layout`]: the layout made of the report read once, kept as
     /// the one adopted ([`Self::adopted`]).
     fn rebuild_from_displays(&mut self) {
+        // Not on the cold cache before the tools first answered: the fallback output
+        // would load its own profile, and what is done meanwhile would go to it. The
+        // first report is a display change, which rebuilds (#849 review).
+        if !self.discovery.has_read() {
+            eprintln!("[lbm-agent] no display report yet: the layout waits for the first one");
+            return;
+        }
         self.preview = None;
         let mut layout = Layout::new(LayoutOptions::default());
         // Before the merge, which names the panels shared with remotes from it and keeps
@@ -719,7 +760,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
         // the one of every monitor shown, so the profile loaded is the one of this set
         // of machines, and the store restores the remote monitors as it restores the
         // others.
-        let report = self.discovery.report();
+        let report = self.discovery.read();
         let loaded = self.discovery.populate_merged(
             &report,
             &mut layout,
@@ -1185,16 +1226,22 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         match self.discovery {
             Discovery::Linux(_) | Discovery::LinuxNow => {
                 use lbm_display::linux::topology::{self, Change};
-                let backend = self
-                    .discovery
-                    .backend()
-                    .ok_or_else(|| "No display backend answers.".to_owned())?;
+                // The backend that answers now, read off the event loop — never the last
+                // one that did: KScreen back, the XRandR connector names are not its
+                // (#849 review).
+                let fresh = self.discovery.fresh_probe();
+                let last = self.discovery.backend();
                 let action = match change {
                     lbm_ipc::displays::Change::Primary => Change::Primary,
                     lbm_ipc::displays::Change::Attach => Change::Attach,
                     lbm_ipc::displays::Change::Detach => Change::Detach,
                 };
                 Ok(Box::new(move || {
+                    let backend = match fresh {
+                        Some(fresh) => fresh().and_then(|(backend, _)| backend),
+                        None => last,
+                    }
+                    .ok_or_else(|| "No display backend answers.".to_owned())?;
                     topology::change_checked(backend, action, &connector, &signature)
                         .map(crate::displays::outputs)
                 }))
@@ -1243,12 +1290,16 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         document: &LayoutDocument,
         adjust_scale: bool,
         how: lbm_display::linux::topology::How,
-    ) -> Result<Job<Vec<String>>, String> {
+    ) -> Result<Job<Applied>, String> {
         use lbm_display::linux::topology::How;
         let dry = how == How::DryRun;
-        document.apply(self.editable_by(layout_id, document)?);
+        // On a copy: adopted only once the displays are found to be those it was made
+        // for, and never for a dry run — a refused change must not leave its geometry in
+        // the layout a later Start runs (#849 review).
+        let mut edited = self.editable_by(layout_id, document)?.clone();
+        document.apply(&mut edited);
         let wanted: Vec<lbm_display::linux::topology::Wanted> = {
-            let layout = self.layout.as_ref().ok_or("no layout yet")?;
+            let layout = &edited;
             layout
                 .compute_pixel_locations_from_physical(adjust_scale)
                 .into_iter()
@@ -1289,18 +1340,14 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         // what is not there, or place what the layout no longer describes — after the
         // profile was saved for it (#849 review). The layout is made again; the user
         // applies once it is.
-        let current = lbm_display::linux::backend_signature(
-            Some(backend),
-            outputs.as_deref().unwrap_or_default(),
-        );
-        let built = match &self.adopted {
-            (built_on, Some(adopted)) => {
-                Some(lbm_display::linux::backend_signature(*built_on, adopted))
-            }
-            (_, None) => None,
-        };
-        if targets_moved(self.adopted.0, backend, outputs.as_deref(), &wanted)
-            || built.as_deref() != Some(current.as_str())
+        let current = self
+            .discovery
+            .signature_and_panels(Some(&crate::discovery::Reading::from((
+                Some(backend),
+                outputs.clone(),
+            ))));
+        if targets_moved(self.adopted.report.0, backend, outputs.as_deref(), &wanted)
+            || self.adopted_signature.as_ref() != Some(&current)
         {
             self.stale_displays = true;
             return Err(
@@ -1313,12 +1360,20 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         // previewing would be the worst kind of surprise. The edit stays on this agent's
         // in-memory copy, exactly as `edit` leaves it.
         if !dry {
-            let layout = self.layout.as_mut().ok_or("no layout yet")?;
-            self.persistence.save(layout).map_err(|e| e.to_string())?;
+            self.persistence
+                .save(&mut edited)
+                .map_err(|e| e.to_string())?;
+            self.layout = Some(edited);
         }
 
-        // Carried out off the event loop, from the outputs checked above.
-        let gaps = self.gaps.clone();
+        // Carried out off the event loop, from the outputs checked above. The gaps'
+        // journal is KScreen's: positions another backend gives — other connector names,
+        // other coordinates — never consume or clear it (#849 review: a real Apply
+        // through XRandR deleted it). It stays for the next stop.
+        let gaps = self
+            .gaps
+            .clone()
+            .filter(|_| backend == lbm_display::linux::Backend::KScreen);
         let now = outputs.unwrap_or_default();
         Ok(Box::new(move || {
             lbm_display::linux::topology::apply_from(backend, now, &wanted, how, |before| {
@@ -1348,7 +1403,7 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
                 });
                 said
             })
-            .map(|applied| applied.commands)
+            .map(|applied| Applied::Done(applied.commands))
         }))
     }
 
@@ -1374,25 +1429,56 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         document: &LayoutDocument,
         adjust_scale: bool,
         how: lbm_display::linux::topology::How,
-    ) -> Result<Job<Vec<String>>, String> {
+    ) -> Result<Job<Applied>, String> {
+        use lbm_display::windows::topology::placement;
         if !matches!(self.discovery, Discovery::Windows) {
             return Err("This discovery backend cannot change Windows display positions.".into());
         }
-        let (mut edited, wanted) = crate::windows_topology::prepare(
+        let (edited, wanted) = crate::windows_topology::prepare(
             self.editable_by(layout_id, document)?,
             document,
             adjust_scale,
         )?;
         let dry = how == lbm_display::linux::topology::How::DryRun;
-        let report = lbm_display::windows::topology::placement::apply(&wanted, dry, || {
-            self.persistence
-                .save(&mut edited)
-                .map_err(|e| e.to_string())?;
-            // The subsequent display notification reloads this saved physical layout.
-            self.layout = Some(edited.clone());
-            Ok(())
-        });
-        done(report)
+        // Off the event loop: the plan is validated by the driver (#849 review). Checked
+        // first as a dry run, which writes nothing; the layout is then saved and adopted
+        // on the loop ([`AgentWorld::commit_topology`]), and the placements carried out
+        // — checked again, the displays may have changed meanwhile.
+        Ok(Box::new(move || {
+            let checked = placement::apply(&wanted, true, || Ok(()))?;
+            if dry {
+                return Ok(Applied::Done(checked));
+            }
+            Ok(Applied::SaveThen {
+                layout: Box::new(edited),
+                apply: Box::new(move || placement::apply(&wanted, false, || Ok(()))),
+            })
+        }))
+    }
+
+    fn commit_topology(&mut self, mut layout: Box<Layout>) -> Result<(), String> {
+        if self.layout.as_ref().map(|l| &l.id) != Some(&layout.id) {
+            return Err("the displays changed; reload the layout before applying".into());
+        }
+        self.persistence
+            .save(&mut layout)
+            .map_err(|e| e.to_string())?;
+        // The display notification that follows reloads this saved physical layout.
+        self.layout = Some(*layout);
+        Ok(())
+    }
+
+    fn displays_read(&self) -> bool {
+        self.layout.is_some()
+    }
+
+    fn outputs_signature(&self) -> Option<String> {
+        match &self.adopted.report {
+            (backend, Some(outputs)) if self.layout.is_some() => {
+                Some(lbm_display::linux::backend_signature(*backend, outputs))
+            }
+            _ => None,
+        }
     }
 
     fn set_preview(&mut self, layout_id: &str, document: &LayoutDocument) -> Result<(), String> {
@@ -1459,19 +1545,23 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .map(|l| l.options.excluded_list.clone())
     }
 
-    /// On KScreen's last report, which the layout about to run was made of: on the
-    /// event loop, where the engine starts. A report that is not KScreen's, or none,
-    /// opens no gap — positions not known are not journaled (#849 review).
-    fn prepare_for_engine(&mut self) -> bool {
-        let Some(gaps) = self.gaps.as_ref().filter(|g| g.needed()) else {
-            return false;
-        };
-        match self.discovery.report() {
-            (Some(lbm_display::linux::Backend::KScreen), Some(outputs)) => {
-                gaps.apply(&outputs, run_kscreen_doctor)
-            }
-            _ => false,
+    /// Only over KScreen, whose journal it is; off the event loop, on the positions
+    /// KScreen gives then — never its last report, which may be of outputs moved since
+    /// (#849 review: x=1921 asked of an output gone to x=2200). Positions not read: no
+    /// gap opened, none journaled.
+    fn engine_prologue(&mut self) -> Option<GapJob> {
+        let gaps = self.gaps.clone().filter(|g| g.needed())?;
+        if self.discovery.report().0 != Some(lbm_display::linux::Backend::KScreen) {
+            return None;
         }
+        let read = self.discovery.kscreen_reader()?;
+        Some(Box::new(move || match read() {
+            Some(outputs) => gaps.apply(&outputs, run_kscreen_doctor),
+            None => {
+                eprintln!("[lbm-agent] the outputs' positions could not be read: no gap opened");
+                false
+            }
+        }))
     }
 
     fn restore_after_engine(&mut self) -> Option<GapJob> {

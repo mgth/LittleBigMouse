@@ -81,7 +81,7 @@ fn reader(session: &Arc<Session>) -> (Arc<Reader<Shared>>, Receiver<()>) {
     let reader = Arc::new(Reader::new(Shared(session.clone())));
     let (said, changes) = channel();
     let said = Mutex::new(said);
-    reader.on_change(move || {
+    reader.on_change(move |_| {
         let _ = said.lock().unwrap().send(());
     });
     (reader, changes)
@@ -136,7 +136,7 @@ fn a_silent_kscreen_holds_back_no_probe_and_its_return_is_said() {
     let session = session(true);
     let (reader, changes) = reader(&session);
     assert_eq!(
-        reader.fresh(Duration::from_secs(1)).unwrap().0,
+        reader.fresh(Duration::from_secs(1)).unwrap().1 .0,
         Some(Backend::XRandR)
     );
     said(&changes);
@@ -149,7 +149,7 @@ fn a_silent_kscreen_holds_back_no_probe_and_its_return_is_said() {
     let fresh = within(Duration::from_secs(1), move || {
         reading.fresh(Duration::from_millis(500))
     });
-    assert_eq!(fresh.unwrap().1.unwrap()[0].connector_name, "HDMI-9");
+    assert_eq!(fresh.unwrap().1 .1.unwrap()[0].connector_name, "HDMI-9");
     said(&changes);
 
     // It answers at last: a probe is started, whose report is KScreen's, and said.
@@ -185,7 +185,7 @@ fn a_fresh_read_waits_for_a_probe_started_after_it_and_no_longer_than_asked() {
     let fresh = std::thread::spawn(move || reading.fresh(Duration::from_secs(2)));
     std::thread::sleep(Duration::from_millis(50));
     drop(held);
-    let fresh = fresh.join().unwrap().unwrap();
+    let fresh = fresh.join().unwrap().unwrap().1;
     assert_eq!(fresh.1.unwrap()[0].connector_name, "HDMI-9");
 }
 
@@ -200,7 +200,7 @@ fn a_report_read_by_another_reader_first_is_said_all_the_same() {
     // A change, read by one reader before anything else: said all the same (#849
     // review: a second reader consumed it, and the layout kept the old one).
     *session.xrandr_output.lock().unwrap() = "HDMI-9".to_owned();
-    let fresh = reader.fresh(Duration::from_secs(1)).unwrap();
+    let fresh = reader.fresh(Duration::from_secs(1)).unwrap().1;
     assert_eq!(fresh.1.unwrap()[0].connector_name, "HDMI-9");
     said(&changes);
     // The same report again: nothing to say.
@@ -215,7 +215,7 @@ fn a_kscreen_that_answers_is_asked_at_every_probe() {
     let (reader, changes) = reader(&session);
     for _ in 0..3 {
         assert_eq!(
-            reader.fresh(Duration::from_secs(1)).unwrap().0,
+            reader.fresh(Duration::from_secs(1)).unwrap().1 .0,
             Some(Backend::KScreen)
         );
     }

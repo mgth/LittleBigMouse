@@ -302,7 +302,7 @@ fn run(options: Options) -> ExitCode {
         #[cfg(target_os = "linux")]
         {
             let changed = inputs.clone();
-            lbm_display::linux::on_report_changed(move || {
+            lbm_display::linux::on_report_changed(move |_| {
                 let _ = changed.send(lbm_agent::reconcile::Input::DisplayChanged);
             });
         }

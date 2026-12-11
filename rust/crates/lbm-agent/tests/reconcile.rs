@@ -1081,3 +1081,25 @@ fn no_preview_while_the_display_is_off_or_of_a_foreign_layout() {
     assert!(foreign.commands.is_empty());
     assert!(!foreign.reconciler.previewing());
 }
+
+/// Stopped before the displays were read — no layout yet to record it in: the first
+/// layout made records it, and its profile, enabled as it was saved, does not start
+/// again what the user stopped (#849 review: the Stop went to the fallback output's
+/// profile, and the real one started the hook).
+#[test]
+fn a_stop_before_the_first_layout_is_recorded_in_it() {
+    let mut h = Harness::new(fast(), None);
+    h.send(Input::UserStop);
+    assert!(h.enabled_writes.is_empty(), "no profile to write it to yet");
+
+    // The first report: a display change, which makes the layout of a profile saved
+    // enabled.
+    h.world.layout = Some(layout(true));
+    h.set_signature("first-report");
+    h.send(Input::DisplayChanged);
+    h.settle();
+
+    assert_eq!(h.world.rebuilds, 1);
+    assert_eq!(h.enabled_writes, vec![false]);
+    assert_eq!(h.starts(), 0, "{:?}", h.commands);
+}

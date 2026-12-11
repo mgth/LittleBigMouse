@@ -335,14 +335,29 @@ On a remote (`lbm-hook/src/remote`):
     the tools run on a thread of their own, never the reader's: the agent's reads take
     the last report there is at once, the window's waits for a fresh one off its event
     loop, as long as the tools' deadlines. Every report that differs from the one
-    before is said to both, whoever read it first, and they read the displays again
-    (`lbm_display::linux::on_report_changed`): the agent compares a later report with
-    the one its layout was made of, never a second read after the rebuild. What acts on
-    the outputs — `ApplyTopology`, decided on a fresh report read off the event loop and
-    refused when none comes in time or it differs from the one the layout was made of;
-    the outputs' list and `ChangeOutput`, run off the event loop; the KWin gaps, put back
-    from positions KScreen gives then, the journal kept while it gives none, and left to
-    an engine started again meanwhile — never acts on the last report. A
+    before is said to both, whoever read it first, with its number, and they read the
+    displays again (`lbm_display::linux::on_report_changed`): the agent compares a later
+    report with the one its layout was made of, never a second read after the rebuild;
+    the window judges a change said while its read is under way once the read is in, by
+    the report it was made of — a reload it asked for is not read twice — and takes a
+    read only when its outputs are those the agent's layout was made of
+    (`OutputsSignature` in the state; read again otherwise). The signature includes each
+    output's rotation and refresh rate, and on Windows each monitor's profile identity
+    (`source_id`); one Windows read gives the layout, its signature and what a master is
+    told. Before its first report the agent makes no layout, publishes nothing to a
+    master, and records a Stop in the first layout made. What acts on the outputs —
+    `ApplyTopology`, decided on a fresh report read off the event loop and refused when
+    none comes in time, when its revision is not the current one, or when the backend,
+    the outputs or the panel each shows differ from those the layout was made of, the
+    edit adopted only once it passed; on Windows checked by the driver off the event
+    loop, then saved, then carried out; the outputs' list and `ChangeOutput`, run off the
+    event loop through the backend answering then; the KWin gaps, opened at Start and put
+    back at Stop off the event loop from positions KScreen gives then (none, none
+    opened; the journal kept while it gives none, and left to an engine started again
+    meanwhile), never consumed by an Apply through another backend — never acts on the
+    last report. One display change at a time: a monitor action, a topology change, the
+    gaps and the engine's Start hold the displays from their checks to their last write,
+    and a change asked meanwhile is refused (`another display change is under way`). A
     `kscreen-doctor` that did not answer is asked again on its own thread, xrandr
     reporting meanwhile, and a report is KScreen's once it answers). Its
     remote monitors are still placed side
@@ -450,8 +465,11 @@ On a remote (`lbm-hook/src/remote`):
     `ExcludedFile`): sent to, or restored for, that configuration only, checked before
     each write, once the agent connected has said both where it reads — a read made
     before keeps the draft for later; an agent that does not say both is written
-    nothing (not an excluded list read from the default file); a draft that does not
-    say it, from an older window, is not restored.
+    nothing (not an excluded list read from the default file), the window then showing
+    why and reading the settings back; a draft that does not say it, from an older
+    window, is not restored. Nor is a layout document — `SaveLayout`, `ApplyTopology`,
+    `Preview` — sent to an agent that does not say both, or says another configuration
+    than the one the layout was read from.
 - **One profile file across a KVM switch**: a stored `ActiveSource` naming a source
   the layout does not hold now is ignored (the merge's choice stands), and a save keeps
   the stored sources of a monitor that the layout does not hold now when they remember

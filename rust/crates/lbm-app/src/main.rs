@@ -48,6 +48,22 @@ struct Screen {
     details: Vec<(&'static str, String)>,
 }
 
+/// Which report of this machine's outputs a read of the displays was made of: its number
+/// (`lbm_display::linux::report_numbered`, 0 when there is none, and on Windows) and its
+/// outputs' signature (`lbm_display::linux::backend_signature`, `None` on Windows and
+/// when no backend answered).
+#[derive(Clone, Debug, Default)]
+struct Read {
+    number: u64,
+    outputs: Option<String>,
+}
+
+/// Why a layout or a setting is not sent to the agent running ([`App::refused_by_old_agent`],
+/// [`App::send_pending_options`]).
+const AGENT_STORE_UNSAID: &str = "The LittleBigMouse agent running does not say where it keeps \
+     its settings, or keeps them elsewhere than this window read them: nothing was sent. Quit \
+     it from its tray icon and start LittleBigMouse again.";
+
 /// Background results. Screens arrive before the wallpaper decoding completes.
 enum Found {
     /// A report of this machine's outputs differs from the one before it
@@ -56,8 +72,12 @@ enum Found {
     /// a report coming later than it would otherwise leave as it was (#849 review: the
     /// window kept xrandr's 1920 logical pixels while KScreen reported 1280). Linux
     /// only: Windows reads its device tree at each read.
+    ///
+    /// With the report's number: a read that took it, or a later one, already has the
+    /// change — the reload the user asked for included, which is not read twice for the
+    /// report it asked for (#849 review).
     #[cfg_attr(windows, allow(dead_code))]
-    ReportChanged,
+    ReportChanged(u64),
     /// The detected layout; the window derives its frames in the current view mode.
     Displays {
         generation: u64,
@@ -69,6 +89,8 @@ enum Found {
         excluded: Option<Vec<String>>,
         /// The agent configuration it was read from ([`lbm_app::refresh::store_key`]).
         store: String,
+        /// Which report of this machine's outputs it was made of ([`Read`]).
+        read: Read,
     },
     /// Something the agent said.
     Session(lbm_app::session::Event),
@@ -135,6 +157,11 @@ struct App {
     read_from: Option<String>,
     refresh: lbm_app::refresh::Refresh,
     detecting: Option<u64>,
+    /// The number of the report the layout shown was read from, and of the latest
+    /// report said to differ ([`Found::ReportChanged`]): a change newer than the read
+    /// reads the displays again, once that read is in.
+    report_read: u64,
+    report_newer: u64,
     retry_display_at: std::time::Instant,
     display_error: Option<String>,
     /// Everything the agent has said, and the requests still out.
@@ -321,8 +348,15 @@ fn detect(
     remotes: &[lbm_app::machines::Remote],
     panels: Option<lbm_layout::model::PanelMemory>,
     config_dir: &std::path::Path,
-) -> Option<(Box<Layout>, DisplayReports, lbm_app::properties::Detected)> {
+) -> Option<(
+    Box<Layout>,
+    DisplayReports,
+    lbm_app::properties::Detected,
+    Read,
+)> {
     let mut layout = Layout::new(LayoutOptions::default());
+    #[cfg(windows)]
+    let read = Read::default();
     // What the agent's merge reads too: the ids its shared panels had, the panels whose
     // inputs are kept apart. As the agent says it; read only, like the profile, from an
     // agent that does not say.
@@ -388,7 +422,7 @@ fn detect(
     };
 
     #[cfg(not(windows))]
-    let built = {
+    let (built, read) = {
         // The backend that answers now and its report, as the agent reads them
         // (`lbm_display::linux::report_fresh`): `None` when no backend answers or the
         // one that does fails, when this machine's screens are unknown and the fallback
@@ -396,9 +430,15 @@ fn detect(
         // window's thread, and waits for a fresh report as long as the tools' deadlines;
         // the last one there is past that. A later report that differs reads them again
         // (`Found::ReportChanged`).
-        let (backend, reported) =
-            lbm_display::linux::report_fresh(std::time::Duration::from_secs(12))
-                .unwrap_or_else(lbm_display::linux::report_now);
+        let (number, (backend, reported)) =
+            lbm_display::linux::report_fresh_numbered(std::time::Duration::from_secs(12))
+                .unwrap_or_else(lbm_display::linux::report_numbered);
+        let read = Read {
+            number,
+            outputs: reported
+                .as_deref()
+                .map(|outputs| lbm_display::linux::backend_signature(backend, outputs)),
+        };
         let outputs = reported.clone().unwrap_or_default();
         for output in &outputs {
             let mut report = lbm_display::linux::display_json(output);
@@ -408,7 +448,10 @@ fn detect(
                 lbm_app::properties::report(&report),
             );
         }
-        Some(build_linux(&mut layout, reported, remotes, config_dir))
+        (
+            Some(build_linux(&mut layout, reported, remotes, config_dir)),
+            read,
+        )
     };
     #[cfg(not(windows))]
     let (built, detected) = (built.is_some(), built);
@@ -425,7 +468,7 @@ fn detect(
         }
     };
     let detected = detected.with_loaded(&layout);
-    Some((Box::new(layout), reports, detected))
+    Some((Box::new(layout), reports, detected, read))
 }
 
 /// This machine's outputs as a backend reported them (`None` when none answered or the
@@ -607,10 +650,10 @@ impl App {
         #[cfg(not(windows))]
         {
             let changed = std::sync::Mutex::new(app.found.clone());
-            lbm_display::linux::on_report_changed(move || {
+            lbm_display::linux::on_report_changed(move |number| {
                 let sent = changed
                     .lock()
-                    .map(|found| found.send(Found::ReportChanged).is_ok())
+                    .map(|found| found.send(Found::ReportChanged(number)).is_ok())
                     .unwrap_or(false);
                 if sent {
                     ctx.request_repaint();
@@ -659,6 +702,8 @@ impl App {
             _session: session,
             refresh,
             detecting: None,
+            report_read: 0,
+            report_newer: 0,
             retry_display_at: std::time::Instant::now(),
             display_error: None,
             layout: None,
@@ -792,6 +837,8 @@ impl App {
                     eprintln!(
                         "[lbm-app] settings changed for another agent configuration were not sent"
                     );
+                    self.agent.refused = Some(AGENT_STORE_UNSAID.to_owned());
+                    self.refresh.invalidate();
                 }
                 self.send_pending_options();
                 // The `Peers` event is a change; what there is now has to be asked.
@@ -927,7 +974,8 @@ impl App {
         let excluded_file = self.excluded_file();
         let store = self.store();
         std::thread::spawn(move || {
-            let Some((layout, reports, detected)) = detect(&remotes, panels, &config_dir) else {
+            let Some((layout, reports, detected, read)) = detect(&remotes, panels, &config_dir)
+            else {
                 let _ = found.send(Found::DetectionFailed { generation });
                 waker.request_repaint();
                 return;
@@ -940,6 +988,7 @@ impl App {
                     detected,
                     excluded: lbm_app::settings::read_excluded(excluded_file),
                     store,
+                    read,
                 })
                 .is_err()
             {
@@ -1149,11 +1198,46 @@ impl App {
         self.previewed = Some((document, std::time::Instant::now()));
     }
 
-    /// Whether the layout's document must not go to the connected agent: one that
-    /// predates `IntrinsicSize` would transpose a size crossing the detected shape, and
-    /// save or run that, whatever edit sent it. Says why, and keeps the reason up.
+    /// A report of this machine's outputs differs from the one before it: the displays
+    /// are read again, unless the layout shown was read from it or a later one. A read
+    /// under way is judged once it is in ([`Self::took_report`]): it may have it — the
+    /// reload the user just asked for included (#849 review).
+    fn report_changed(&mut self, number: u64) {
+        self.report_newer = self.report_newer.max(number);
+        if self.detecting.is_none() && number > self.report_read {
+            self.refresh.invalidate();
+        }
+    }
+
+    /// The layout shown is now read from report `number`: a change said since that is
+    /// newer than it reads the displays again.
+    fn took_report(&mut self, number: u64) {
+        self.report_read = number;
+        if self.report_newer > number {
+            self.refresh.invalidate();
+        }
+    }
+
+    /// Whether the layout's document must not go to the connected agent. Not to one
+    /// that does not say where it keeps its profiles, or keeps them elsewhere than where
+    /// this window read the layout: the document is made of that profile, and saved or
+    /// applied over another it would overwrite its calibration (#849 review: an agent of
+    /// protocol 3 on another folder was sent the default profile's). Nor to one that
+    /// predates `IntrinsicSize`, which would transpose a size crossing the detected
+    /// shape, and save or run that, whatever edit sent it. Says why, and keeps the
+    /// reason up.
     fn refused_by_old_agent(&mut self) -> bool {
-        if self.requests.is_none() || self.agent_keeps_intrinsic_size {
+        if self.requests.is_none() {
+            return false;
+        }
+        let read_from = self.read_from.clone();
+        if self.layout.is_some()
+            && (self.agent_store().is_none() || self.agent_store() != read_from)
+        {
+            self.property_error = Some(AGENT_STORE_UNSAID.into());
+            return true;
+        }
+        if self.agent_keeps_intrinsic_size {
             return false;
         }
         let Some(layout) = self.layout.as_deref() else {
@@ -1613,6 +1697,10 @@ impl App {
                 "[lbm-app] settings changed over another agent configuration than the \
                  agent's, or one it does not say, were not sent"
             );
+            // Not left showing as if saved: the settings are read again from where they
+            // are, and why they were not saved is said (#849 review).
+            self.agent.refused = Some(AGENT_STORE_UNSAID.to_owned());
+            self.refresh.invalidate();
         }
         if let Some((method, extra)) = self.pending_options.request() {
             let id = self.send(method, extra);
@@ -3428,18 +3516,27 @@ impl eframe::App for App {
                         detected,
                         excluded,
                         store,
+                        read,
                     } => {
                         if self.detecting == Some(generation) {
                             self.detecting = None;
                         }
                         self.split_here = layout.id.contains("~apart").then_some(generation);
-                        if !self.refresh.complete(generation, &layout.id) {
+                        // The agent's layout, made of the same outputs: a report the
+                        // agent has not taken, or no longer has, is read again (#849
+                        // review: XRandR kept here, KScreen there).
+                        if !self.refresh.complete_with(
+                            generation,
+                            &layout.id,
+                            read.outputs.as_deref(),
+                        ) {
                             self.retry_display_at =
                                 std::time::Instant::now() + std::time::Duration::from_millis(500);
                             self.display_error =
                                 Some("Waiting for the displays to match the agent".into());
                             continue;
                         }
+                        self.took_report(read.number);
                         self.pending_options.apply(&mut layout.options);
                         let excluded = self.pending_options.excluded().or(excluded);
                         self.saved = Some(lbm_app::saved::Reference::of(&layout));
@@ -3469,7 +3566,7 @@ impl eframe::App for App {
                     Found::Session(event) => self.session_event(event),
                     // The same path a hotplug takes: an unsaved edit is kept until the
                     // user chooses to reload.
-                    Found::ReportChanged => self.refresh.invalidate(),
+                    Found::ReportChanged(number) => self.report_changed(number),
                     Found::DetectionFailed { generation } => {
                         if self.detecting == Some(generation) {
                             self.detecting = None;
@@ -4144,6 +4241,48 @@ fn app_icon() -> std::sync::Arc<egui::IconData> {
 mod lifecycle_tests {
     use super::*;
 
+    /// The reload the user asked for takes the report it asked for: a change said while
+    /// its read is under way is judged once the read is in, by the report it was made
+    /// of — a newer change still reads again (#849 review: Discard and reload needed a
+    /// second click).
+    #[test]
+    fn a_reload_takes_the_report_it_asked_for() {
+        let mut app = App::with_config(egui::Context::default(), None);
+        app.took_report(3);
+        let read = app.refresh.begin(false).unwrap();
+        assert!(app.refresh.complete(read, "A"));
+
+        // The reload under way when the report it reads is said to differ.
+        app.detecting = Some(app.refresh.begin(false).unwrap_or_default());
+        app.report_changed(4);
+        assert!(!app.refresh.pending(), "judged once the read is in");
+        app.detecting = None;
+        app.took_report(4);
+        assert!(!app.refresh.pending(), "the read has it");
+
+        // A newer one than the read took.
+        app.detecting = Some(0);
+        app.report_changed(6);
+        app.detecting = None;
+        app.took_report(5);
+        assert!(app.refresh.pending(), "read again for the newer one");
+
+        // Idle: a report older than the one shown changes nothing.
+        let read = app.refresh.begin(false).unwrap();
+        assert!(app.refresh.complete(read, "A"));
+        app.took_report(6);
+        app.report_changed(6);
+        assert!(!app.refresh.pending());
+        app.report_changed(7);
+        assert!(app.refresh.pending());
+    }
+
+    /// The agent connected says where it reads, and it is where the layout was read.
+    fn says_its_store(app: &mut App) {
+        app.agent.config_dir = Some(app.config_dir());
+        app.agent.excluded_file = Some(app.excluded_file());
+        app.read_from = Some(app.store());
+    }
     #[test]
     fn replacement_restores_layout_edits_without_saving_them_or_overwriting_preferences() {
         let mut app = App::with_config(egui::Context::default(), None);
@@ -4311,6 +4450,7 @@ mod lifecycle_tests {
         app.layout = Some(Box::new(layout));
         let (requests, incoming) = tokio::sync::mpsc::unbounded_channel();
         app.requests = Some(requests);
+        says_its_store(&mut app);
         app.refresh = Default::default();
         assert_eq!(app.placement_blocked(), None);
         app.place_from_system();
@@ -4489,6 +4629,7 @@ mod lifecycle_tests {
         app.refresh.complete(generation, &id);
         let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
         app.requests = Some(requests);
+        says_its_store(&mut app);
         app.state.live = true;
         app.section_edit(action);
         assert!(app.dirty());
@@ -4769,11 +4910,13 @@ mod lifecycle_tests {
         app.detected = lbm_app::properties::Detected::of(&layout).with_loaded(&layout);
         app.saved = Some(lbm_app::saved::Reference::of(&layout));
         app.layout = Some(Box::new(layout));
+        app.read_from = Some(app.store());
         let (requests, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         app.session_event(Event::Connected {
             requests,
             snapshot: json!({"LayoutId":"A", "LayoutRevision":1,
-                "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true}),
+                "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true,
+                "ConfigDir": app.config_dir(), "ExcludedFile": app.excluded_file()}),
             capabilities: Vec::new(),
         });
         while receiver.try_recv().is_ok() {}
@@ -4836,11 +4979,13 @@ mod lifecycle_tests {
             });
             app.saved = Some(lbm_app::saved::Reference::of(&layout));
             app.layout = Some(Box::new(layout));
+            app.read_from = Some(app.store());
             let (requests, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             app.session_event(Event::Connected {
                 requests,
                 snapshot: json!({"LayoutId":"A", "LayoutRevision":1,
-                    "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true}),
+                    "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true,
+                    "ConfigDir": app.config_dir(), "ExcludedFile": app.excluded_file()}),
                 capabilities: capabilities.clone(),
             });
             while receiver.try_recv().is_ok() {}
@@ -5021,6 +5166,9 @@ mod lifecycle_tests {
                 capabilities: Vec::new(),
             });
             while receiver.try_recv().is_ok() {}
+            // The connection's read, done.
+            let read = app.refresh.begin(false).unwrap();
+            assert!(app.refresh.complete(read, "A"));
 
             app.excluded = Some(vec![r"\steamapps\".to_owned()]);
             let before = app.layout.as_ref().unwrap().options.clone();
@@ -5039,6 +5187,25 @@ mod lifecycle_tests {
                 app.pending_options.is_empty() || sent == 1,
                 "nothing kept to replay"
             );
+            // Not left showing as saved: said, and the settings read again (#849
+            // review: the checkbox kept the new value, the refusal on stderr only).
+            assert_eq!(
+                app.agent.refused.as_deref() == Some(AGENT_STORE_UNSAID),
+                sent == 0,
+                "agent: {agent}"
+            );
+            assert_eq!(app.refresh.pending(), sent == 0, "agent: {agent}");
+
+            // Nor any document made of this window's profile (#849 review: Save, Apply
+            // and Preview carried it to an agent on another folder).
+            app.read_from = Some(app.store());
+            app.ask(lbm_ui::Press::Save);
+            app.dry_run_topology();
+            let mut documents = 0;
+            while let Ok((_, method, _)) = receiver.try_recv() {
+                documents += usize::from(matches!(method, "SaveLayout" | "ApplyTopology"));
+            }
+            assert_eq!(documents, 2 * sent, "agent: {agent}");
         }
     }
 

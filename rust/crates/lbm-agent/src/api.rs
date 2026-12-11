@@ -482,6 +482,12 @@ pub struct Snapshot {
     /// desktop from a revision counter restarting on different display geometry.
     #[serde(default)]
     pub display_signature: String,
+    /// The outputs the layout was made of, as this machine's display report says them
+    /// (`lbm_display::linux::backend_signature`): what a window's own read is checked
+    /// against before it takes it for the agent's (#849 review: a window kept XRandR's
+    /// report once KScreen was back, the agent KScreen's). Additive; Linux only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_signature: Option<String>,
     /// Whether the user wants the engine on this layout.
     pub enabled: Option<bool>,
     /// Nothing edited since the layout was last saved.

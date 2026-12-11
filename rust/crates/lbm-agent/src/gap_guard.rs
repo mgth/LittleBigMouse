@@ -19,7 +19,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use indexmap::IndexMap;
 use lbm_layout::geo::dotnet;
@@ -318,26 +317,30 @@ fn save(path: &Path, entries: &[GapEntry]) -> std::io::Result<()> {
 
 /// C# `LinuxDisplayController.Run("kscreen-doctor", ...)`: whether it exited cleanly.
 pub fn run_kscreen_doctor(args: &[String]) -> bool {
-    match Command::new("kscreen-doctor")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => true,
-        Ok(output) => {
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    // With a deadline: a compositor that does not answer must not hold the gaps' lock
+    // for ever (#849 review).
+    match lbm_display::linux::probe::run_with_stderr("kscreen-doctor", &borrowed, KSCREEN_DOCTOR) {
+        Some(said) if !said.to_lowercase().contains("failed") => true,
+        Some(said) => {
             eprintln!(
-                "[lbm-agent] kscreen-doctor {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr)
+                "[lbm-agent] kscreen-doctor {} failed: {said}",
+                args.join(" ")
             );
             false
         }
-        Err(error) => {
-            eprintln!("[lbm-agent] kscreen-doctor {}: {error}", args.join(" "));
+        None => {
+            eprintln!(
+                "[lbm-agent] kscreen-doctor {} failed or did not answer",
+                args.join(" ")
+            );
             false
         }
     }
 }
+
+/// How long `kscreen-doctor` is given to move the outputs.
+const KSCREEN_DOCTOR: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// C# `IsWaylandKde`: gaps only matter for the portal backend, under Wayland Plasma.
 fn is_wayland_kde() -> bool {

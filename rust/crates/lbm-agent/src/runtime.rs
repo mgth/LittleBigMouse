@@ -140,8 +140,24 @@ pub struct Agent<W> {
     wallpaper_watch: Option<crate::wallpaper_watch::Watching>,
     /// Topology changes back from their fresh read of the outputs, off the event loop
     /// ([`AgentWorld::fresh_probe`]), to be handled with it.
-    freshened: UnboundedSender<(Call, Option<lbm_display::linux::Report>)>,
-    freshened_rx: Option<UnboundedReceiver<(Call, Option<lbm_display::linux::Report>)>>,
+    freshened: UnboundedSender<(Call, Option<lbm_display::linux::Report>, Reserved)>,
+    freshened_rx: Option<UnboundedReceiver<(Call, Option<lbm_display::linux::Report>, Reserved)>>,
+    /// Held by whatever changes the displays — a monitor action, a topology change, the
+    /// gaps opened or closed, the engine's start — from its checks to its last write:
+    /// one at a time, so that two cannot pass the same checks and both act (#849
+    /// review: two Detach left no output on).
+    display_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// A Start once the displays are free and its prologue done, with its generation
+    /// ([`Self::start_generation`]) and the display change kept off until it is sent.
+    started: UnboundedSender<(u64, Reserved)>,
+    started_rx: Option<UnboundedReceiver<(u64, Reserved)>>,
+    /// Counts the Starts and Stops: a Start that comes back from waiting after a later
+    /// Start or Stop is not sent.
+    start_generation: u64,
+    /// Topology changes checked off the event loop, back to be saved and adopted
+    /// ([`crate::world::Applied::SaveThen`]).
+    commits: UnboundedSender<Commit>,
+    commits_rx: Option<UnboundedReceiver<Commit>>,
     /// The property panel's monitor control, when this agent offers it
     /// (`with_monitor_control`); the lock is also the one DDC/CI bus of this machine, so
     /// the input switching holds it too, with or without a panel to serve.
@@ -246,6 +262,8 @@ impl<W: AgentWorld> Agent<W> {
         let (vcp_events, vcp_events_rx) = tokio::sync::mpsc::unbounded_channel();
         let (wallpaper_changes, wallpaper_changes_rx) = crate::wallpaper_watch::channel();
         let (freshened, freshened_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (commits, commits_rx) = tokio::sync::mpsc::unbounded_channel();
         Agent {
             reconciler: Reconciler::new(timings),
             world,
@@ -277,6 +295,12 @@ impl<W: AgentWorld> Agent<W> {
             wallpaper_watch: None,
             freshened,
             freshened_rx: Some(freshened_rx),
+            display_lock: Default::default(),
+            started,
+            started_rx: Some(started_rx),
+            start_generation: 0,
+            commits,
+            commits_rx: Some(commits_rx),
             vcp: Default::default(),
             remote: None,
             peers: None,
@@ -437,6 +461,7 @@ impl<W: AgentWorld> Agent<W> {
             layout_id: self.world.layout_id(),
             layout_revision: self.reconciler.rebuild_count(),
             display_signature: self.reconciler.last_built_signature().to_owned(),
+            outputs_signature: self.world.outputs_signature(),
             enabled: layout.map(|l| l.enabled),
             saved: layout.map(|l| l.saved),
             load_at_startup: self.world.app_options().map(|(startup, _)| startup),
@@ -553,34 +578,55 @@ impl<W: AgentWorld> Agent<W> {
 
     /// One frontend request, or one frontend leaving.
     fn call(&mut self, call: Call) {
-        self.serve(call, false);
+        self.serve(call, None);
     }
 
-    /// A topology change back with the outputs as a fresh read gave them.
-    fn freshened(&mut self, call: Call, report: Option<lbm_display::linux::Report>) {
+    /// A topology change back with the outputs as a fresh read gave them, the displays
+    /// still reserved for it.
+    fn freshened(
+        &mut self,
+        call: Call,
+        report: Option<lbm_display::linux::Report>,
+        reserved: Reserved,
+    ) {
         self.world.fresh_report(report);
-        self.serve(call, true);
+        self.serve(call, Some(reserved));
+    }
+
+    /// The displays for one change, if no other is under way ([`Self::display_lock`]).
+    fn reserve_display(&self) -> Option<Reserved> {
+        self.display_lock.clone().try_lock_owned().ok()
     }
 
     /// `call`, `fresh` once a topology change has the outputs as they are now. One that
     /// has not is sent off to read them first, off the event loop, and comes back
     /// ([`Self::freshened`]): deciding it on the last report there is could place
     /// outputs gone since (#849 review).
-    fn serve(&mut self, call: Call, fresh: bool) {
-        if !fresh {
+    ///
+    /// The displays are reserved for it before anything is checked, and stay so through
+    /// the read, the checks and the writes ([`Self::display_lock`]); a change asked
+    /// meanwhile is refused, every other request still served.
+    fn serve(&mut self, call: Call, mut reserved: Option<Reserved>) {
+        if reserved.is_none() {
             if let Call::Asked {
+                id,
                 request: Request::ApplyTopology { .. },
-                ..
+                client,
             } = &call
             {
+                let Some(reservation) = self.reserve_display() else {
+                    client.send(api::answer(*id, Err(DISPLAYS_BUSY.to_owned())));
+                    return;
+                };
                 if let Some(probe) = self.world.fresh_probe() {
                     let back = self.freshened.clone();
                     tokio::spawn(async move {
                         let report = tokio::task::spawn_blocking(probe).await.ok().flatten();
-                        let _ = back.send((call, report));
+                        let _ = back.send((call, report, reservation));
                     });
                     return;
                 }
+                reserved = Some(reservation);
             }
         }
         let (id, request, client) = match call {
@@ -809,7 +855,10 @@ impl<W: AgentWorld> Agent<W> {
                 change,
             } => {
                 let state = self.snapshot();
-                if state.layout_id.as_deref() != Some(&layout_id)
+                let reservation = self.reserve_display();
+                if reservation.is_none() {
+                    Err(DISPLAYS_BUSY.into())
+                } else if state.layout_id.as_deref() != Some(&layout_id)
                     || state.layout_revision != layout_revision
                 {
                     Err("the displays changed; reload the layout before changing an output".into())
@@ -830,6 +879,7 @@ impl<W: AgentWorld> Agent<W> {
                         Ok(job) => {
                             let inputs = self.inputs.clone();
                             tokio::spawn(async move {
+                                let _reserved = reservation;
                                 let result = run_job(job).await;
                                 // Even a failed tool may have partially changed the desktop.
                                 let _ = inputs.send(Input::DisplayChanged);
@@ -892,7 +942,14 @@ impl<W: AgentWorld> Agent<W> {
                 use lbm_display::linux::topology::How;
                 let how = if dry_run { How::DryRun } else { How::ForReal };
                 let state = self.snapshot();
-                if self.world.topology_requires_stopped_engine()
+                let reservation = reserved.take();
+                if reservation.is_none() {
+                    Err(DISPLAYS_BUSY.into())
+                } else if layout_revision.is_some_and(|r| r != state.layout_revision) {
+                    // Asked of a layout made again since: its outputs may have moved
+                    // (#849 review).
+                    Err("the displays changed; reload the layout before applying".into())
+                } else if self.world.topology_requires_stopped_engine()
                     && (state.layout_id.as_deref() != Some(&layout_id)
                         || layout_revision != Some(state.layout_revision))
                 {
@@ -922,22 +979,29 @@ impl<W: AgentWorld> Agent<W> {
                         Ok(job) => job,
                         Err(error) => Box::new(move || Err(error)) as crate::world::Job<_>,
                     };
+                    let commits = self.commits.clone();
                     tokio::spawn(async move {
-                        let result = run_job(job).await.map(|commands| {
-                            for line in &commands {
-                                eprintln!(
-                                    "[lbm-agent] {} {line}",
-                                    if dry_run { "would run:" } else { "ran:" }
-                                );
+                        let reserved = reservation;
+                        match run_job(job).await {
+                            Ok(crate::world::Applied::SaveThen { layout, apply }) => {
+                                // Saved and adopted on the loop, then carried out.
+                                let _ = commits.send(Commit {
+                                    layout,
+                                    apply,
+                                    reserved,
+                                    id,
+                                    client,
+                                    changed,
+                                });
                             }
-                            // Self-describing: the answer says which it was, so a frontend
-                            // does not have to remember what it asked for to label it.
-                            serde_json::json!({ "Commands": commands, "DryRun": dry_run })
-                        });
-                        if let Some(inputs) = changed {
-                            let _ = inputs.send(Input::DisplayChanged);
+                            done => {
+                                let result = done.map(|applied| match applied {
+                                    crate::world::Applied::Done(commands) => commands,
+                                    crate::world::Applied::SaveThen { .. } => Vec::new(),
+                                });
+                                topology_answered(id, &client, result, dry_run, changed);
+                            }
                         }
-                        client.send(api::answer(id, result));
                     });
                     return;
                 }
@@ -1201,6 +1265,11 @@ impl<W: AgentWorld> Agent<W> {
     /// so that an agent with the mode off pays nothing for it.
     fn tell_peers_the_displays(&mut self) {
         if !self.peers.as_ref().is_some_and(|p| p.enabled()) {
+            return;
+        }
+        // Nothing published before the first report: none would say "no screen" to a
+        // master (#849 review).
+        if !self.world.displays_read() {
             return;
         }
         let mut displays = self.world.peer_displays();
@@ -1945,7 +2014,9 @@ impl<W: AgentWorld> Agent<W> {
         // Off the event loop, on the positions as they are then (#849 review).
         if let Some(job) = self.world.recover_stale() {
             let inputs = self.inputs.clone();
+            let lock = self.display_lock.clone();
             tokio::spawn(async move {
+                let _reserved = lock.lock_owned().await;
                 if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
                     eprintln!("[lbm-agent] restored the outputs a previous run left gapped");
                     let _ = inputs.send(Input::DisplayChanged);
@@ -1962,6 +2033,8 @@ impl<W: AgentWorld> Agent<W> {
         let mut sharing_ended = self.sharing_exits.as_mut().and_then(|e| e.take_events());
         let mut service_offers = self.service_offers.take();
         let mut freshened = self.freshened_rx.take();
+        let mut started = self.started_rx.take();
+        let mut commits = self.commits_rx.take();
         // The events of one wallpaper change, read once. No event, no deadline.
         let mut wallpaper_burst = crate::wallpaper_watch::Burst::default();
         loop {
@@ -1998,8 +2071,32 @@ impl<W: AgentWorld> Agent<W> {
                     }
                 } => {
                     match back {
-                        Some((call, report)) => self.freshened(call, report),
+                        Some((call, report, reserved)) => self.freshened(call, report, reserved),
                         None => freshened = None,
+                    }
+                    continue;
+                },
+                back = async {
+                    match &mut started {
+                        Some(back) => back.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match back {
+                        Some((generation, reserved)) => self.started(generation, reserved),
+                        None => started = None,
+                    }
+                    continue;
+                },
+                back = async {
+                    match &mut commits {
+                        Some(back) => back.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match back {
+                        Some(commit) => self.commit(commit),
+                        None => commits = None,
                     }
                     continue;
                 },
@@ -2320,45 +2417,117 @@ impl<W: AgentWorld> Agent<W> {
         Some(id)
     }
 
+    /// The current layout's zones to the hook: loaded, and run unless foreign (simulated:
+    /// loaded, never run). The zones of now, never those of the moment the Start was
+    /// decided.
+    fn load_and_run(&mut self) {
+        let Some((zones, foreign)) = self.world.zones() else {
+            return;
+        };
+        let Some(id) = self.loading(&zones) else {
+            return;
+        };
+        let load = Command::Load {
+            zones: zones.clone(),
+            desktop: self.world.desktop(),
+            id: Some(id),
+        };
+        if let Command::Load { desktop, .. } = &load {
+            self.desktop_told = *desktop;
+        }
+        let frame = if foreign {
+            protocol::frame(&[load])
+        } else {
+            protocol::frame(&[load, Command::Run])
+        };
+        eprintln!(
+            "[lbm-agent] -> {} ({} zones)",
+            if foreign { "Load" } else { "Load+Run" },
+            zones.matches("<Zone ").count()
+        );
+        self.hook.send(frame);
+        self.on_the_wire = Some(zones);
+    }
+
+    /// A Start back from waiting for the displays: sent unless a Start or a Stop came
+    /// since, the displays kept for it until it is.
+    fn started(&mut self, generation: u64, reserved: Reserved) {
+        if generation == self.start_generation {
+            self.load_and_run();
+        }
+        drop(reserved);
+    }
+
+    /// A topology change checked off the event loop: saved and adopted here, then
+    /// carried out off it.
+    fn commit(&mut self, commit: Commit) {
+        let Commit {
+            layout,
+            apply,
+            reserved,
+            id,
+            client,
+            changed,
+        } = commit;
+        if let Err(error) = self.world.commit_topology(layout) {
+            client.send(api::answer(id, Err(error)));
+            return;
+        }
+        tokio::spawn(async move {
+            let _reserved = reserved;
+            let result = run_job(apply).await;
+            topology_answered(id, &client, result, false, changed);
+        });
+    }
+
     fn apply(&mut self, effect: Effect) {
         match effect {
             Effect::Start => {
                 self.look_for_input_sharing("the engine starts");
-                // The zones of now: never those of the moment the Start was decided.
-                if let Some((zones, foreign)) = self.world.zones() {
-                    // The topology prologue — never for a foreign layout, which must not
-                    // move local outputs. When it moved them, these zones describe a
-                    // desktop that is going away: drop the send, the display change
-                    // rebuilds and starts again in the new geometry (C#: StartAsync).
-                    if !foreign && self.world.prepare_for_engine() {
-                        eprintln!("[lbm-agent] outputs moved for the engine: waiting for them");
-                        let _ = self.inputs.send(Input::DisplayChanged);
-                        return;
+                self.start_generation += 1;
+                let Some((_, foreign)) = self.world.zones() else {
+                    return;
+                };
+                // The topology prologue — never for a foreign layout, which must not move
+                // local outputs — off the event loop, and after any display change under
+                // way: a Start must not slip in between a monitor action's checks and its
+                // write (#849 review).
+                let prologue = if foreign {
+                    None
+                } else {
+                    self.world.engine_prologue()
+                };
+                match (prologue, self.reserve_display()) {
+                    (None, Some(_free)) => self.load_and_run(),
+                    (prologue, reserved) => {
+                        let lock = self.display_lock.clone();
+                        let started = self.started.clone();
+                        let inputs = self.inputs.clone();
+                        let generation = self.start_generation;
+                        tokio::spawn(async move {
+                            let reserved = match reserved {
+                                Some(reserved) => reserved,
+                                None => lock.lock_owned().await,
+                            };
+                            let moved = match prologue {
+                                Some(job) => {
+                                    tokio::task::spawn_blocking(job).await.unwrap_or(false)
+                                }
+                                None => false,
+                            };
+                            // When it moved outputs, the zones describe a desktop that
+                            // is going away: the display change rebuilds and starts
+                            // again in the new geometry (C#: StartAsync).
+                            if moved {
+                                eprintln!(
+                                    "[lbm-agent] outputs moved for the engine: waiting for them"
+                                );
+                                let _ = inputs.send(Input::DisplayChanged);
+                            } else {
+                                let _ = started.send((generation, reserved));
+                            }
+                        });
                     }
-                    let Some(id) = self.loading(&zones) else {
-                        return;
-                    };
-                    let load = Command::Load {
-                        zones: zones.clone(),
-                        desktop: self.world.desktop(),
-                        id: Some(id),
-                    };
-                    if let Command::Load { desktop, .. } = &load {
-                        self.desktop_told = *desktop;
-                    }
-                    // A foreign layout is simulated: loaded, never run.
-                    let frame = if foreign {
-                        protocol::frame(&[load])
-                    } else {
-                        protocol::frame(&[load, Command::Run])
-                    };
-                    eprintln!(
-                        "[lbm-agent] -> {} ({} zones)",
-                        if foreign { "Load" } else { "Load+Run" },
-                        zones.matches("<Zone ").count()
-                    );
-                    self.hook.send(frame);
-                    self.on_the_wire = Some(zones);
                 }
             }
             Effect::Preview => {
@@ -2392,6 +2561,8 @@ impl<W: AgentWorld> Agent<W> {
             }
             Effect::Stop => {
                 eprintln!("[lbm-agent] -> Stop");
+                // A Start still waiting is not sent after it.
+                self.start_generation += 1;
                 self.hook.send(protocol::frame(&[Command::Stop]));
                 // Nobody to deliver it to: end the hook this agent launched instead (C#:
                 // a lost IPC Stop falls back to stopping the process).
@@ -2406,7 +2577,9 @@ impl<W: AgentWorld> Agent<W> {
                 // Off the event loop, on the positions as they are then (#849 review).
                 if let Some(job) = self.world.restore_after_engine() {
                     let inputs = self.inputs.clone();
+                    let lock = self.display_lock.clone();
                     tokio::spawn(async move {
+                        let _reserved = lock.lock_owned().await;
                         if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
                             let _ = inputs.send(Input::DisplayChanged);
                         }
@@ -2471,6 +2644,49 @@ fn unavailable_now(said: Option<&str>, current: Option<&str>) -> Option<String> 
     current
         .is_none_or(|current| current == said)
         .then(|| said.to_owned())
+}
+
+/// The displays reserved for one change ([`Agent::display_lock`]).
+type Reserved = tokio::sync::OwnedMutexGuard<()>;
+
+/// Why a display change is refused while another is under way.
+const DISPLAYS_BUSY: &str = "another display change is under way; try again once it is done";
+
+/// A topology change checked off the event loop, to be saved and adopted on it before
+/// `apply` carries it out ([`crate::world::Applied::SaveThen`]).
+struct Commit {
+    layout: Box<lbm_layout::model::Layout>,
+    apply: crate::world::Job<Vec<String>>,
+    reserved: Option<Reserved>,
+    id: u64,
+    client: api::Client,
+    changed: Option<UnboundedSender<Input>>,
+}
+
+/// A topology change's answer: the commands, run or not, logged and sent; and the
+/// display change it may have made, said to the loop.
+fn topology_answered(
+    id: u64,
+    client: &api::Client,
+    result: Result<Vec<String>, String>,
+    dry_run: bool,
+    changed: Option<UnboundedSender<Input>>,
+) {
+    let result = result.map(|commands| {
+        for line in &commands {
+            eprintln!(
+                "[lbm-agent] {} {line}",
+                if dry_run { "would run:" } else { "ran:" }
+            );
+        }
+        // Self-describing: the answer says which it was, so a frontend does not have to
+        // remember what it asked for to label it.
+        serde_json::json!({ "Commands": commands, "DryRun": dry_run })
+    });
+    if let Some(inputs) = changed {
+        let _ = inputs.send(Input::DisplayChanged);
+    }
+    client.send(api::answer(id, result));
 }
 
 /// A [`crate::world::Job`] run off the event loop.

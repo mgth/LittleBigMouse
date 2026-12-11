@@ -134,6 +134,8 @@ pub struct TrayModel {
     notice: Option<Notice>,
     /// What a click on the notice last shown does.
     clicked: Option<update::Command>,
+    /// The major the notice being shown announces, acknowledged once it is shown.
+    showing: Option<u64>,
 }
 
 impl TrayModel {
@@ -156,6 +158,7 @@ impl TrayModel {
             updates: None,
             notice: None,
             clicked: None,
+            showing: None,
         }
     }
 
@@ -171,11 +174,22 @@ impl TrayModel {
         self.notice = Some(notice);
     }
 
-    /// The notice to show now, if any; a click on it will do what it says.
+    /// The notice to show now, if any; a click on it will do what it says. The
+    /// platform calls [`TrayModel::notice_shown`] once it is on screen.
     pub fn take_notice(&mut self) -> Option<Notice> {
         let notice = self.notice.take()?;
-        self.clicked = notice.click;
+        self.clicked = notice.click.clone();
+        self.showing = notice.announces;
         Some(notice)
+    }
+
+    /// The notice last taken is on screen: the major it announces is not announced
+    /// again. Not called for a notice the platform could not show, which leaves that
+    /// major to announce at a later check.
+    pub fn notice_shown(&mut self) {
+        if let (Some(major), Some(updates)) = (self.showing.take(), &self.updates) {
+            let _ = updates.send(update::Command::Announced(major));
+        }
     }
 
     /// The notice last shown was clicked.
@@ -419,6 +433,7 @@ mod tests {
             text: "Click to download and install it.".to_owned(),
             warning: false,
             click: Some(update::Command::Install),
+            announces: None,
         });
         let shown = tray.take_notice().expect("a notice to show");
         assert_eq!(shown.title, "Little Big Mouse 6.0.1 is available");
@@ -434,10 +449,59 @@ mod tests {
             text: "Version 6.0.1".to_owned(),
             warning: false,
             click: None,
+            announces: None,
         });
         let _ = tray.take_notice();
         tray.notice_clicked();
         assert!(commands.try_recv().is_err());
+
+        // An announcement: acknowledged when the platform says it is on screen, and
+        // only then; a click on it opens the page it carries.
+        let page = "https://github.com/mgth/LittleBigMouse/releases/tag/lbm-7.0.0";
+        tray.tell(Notice {
+            title: "Little Big Mouse 7.0.0 exists".to_owned(),
+            text: "A new major version.".to_owned(),
+            warning: false,
+            click: Some(update::Command::Open(page.to_owned())),
+            announces: Some(7),
+        });
+        let _ = tray.take_notice();
+        assert!(commands.try_recv().is_err(), "not shown yet");
+        tray.notice_shown();
+        tray.notice_shown();
+        assert_eq!(
+            commands.try_recv().ok(),
+            Some(update::Command::Announced(7))
+        );
+        assert!(commands.try_recv().is_err(), "acknowledged once");
+        tray.notice_clicked();
+        assert_eq!(
+            commands.try_recv().ok(),
+            Some(update::Command::Open(page.to_owned()))
+        );
+
+        // A notice taken and never shown says nothing.
+        tray.tell(Notice {
+            title: "Little Big Mouse 8.0.0 exists".to_owned(),
+            text: "A new major version.".to_owned(),
+            warning: false,
+            click: None,
+            announces: Some(8),
+        });
+        let _ = tray.take_notice();
+        tray.tell(Notice {
+            title: "Little Big Mouse is up to date".to_owned(),
+            text: "Version 7.0.0".to_owned(),
+            warning: false,
+            click: None,
+            announces: None,
+        });
+        let _ = tray.take_notice();
+        tray.notice_shown();
+        assert!(
+            commands.try_recv().is_err(),
+            "the 8.x notice was never shown"
+        );
     }
 
     #[test]

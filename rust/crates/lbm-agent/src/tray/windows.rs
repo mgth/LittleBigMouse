@@ -262,7 +262,9 @@ fn show_notice(window: HWND) {
         fill(&mut data.szInfoTitle, &notice.title);
         fill(&mut data.szInfo, &notice.text);
         // SAFETY: a filled NOTIFYICONDATAW of this window's icon.
-        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            model.notice_shown();
+        } else {
             eprintln!("[lbm-agent] {}: {} (not shown)", notice.title, notice.text);
         }
     });

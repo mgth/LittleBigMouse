@@ -1,6 +1,7 @@
-//! The update check's Windows chain, short of running anything: what GitHub lists, the
-//! release that would be offered with and without betas, its installer downloaded and
-//! its signature checked; and the signature verdict on any file given.
+//! The update check's Windows chain, short of running anything: what GitHub lists, what
+//! this build would be offered with and without betas (the update of its own major, and
+//! a later major it would only announce), the update's installer downloaded and its
+//! signature checked; and the signature verdict on any file given.
 //!
 //! ```text
 //! update_probe                 the list, the choice, the download, the verdict
@@ -26,7 +27,11 @@ fn main() {
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        println!("this build: {:?}", update::current());
+        let Some(current) = update::current() else {
+            println!("this build has no version to compare: no check");
+            return;
+        };
+        println!("this build: {current}");
         let platform = update::Windows::new().expect("an HTTP client");
         let releases = match update::releases(&platform).await {
             Ok(releases) => releases,
@@ -39,11 +44,15 @@ fn main() {
             "listed: {}",
             releases.as_array().map_or(0, |list| list.len())
         );
-        let stable = update::newest(&releases, false);
-        let beta = update::newest(&releases, true);
-        println!("newest stable: {stable:?}");
-        println!("newest with betas: {beta:?}");
-        let Some(release) = stable else { return };
+        // The production choice, not the newest of the list: a later major is never
+        // what would be downloaded and run.
+        let stable = update::choose(&releases, false, &current);
+        let beta = update::choose(&releases, true, &current);
+        println!("update: {:?}", stable.update);
+        println!("update with betas: {:?}", beta.update);
+        println!("announced, never installed: {:?}", stable.next_major);
+        println!("announced with betas: {:?}", beta.next_major);
+        let Some(release) = stable.update else { return };
         match platform.download(&release).await {
             Ok(path) => {
                 println!("downloaded: {}", path.display());

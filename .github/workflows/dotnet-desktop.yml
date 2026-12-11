@@ -6,8 +6,9 @@
 #   build everything (installer included, as a smoke test), upload a portable
 #   artifact. The Rust hook is also checked on Linux, where its evdev, portal and
 #   X11 backends live and which the Windows job never compiles.
-# - Tag v*: additionally publish the installer as an artifact and attach it to a
-#   draft GitHub release for manual review before publishing.
+# - Tag lbm-* (lbm-6.0.0; never v*, which is the 5.x line's: docs/release-naming.md):
+#   additionally publish the installer as an artifact and attach it to a draft GitHub
+#   release, named "LittleBigMouse 6.0.0", for manual review before publishing.
 #
 # Releases are Authenticode-signed by SignPath Foundation when the SignPath
 # variables are configured; see SIGNING.md. Until they are, the tag build keeps
@@ -102,36 +103,26 @@ jobs:
       with:
         dotnet-version: 10.0.x
 
+    # On every build, not only on tags: a rule that breaks is found before the day a
+    # release depends on it.
+    - name: Test the release tag rules
+      run: ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -SelfTest
+
+    # This workflow releases 6.x and later, under a tag and a name that no installed
+    # 4.x-5.6 reads as a version: those versions offer whatever they read, whatever its
+    # major, and 6.x must reach a 5.x user by choice only. The script refuses any other
+    # tag, and any tag the 6.x updater or the installer's name could not carry
+    # (docs/release-naming.md).
     - name: Derive version from tag
       id: ver
       run: |
         if ("${{ github.ref }}" -like "refs/tags/lbm-*") {
-          $tag = "${{ github.ref_name }}"
-          $v = $tag -replace '^lbm-',''
-          $name = "LittleBigMouse $v"
-          # This workflow releases 6.x and later, under a tag and a name that no
-          # installed 4.x-5.6 reads as a version. Those versions offer whatever they
-          # read, whatever its major: 6.x must reach a 5.x user by choice only
-          # (docs/release-naming.md). Checked with the parser they use, as they use it:
-          # the name as it is (up to 5.3.0), the name or the tag less a leading "v"
-          # (5.4.0 to 5.6.0).
-          $major = 0
-          if (-not [int]::TryParse(($v -split '[.+-]')[0], [ref]$major) -or $major -lt 6) {
-            throw "Tag '$tag' is not a 6.x or later release: see docs/release-naming.md"
-          }
-          foreach ($text in @($name, $tag)) {
-            $read = $null
-            if ([Version]::TryParse(($text.Trim() -replace '^[vV]',''), [ref]$read)) {
-              throw "'$text' reads as version $read to the installed 5.x: see docs/release-naming.md"
-            }
-          }
+          ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -Tag "${{ github.ref_name }}"
         } else {
-          $v = ""
-          $name = ""
+          "version=" >> $env:GITHUB_OUTPUT
+          "name=" >> $env:GITHUB_OUTPUT
+          Write-Host "Not a release tag: no version"
         }
-        "version=$v" >> $env:GITHUB_OUTPUT
-        "name=$name" >> $env:GITHUB_OUTPUT
-        Write-Host "Release version: '$v', named '$name'"
 
     # Before anything is built for shipping: a red suite should cost seconds, not
     # a full installer run.
@@ -330,10 +321,7 @@ jobs:
     - name: Derive version from tag
       id: ver
       run: |
-        # The build job has already refused a tag or a name the installed 5.x would read.
-        $v = "${{ github.ref_name }}" -replace '^lbm-',''
-        "version=$v" >> $env:GITHUB_OUTPUT
-        "name=LittleBigMouse $v" >> $env:GITHUB_OUTPUT
+        ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -Tag "${{ github.ref_name }}"
 
     - name: Download unsigned application
       uses: actions/download-artifact@v4

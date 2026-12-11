@@ -1055,7 +1055,8 @@ impl App {
     /// unsaved edit is kept until the user chooses to reload.
     fn peers_changed(&mut self, state: &serde_json::Value) {
         if self.machines.heard(state) {
-            self.refresh.invalidate();
+            self.refresh
+                .invalidate_for_machines(std::time::Instant::now());
         }
         let on_the_map: Vec<String> = self
             .machines
@@ -1404,7 +1405,8 @@ impl App {
             }
             if let Some(changed) = self.machines.answered(*id, result) {
                 if changed {
-                    self.refresh.invalidate();
+                    self.refresh
+                        .invalidate_for_machines(std::time::Instant::now());
                 }
                 return;
             }
@@ -1459,6 +1461,10 @@ impl App {
                 self.outputs.invalidate();
                 self.vcp.select(None);
                 self.remote.select(None);
+                // Live ends with the layout it was previewing: the agent's rebuild ended
+                // that preview too (`stop_previewing`). It is not turned back on by
+                // itself once the reload lands; the user turns it on again, on the
+                // document made for the desktop as it is now.
                 self.state.live = false;
                 self.previewed = None;
                 self.drag = None;
@@ -4180,55 +4186,96 @@ mod lifecycle_tests {
     }
 
     /// A remote relinking rebuilds the agent's layout under the same id: the document the
-    /// window holds was made for the other set of machines, and the agent refuses it. The
-    /// live preview must wait for the reload instead of sending it again every tick.
+    /// window holds was made for the other set of machines, and the agent refuses it.
+    /// Driven as it happens: the agent's `Peers` state first, its rebuild's revision
+    /// later. Nothing is previewed in between, not even after a reload that lands before
+    /// the rebuild; the rebuild turns Live off, and the user turns it on again on the
+    /// reloaded document.
     #[test]
-    fn the_live_preview_waits_for_the_reload_after_the_machines_changed() {
+    fn the_live_preview_waits_for_the_agent_rebuild_after_the_machines_changed() {
         use lbm_ui::resistance::{Action, Edit, Side};
+        let fresh = || {
+            let mut layout = Layout::new(LayoutOptions::default());
+            lbm_layout::linux::populate(
+                &mut layout,
+                &[lbm_layout::linux::LinuxMonitor::fallback()],
+                |_| Ok::<(), ()>(()),
+            )
+            .unwrap();
+            layout
+        };
         let ctx = egui::Context::default();
         let mut app = App::with_config(ctx.clone(), None);
-        let mut layout = Layout::new(LayoutOptions::default());
-        lbm_layout::linux::populate(
-            &mut layout,
-            &[lbm_layout::linux::LinuxMonitor::fallback()],
-            |_| Ok::<(), ()>(()),
-        )
-        .unwrap();
+        let layout = fresh();
+        let id = layout.id.clone();
+        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        app.requests = Some(requests);
+        // Every request sent since the last call, by method: the agent's state brings
+        // other reads with it, only the previews matter here.
+        let mut previews = move || {
+            let mut sent = Vec::new();
+            while let Ok((_, method, request)) = incoming.try_recv() {
+                if method == "Preview" {
+                    sent.push(request);
+                }
+            }
+            sent
+        };
+        app.agent_said(Message::State(json!({"LayoutId": id, "LayoutRevision": 1})));
+        app.saved = Some(lbm_app::saved::Reference::of(&layout));
+        app.layout = Some(Box::new(layout));
+        let generation = app.refresh.begin(false).unwrap();
+        assert!(app.refresh.complete(generation, &id));
+        app.state.live = true;
         let action = Action::new(
-            &lbm_app::resistance::monitors(&layout)[0],
+            &lbm_app::resistance::monitors(app.layout.as_ref().unwrap())[0],
             Side::Right,
             Edit::Insert(lbm_layout::model::BorderSection::new(
                 10.0, 50.0, 3.0, false, 0.0, true,
             )),
         );
-        app.saved = Some(lbm_app::saved::Reference::of(&layout));
-        let id = layout.id.clone();
-        app.layout = Some(Box::new(layout));
-        let generation = app.refresh.begin(false).unwrap();
-        app.refresh.complete(generation, &id);
-        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-        app.requests = Some(requests);
-        app.state.live = true;
         app.section_edit(action);
         app.preview_tick(&ctx);
-        let (_, method, _) = incoming.try_recv().unwrap();
-        assert_eq!(method, "Preview");
+        assert_eq!(previews().len(), 1);
 
-        // What `peers_changed` does when a remote leaves or comes back.
-        app.refresh.invalidate();
+        // The laptop links: the agent says so before it has rebuilt.
+        app.peers_changed(&json!({
+            "Enabled": true, "Port": 24817, "Name": "desk", "MachineId": "a1b2c3d4",
+            "Peers": [{"MachineId": "ff", "Name": "laptop", "Connected": true,
+                "Role": "Remote", "State": "Paired",
+                "Displays": [{"Id": "HDMI-1", "X": 0, "Y": 0, "Width": 1920,
+                    "Height": 1080, "Attached": true}]}],
+        }));
+        assert!(app.refresh.pending());
         app.previewed = None;
         app.preview_tick(&ctx);
-        assert!(
-            incoming.try_recv().is_err(),
-            "no preview of a document read before the machines changed"
+        assert!(previews().is_empty(), "no preview before the agent rebuilt");
+        assert_eq!(
+            app.refresh.begin(false),
+            None,
+            "nor a read: it would be a document for the agent's old layout"
         );
 
-        // The reload brings a document made for the machines linked now.
+        // The rebuild, under the same id: Live ends with the layout it previewed.
+        app.agent_said(Message::State(json!({"LayoutId": id, "LayoutRevision": 2})));
+        assert!(!app.state.live);
+        // The user discards the held edit; the reload brings the desktop as it is now.
         let generation = app.refresh.begin(false).unwrap();
+        app.layout = Some(Box::new(fresh()));
         assert!(app.refresh.complete(generation, &id));
         app.preview_tick(&ctx);
-        let (_, method, _) = incoming.try_recv().unwrap();
-        assert_eq!(method, "Preview");
+        assert!(
+            previews().is_empty(),
+            "Live stays off until the user turns it on"
+        );
+
+        app.state.live = true;
+        app.preview_tick(&ctx);
+        let sent = previews();
+        assert_eq!(sent.len(), 1);
+        let document: lbm_store::LayoutDocument =
+            serde_json::from_value(sent[0]["Document"].clone()).unwrap();
+        assert_eq!(document, lbm_app::settings::document(&fresh()));
     }
 
     #[cfg(unix)]
@@ -5168,9 +5215,15 @@ mod machines_tests {
             "a remote appeared: the map is read again"
         );
         assert_eq!(app.machines.remotes.len(), 1);
+        assert_eq!(
+            app.refresh.begin(false),
+            None,
+            "the read waits for the agent to rebuild for the new machines"
+        );
+        let id = app.layout.as_ref().unwrap().id.clone();
+        app.agent_said(Message::State(json!({"LayoutId": id, "LayoutRevision": 2})));
 
         let generation = app.refresh.begin(false).unwrap();
-        let id = app.layout.as_ref().unwrap().id.clone();
         assert!(app.refresh.complete(generation, &id));
         app.agent_said(Message::Peers(connected));
         assert!(!app.refresh.pending(), "nothing on the map changed");

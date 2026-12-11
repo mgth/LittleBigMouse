@@ -116,8 +116,10 @@ jobs:
     - name: Derive version from tag
       id: ver
       run: |
-        if ("${{ github.ref }}" -like "refs/tags/lbm-*") {
-          ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -Tag "${{ github.ref_name }}"
+        # The ref read from the environment, never spliced into this script: a tag such
+        # as lbm-6.0.0$x would otherwise reach the check as lbm-6.0.0.
+        if ($env:GITHUB_REF -like 'refs/tags/lbm-*') {
+          ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -Tag $env:GITHUB_REF_NAME
         } else {
           "version=" >> $env:GITHUB_OUTPUT
           "name=" >> $env:GITHUB_OUTPUT
@@ -321,7 +323,7 @@ jobs:
     - name: Derive version from tag
       id: ver
       run: |
-        ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -Tag "${{ github.ref_name }}"
+        ./LittleBigMouse.Setup/Resolve-ReleaseTag.ps1 -Tag $env:GITHUB_REF_NAME
 
     - name: Download unsigned application
       uses: actions/download-artifact@v4
@@ -425,8 +427,9 @@ jobs:
         draft: true
         # Named as in the unsigned path above, for the same reason.
         name: ${{ steps.ver.outputs.name }}
-        # The installer and nothing else: what the 6.x updater downloads is the
-        # first .exe a release carries.
+        # The installer and nothing else. The 6.x updater installs the file named
+        # LittleBigMouse_<version>.exe and no other; the 4.x-5.3 ones read a release's
+        # first file (docs/release-naming.md).
         files: artifacts\release\LittleBigMouse_*.exe
         generate_release_notes: true
         body: |

@@ -8,8 +8,11 @@
 //! the window redraws from the model, which both share.
 //!
 //! The update check's notices are the icon's balloon (a toast on Windows 10 and 11); a
-//! click on one comes back as `NIN_BALLOONUSERCLICK`. Without an icon — the user hid it —
-//! there is nowhere to show them, and they are only logged.
+//! click on one comes back as `NIN_BALLOONUSERCLICK`. One at a time: the click does not
+//! say which balloon, so the next waits for `NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE` or the
+//! click. Windows may queue a balloon it accepted: the check hears a notice was told only
+//! on `NIN_BALLOONSHOW` (or a click). Without an icon — the user hid it — there is nowhere
+//! to show them, and they are only logged.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -25,8 +28,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK,
-    NOTIFYICONDATAW,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -339,6 +342,7 @@ unsafe extern "system" fn window_procedure(
         WM_TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => act(Action::Open),
             WM_RBUTTONUP => menu(window),
+            NIN_BALLOONSHOW => with_model(|model| model.notice_displayed()),
             NIN_BALLOONUSERCLICK => {
                 with_model(|model| model.notice_clicked());
                 show_notice(window);

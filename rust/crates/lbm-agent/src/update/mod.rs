@@ -14,12 +14,13 @@
 //! `LittleBigMouse` user agent (PRIVACY.md), a hundred releases a page and every page
 //! GitHub links as `next` ([`releases`]): a stable release behind a page of betas is
 //! still found. Drafts are skipped, pre-releases are offered only under "Include beta
-//! versions", and a release needs an installer (`.exe`) asset and a version, read from
-//! its name and else from its tag, as C# did.
+//! versions", and a release needs a version, read from its name and else from its tag,
+//! as C# did, and a page of this project.
 //!
-//! **What is offered.** The newest release of this build's own major, and nothing else
-//! ([`choose`]). A release of a later major is a different line: it is announced, once
-//! the tray has shown it, with its page to read, and is never the update a click
+//! **What is offered.** The newest release of this build's own major that carries its
+//! installer, the file named `LittleBigMouse_<version>.exe`, and nothing else
+//! ([`choose`]). A release of a later major is a different line: it needs only its page,
+//! is announced once the tray has displayed the notice, and is never the update a click
 //! installs. Moving to it is the
 //! user's choice. (It is the rule 5.7 follows towards 6.x; the versions before 5.7 could
 //! not be taught it, which is why releases from 6.0 on are tagged `lbm-6.0.0` and named

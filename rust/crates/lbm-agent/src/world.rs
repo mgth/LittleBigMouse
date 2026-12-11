@@ -605,7 +605,9 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
 
     /// The report a topology change is decided on: the fresh one the probe read, or,
     /// for a world with nothing to wait for (described or fallback outputs), the one
-    /// there is. `None` when the tools did not answer in time.
+    /// there is. `None` when the tools did not answer in time. Linux's topology change
+    /// only: Windows places displays through its own path.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn take_fresh(&mut self) -> Option<lbm_display::linux::Report> {
         match self.fresh.take() {
             Some(fresh) => fresh,

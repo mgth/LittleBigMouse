@@ -54,7 +54,9 @@ enum Found {
     /// (`lbm_display::linux::on_report_changed`): what the layout was read from may be
     /// out of date, and the displays are read again — the window's read included, which
     /// a report coming later than it would otherwise leave as it was (#849 review: the
-    /// window kept xrandr's 1920 logical pixels while KScreen reported 1280).
+    /// window kept xrandr's 1920 logical pixels while KScreen reported 1280). Linux
+    /// only: Windows reads its device tree at each read.
+    #[cfg_attr(windows, allow(dead_code))]
     ReportChanged,
     /// The detected layout; the window derives its frames in the current view mode.
     Displays {

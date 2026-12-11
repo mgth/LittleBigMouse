@@ -51,8 +51,9 @@ Naming a 6.x release `6.0.0` hands it to every installed 4.1 to 5.6 as an ordina
 update; tagging it `v6.0.0` hands it to 5.4.0 to 5.6.0, which fall back on the tag (5.7
 keeps to its own major whatever the naming). Both workflows refuse it:
 `LittleBigMouse.Setup/Resolve-ReleaseTag-5x.ps1` (on `master`) releases only `v5.x.y`
-tags, a pre-release label allowed (`v5.7.0-beta.1`, drafted as a pre-release) and
-nothing else after the number, so every installed version reads the release;
+tags, which every installed version reads as an update, and `v5.x.y-label` ones
+(`v5.7.0-beta.1`), drafted as pre-releases that no installed version offers (5.4 and
+later skip them, 4.1 to 5.3.0 cannot read their name); nothing else follows the number;
 `LittleBigMouse.Setup/Resolve-ReleaseTag.ps1` (on `v6`) refuses any tag that is not
 `lbm-` and a whole semantic version of major 6 or more, and any name or tag the parser
 of the installed versions reads. A release is published by hand from a draft: do not rename it
@@ -64,8 +65,10 @@ proves all of the above against them.
 ## Order of publication
 
 - 4.1 to 5.3.0 read only the top of the list. A 6.x release on top, a beta included,
-  hides the 5.x releases from them until a 5.x release sits above it. A 5.x release
-  that these versions should receive needs some time on top, alone.
+  hides the 5.x releases from them until a 5.x release sits above it, and so does a 5.x
+  pre-release (`5.7.0-beta.1` is not a name they read). A stable 5.x release that these
+  versions should receive needs some time on top, alone. 5.4 and later skip a
+  pre-release and still find the stable release below it.
 - The order of the list is GitHub's, and it is not the order of publication: a
   release's `created_at` follows the tagged commit (v5.0-beta4.1 was "created" the day
   after it was published). After publishing, read the top of the **public** list rather
@@ -92,9 +95,10 @@ proves all of the above against them.
       | select(.v != null)][0] | "\(.v) -> \(.file)")'
   ```
 
-  Both lines must name the 5.x release and its installer while it is the newest; once a
-  6.x release is on top, the first must show a name that is not a version, and the second
-  still the 5.x release.
+  Both lines must name the stable 5.x release and its installer while it is the newest.
+  Once a 6.x release or a 5.x pre-release is on top, the first shows a name that is not
+  a version (4.1 to 5.3.0 are then offered nothing), and the second still the stable
+  5.x release.
 
 ## Why a running 5.3 is not handed the 6.x installer
 

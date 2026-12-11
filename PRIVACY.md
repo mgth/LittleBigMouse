@@ -20,7 +20,7 @@ The installer additionally downloads the .NET 10 Runtime from Microsoft's `aka.m
 
 - `HKCU\SOFTWARE\Mgth\LittleBigMouse` — layout options, monitor positions and border settings.
 - `%LOCALAPPDATA%\Mgth\LittleBigMouse` — `Current.xml` (the active layout), `Excluded.txt`, and the UI log.
-- `%LOCALAPPDATA%\Mgth\LittleBigMouse\announced-major.txt` — the latest later major (`6`) the update window opened by itself to announce, so that it is announced once. Delete it to be told again.
+- `%LOCALAPPDATA%\Mgth\LittleBigMouse\announced-major.txt` — the latest later major (`6`) the update window announced, in a check you asked for or one made at startup, so that the window does not open by itself again to announce it. Delete it to be told again.
 - `%LOCALAPPDATA%\Mgth\LittleBigMouse\samsung-tizen.json` and `hisense-vidaa.json` — smart-TV addresses and pairing tokens, encrypted (see below). Up to 5.6.0 the Hisense file was written to `%APPDATA%\LittleBigMouse\` instead; it is moved on first read and the old copy deleted.
 - A Windows Task Scheduler entry named `LittleBigMouse_<your account>`, if you enable start-on-logon. It is removed with the setting.
 

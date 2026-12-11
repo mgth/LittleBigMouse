@@ -223,6 +223,9 @@ public class MainService : ReactiveModel, IMainService
         UpdateLayout();
     }
 
+    /// <summary>The configuration window, while it is open.</summary>
+    public Window? ControlWindow => _windows.Current;
+
     public Task ShowControlAsync()
     {
         _windows.Show(this, window => ConfirmLeavingAsync(window, leaving: false));

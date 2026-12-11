@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
-using System.Reactive;
 using System.Reactive.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -24,19 +23,28 @@ using ReactiveUI;
 namespace LittleBigMouse.Ui.Avalonia.Updater;
 
 
+/// <summary>
+/// The window the updater's own window belongs to, if one is open: the configuration
+/// window. Owned, the updater stays above it and only above it.
+/// </summary>
+public delegate Window? UpdaterOwner();
+
 public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
 {
     IMvvmService _mvvm;
     readonly IMajorAnnouncementStore _announcements;
+    readonly UpdaterOwner _owner;
 
-    public ApplicationUpdaterViewModel(IMvvmService mvvm) : this(mvvm, new MajorAnnouncementStore())
+    public ApplicationUpdaterViewModel(IMvvmService mvvm, UpdaterOwner owner)
+        : this(mvvm, new MajorAnnouncementStore(), owner)
     {
     }
 
-    internal ApplicationUpdaterViewModel(IMvvmService mvvm, IMajorAnnouncementStore announcements)
+    internal ApplicationUpdaterViewModel(IMvvmService mvvm, IMajorAnnouncementStore announcements, UpdaterOwner owner)
     {
         _mvvm = mvvm;
         _announcements = announcements;
+        _owner = owner;
         _newVersionFound = this.WhenAnyValue(
             e => e.CurrentVersion,
             e => e.NewVersion,
@@ -47,34 +55,12 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
             .Select(next => next is not null)
             .ToProperty(this, e => e.NextMajorFound);
 
-        // Formatted again when the display language changes, not only when the release
-        // does: the window may be open while the user switches language.
-        var languageChanged = Observable
-            .FromEventPattern(
-                h => LbmLocalizer.Current.LanguageChanged += h,
-                h => LbmLocalizer.Current.LanguageChanged -= h)
-            .Select(_ => Unit.Default)
-            .StartWith(Unit.Default);
-        _nextMajorText = this.WhenAnyValue(e => e.NextMajor)
-            .CombineLatest(languageChanged, (next, _) => next)
-            .Select(next => next is null
-                ? ""
-                : LbmLocalizer.Current.Format("Updater.NextMajor.Text", next.Version))
-            .ToProperty(this, e => e.NextMajorText);
-
         UpdateCommand = ReactiveCommand.Create(Update, this.WhenAnyValue(e => e.NewVersionFound));
         OpenNextMajorCommand = ReactiveCommand.Create(OpenNextMajor, this.WhenAnyValue(e => e.NextMajorFound));
     }
     public object MainIcon { get; } = new WindowIcon(AssetLoader.Open(new Uri("avares://LittleBigMouse.Ui.Avalonia/Assets/lbm-logo.ico")));
 
-    public void Show()
-    {
-        var view = new ApplicationUpdaterView
-        {
-            DataContext = this
-        };
-        view.ShowDialog(null);
-    }
+    public void Show() => Open();
 
     public double Progress
     {
@@ -130,9 +116,28 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     public string Message
     {
         get => _message;
-        set => this.RaiseAndSetIfChanged(ref _message, value);
+        set
+        {
+            // Anything set from outside (release notes) is not a text of ours to translate.
+            _status = null;
+            SetMessage(value);
+        }
     }
     string _message;
+
+    void SetMessage(string value) => this.RaiseAndSetIfChanged(ref _message, value, nameof(Message));
+
+    /// <summary>
+    /// The application's own text in <see cref="Message"/>, as a key and its arguments, so
+    /// that it is translated again when the display language changes.
+    /// </summary>
+    (string Key, object?[] Args)? _status;
+
+    void Say(string key, params object?[] args)
+    {
+        _status = (key, args);
+        SetMessage(LbmLocalizer.Current.Format(key, args));
+    }
 
     public ICommand UpdateCommand { get; }
 
@@ -158,15 +163,34 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     public ReleaseOffer? NextMajor
     {
         get => _nextMajor;
-        set => this.RaiseAndSetIfChanged(ref _nextMajor, value);
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _nextMajor, value);
+            NextMajorText = Announcement(value);
+        }
     }
     ReleaseOffer? _nextMajor;
+
+    static string Announcement(ReleaseOffer? next) => next is null
+        ? ""
+        : LbmLocalizer.Current.Format("Updater.NextMajor.Text", next.Version);
 
     public bool NextMajorFound => _nextMajorFound.Value;
     readonly ObservableAsPropertyHelper<bool> _nextMajorFound;
 
-    public string NextMajorText => _nextMajorText.Value;
-    readonly ObservableAsPropertyHelper<string> _nextMajorText;
+    public string NextMajorText
+    {
+        get => _nextMajorText;
+        private set => this.RaiseAndSetIfChanged(ref _nextMajorText, value);
+    }
+    string _nextMajorText = "";
+
+    /// <summary>The texts this view-model writes itself, in the language now displayed.</summary>
+    void Translate()
+    {
+        NextMajorText = Announcement(NextMajor);
+        if (_status is { } status) SetMessage(LbmLocalizer.Current.Format(status.Key, status.Args));
+    }
 
     public ICommand OpenNextMajorCommand { get; }
 
@@ -226,11 +250,11 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         }
         catch (Win32Exception)
         {
-            Message = LbmLocalizer.Current.Get("Updater.UpdateFailed");
+            Say("Updater.UpdateFailed");
         }
         catch (WebException)
         {
-            Message = LbmLocalizer.Current.Get("Updater.DownloadFailed");
+            Say("Updater.DownloadFailed");
         }
     }
 
@@ -253,7 +277,7 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
             // is part of; a window opened by the user says it.
             Console.Error.WriteLine($"Updater: the list of releases could not be read: {error.Message}");
             CheckFailed = true;
-            Message = LbmLocalizer.Current.Format("Updater.CheckFailed", error.Message);
+            Say("Updater.CheckFailed", error.Message);
             return false;
         }
 
@@ -265,6 +289,11 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
             NewVersion = update.Version;
             Message = update.Notes;
             Url = update.InstallerUrl;
+        }
+        else if (_status is not null)
+        {
+            // A failure an earlier check reported is not true any more.
+            Message = "";
         }
 
         NextMajor = choice.NextMajor;
@@ -318,7 +347,7 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         if (!IsSupported) return;
 
         // Asked, the window opens at once and fills in when the answer comes.
-        var view = show ? Open(unasked: false) : null;
+        var view = show ? Open() : null;
 
         if (!await CheckVersion()) return;
 
@@ -326,28 +355,64 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         // first time it is seen. After that the announcement is only read by someone who
         // opens the window themselves.
         if (view is null && ReleaseCatalog.OpensUnasked(NewVersionFound, NextMajor, _announcements.LastAnnouncedMajor))
-            view = Open(unasked: true);
+            view = Open();
 
         if (view is not null) RememberWhenSeen(view);
     }
 
-    ApplicationUpdaterView Open(bool unasked)
+    /// <summary>
+    /// Opens a window on this view-model, owned by the configuration window when that is
+    /// open: above it (at startup the update window opens after it), and below any other
+    /// application, such as the browser its links open. Each window follows the display
+    /// language while it is open, and no longer once closed: nothing outlives it.
+    /// </summary>
+    ApplicationUpdaterView Open()
     {
         var view = new ApplicationUpdaterView { DataContext = this };
-        // Unasked, it opens at startup just before the configuration window, which is
-        // larger and centred the same: it stays above it, and everything, until closed.
-        if (unasked) view.Topmost = true;
-        view.Show();
+
+        void OnLanguageChanged(object? sender, EventArgs e) => Dispatcher.UIThread.Post(Translate);
+        LbmLocalizer.Current.LanguageChanged += OnLanguageChanged;
+        view.Closed += (_, _) => LbmLocalizer.Current.LanguageChanged -= OnLanguageChanged;
+        Translate();
+
+        if (_owner() is { IsVisible: true } owner) view.Show(owner);
+        else view.Show();
         return view;
     }
 
     /// <summary>
-    /// The later major is remembered as announced only from a window still open that
-    /// shows it: one the user closed before the answer came has told nothing.
+    /// The later major is remembered as announced once the window shows it to the user:
+    /// open, not minimized, and in front (active), now or the next time it is brought
+    /// back. A window closed before that, or left minimized or behind another, has told
+    /// nothing.
     /// </summary>
     void RememberWhenSeen(Window view)
     {
-        if (NextMajor is not { } next || next.Version.Major <= _announcements.LastAnnouncedMajor) return;
-        if (view.IsVisible) _announcements.Remember(next.Version.Major);
+        if (!Announcing()) return;
+        if (Presented(view))
+        {
+            Acknowledge();
+            return;
+        }
+
+        void OnActivated(object? sender, EventArgs e)
+        {
+            if (!Presented(view)) return;
+            view.Activated -= OnActivated;
+            Acknowledge();
+        }
+        view.Activated += OnActivated;
+        view.Closed += (_, _) => view.Activated -= OnActivated;
+    }
+
+    static bool Presented(Window view)
+        => view.IsVisible && view.IsActive && view.WindowState != WindowState.Minimized;
+
+    bool Announcing()
+        => NextMajor is { } next && next.Version.Major > _announcements.LastAnnouncedMajor;
+
+    void Acknowledge()
+    {
+        if (Announcing()) _announcements.Remember(NextMajor!.Version.Major);
     }
 }

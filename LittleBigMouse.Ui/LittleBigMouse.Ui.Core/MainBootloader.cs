@@ -22,16 +22,21 @@ public class MainBootloader(
         Console.Error.WriteLine(
             $"Startup options: StartMinimized={options.StartMinimized}, AutoUpdate={options.AutoUpdate}");
 
-        // A blind update check is not actually silent when a newer release exists: the
-        // updater opens its window.  "Start minimized to tray" must suppress every
-        // automatic startup window, not only the main configuration window (#549).
-        if (options.AutoUpdate && !options.StartMinimized)
-            await updater.CheckUpdateAsync(false);
-
-        if (!options.StartMinimized)
-            await mainService.ShowControlAsync();
-        else
+        if (options.StartMinimized)
+        {
+            // A blind update check is not actually silent when a newer release exists: the
+            // updater opens its window.  "Start minimized to tray" must suppress every
+            // automatic startup window, not only the main configuration window (#549).
             Console.Error.WriteLine("Startup UI suppressed: running in the notification area.");
+            return BootState.Completed;
+        }
+
+        // The configuration window first: the update window that may follow belongs to
+        // it and opens above it, rather than under a window opened after it.
+        await mainService.ShowControlAsync();
+
+        if (options.AutoUpdate)
+            await updater.CheckUpdateAsync(false);
 
         return BootState.Completed;
     }

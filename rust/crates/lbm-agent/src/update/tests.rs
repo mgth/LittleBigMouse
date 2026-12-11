@@ -484,6 +484,7 @@ async fn the_automatic_check_runs_a_minute_in_then_daily_and_tells_once() {
     let notice = h.notices.try_recv().expect("a newer version is told");
     assert_eq!(notice.title, "Little Big Mouse 6.0.1 is available");
     assert_eq!(install_of(&notice), v("6.0.1"));
+    assert!(notice.automatic, "made by the daily check");
     shown(&h, &notice);
 
     tokio::time::advance(DAY / 2).await;
@@ -757,6 +758,7 @@ async fn a_major_announced_in_an_earlier_run_is_not_announced_again() {
         notice.text,
         "Version 6.1.0. 7.0.0 is a new major version: click to read about it."
     );
+    assert!(!notice.automatic, "asked for: always shown");
     assert_eq!(notice.click, Some(Command::Open(page("7.0.0"))));
 }
 

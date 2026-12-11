@@ -365,6 +365,11 @@ pub struct Notice {
     /// [`Command::Announced`]): only then is it remembered as told. A notice the tray
     /// could not show is told again at a later check.
     pub shown: Option<Command>,
+    /// Made by an automatic check, not asked for: the tray shows it at most once per
+    /// [`Notice::shown`] (one offer per version, one announcement per major), however
+    /// many checks repeat it while Windows holds the first balloon queued. A notice the
+    /// user asked for is always shown.
+    pub automatic: bool,
 }
 
 /// What a platform does for the loop: Windows' network, signature check and shell.
@@ -506,6 +511,7 @@ impl<P: Platform> Checker<P> {
                         warning: true,
                         click: Some(Command::Open(release.page.clone())),
                         shown: None,
+                        automatic: false,
                     });
                 }
             }
@@ -537,6 +543,7 @@ impl<P: Platform> Checker<P> {
                         warning: true,
                         click: None,
                         shown: None,
+                        automatic: false,
                     });
                 }
                 return;
@@ -576,6 +583,7 @@ impl<P: Platform> Checker<P> {
             text: "Click to download and install it.".to_owned(),
             warning: false,
             shown: Some(Command::Offered(release.version.clone())),
+            automatic: !manual,
             click: Some(Command::Install(release)),
         });
     }
@@ -595,6 +603,7 @@ impl<P: Platform> Checker<P> {
                 warning: false,
                 click: None,
                 shown: None,
+                automatic: false,
             },
             Some(next) => Notice {
                 title: "Little Big Mouse is up to date".to_owned(),
@@ -604,6 +613,7 @@ impl<P: Platform> Checker<P> {
                 ),
                 warning: false,
                 shown: Some(Command::Announced(next.version.major)),
+                automatic: false,
                 click: Some(Command::Open(next.page)),
             },
         });
@@ -622,6 +632,7 @@ impl<P: Platform> Checker<P> {
                 .to_owned(),
             warning: false,
             shown: Some(Command::Announced(next.version.major)),
+            automatic: true,
             click: Some(Command::Open(next.page)),
         });
     }

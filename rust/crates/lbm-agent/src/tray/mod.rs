@@ -136,6 +136,9 @@ pub struct TrayModel {
     on_screen: bool,
     /// What a click on the notice last shown does.
     clicked: Option<update::Command>,
+    /// What the notices displayed in this run told ([`Notice::shown`]): an automatic
+    /// notice telling it again is not shown.
+    told: Vec<update::Command>,
     /// The notice the shell accepted, until it is displayed: Windows may queue a
     /// balloon (the user away, quiet hours) and drop it unseen. Its acknowledgement is
     /// sent once it is.
@@ -163,6 +166,7 @@ impl TrayModel {
             notice: None,
             on_screen: false,
             clicked: None,
+            told: Vec::new(),
             unseen: None,
         }
     }
@@ -176,6 +180,9 @@ impl TrayModel {
 
     /// The update check has something to say: kept until the platform shows it.
     pub fn tell(&mut self, notice: Notice) {
+        if notice.automatic && notice.shown.as_ref().is_some_and(|s| self.told.contains(s)) {
+            return;
+        }
         self.notice = Some(notice);
     }
 
@@ -208,17 +215,26 @@ impl TrayModel {
     }
 
     /// The notice the shell accepted is on screen (`NIN_BALLOONSHOW`): the check
-    /// hears it was told, once. A copy of it waiting behind it goes: a daily check
-    /// tells again a notice the shell held queued (the session left running over a
-    /// weekend), and the user would otherwise see it twice.
+    /// hears it was told, once. An automatic notice telling the same (the same version
+    /// offered, the same major announced), waiting behind it or arriving later, goes: a
+    /// daily check tells again a notice the shell held queued (the session left running
+    /// over a weekend), maybe with a newer 7.x or a re-uploaded installer, and the user
+    /// would otherwise see it twice.
     pub fn notice_displayed(&mut self) {
-        let Some(displayed) = self.unseen.take() else {
+        let Some(shown) = self.unseen.take().and_then(|displayed| displayed.shown) else {
             return;
         };
-        if self.notice.as_ref() == Some(&displayed) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.automatic && n.shown.as_ref() == Some(&shown))
+        {
             self.notice = None;
         }
-        if let (Some(shown), Some(updates)) = (displayed.shown, &self.updates) {
+        if !self.told.contains(&shown) {
+            self.told.push(shown.clone());
+        }
+        if let Some(updates) = &self.updates {
             let _ = updates.send(shown);
         }
     }
@@ -489,6 +505,7 @@ mod tests {
             warning: false,
             click: Some(update::Command::Install(offered.clone())),
             shown: Some(update::Command::Offered(offered.version.clone())),
+            automatic: false,
         });
         let shown = show(&mut tray);
         assert_eq!(shown.title, "Little Big Mouse 6.0.1 is available");
@@ -527,6 +544,7 @@ mod tests {
             warning: false,
             click: None,
             shown: None,
+            automatic: false,
         });
         let notice = show(&mut tray);
         tray.notice_shown(notice);
@@ -541,6 +559,7 @@ mod tests {
             warning: false,
             click: Some(update::Command::Open(page.to_owned())),
             shown: Some(update::Command::Announced(7)),
+            automatic: false,
         });
         let notice = show(&mut tray);
         tray.notice_shown(notice);
@@ -558,6 +577,7 @@ mod tests {
             warning: false,
             click: Some(update::Command::Install(release("6.0.2"))),
             shown: Some(update::Command::Offered(release("6.0.2").version)),
+            automatic: false,
         });
         // However long it stays: minutes, if the user set notifications to last.
         for _ in 0..3 {
@@ -591,6 +611,7 @@ mod tests {
             warning: false,
             click: Some(update::Command::Install(release("6.0.4"))),
             shown: Some(update::Command::Offered(release("6.0.4").version)),
+            automatic: false,
         });
         let notice = show(&mut tray);
         tray.notice_shown(notice);
@@ -600,17 +621,18 @@ mod tests {
 
         // Queued over a weekend, told again by the next daily check: once displayed,
         // the copy waiting behind it goes. A different notice stays.
-        let offer = || Notice {
-            title: "Little Big Mouse 6.0.4 is available".to_owned(),
+        let offer = |version: &str| Notice {
+            title: format!("Little Big Mouse {version} is available"),
             text: "Click to download and install it.".to_owned(),
             warning: false,
-            click: Some(update::Command::Install(release("6.0.4"))),
-            shown: Some(update::Command::Offered(release("6.0.4").version)),
+            click: Some(update::Command::Install(release(version))),
+            shown: Some(update::Command::Offered(release(version).version)),
+            automatic: true,
         };
-        tray.tell(offer());
+        tray.tell(offer("6.0.4"));
         let notice = show(&mut tray);
         tray.notice_shown(notice);
-        tray.tell(offer());
+        tray.tell(offer("6.0.4"));
         tray.notice_displayed();
         assert_eq!(
             commands.try_recv().ok(),
@@ -618,7 +640,7 @@ mod tests {
         );
         tray.notice_gone();
         assert_eq!(tray.next_notice(), None, "the copy went");
-        tray.tell(offer());
+        tray.tell(offer("6.0.5"));
         let notice = show(&mut tray);
         tray.notice_shown(notice);
         tray.tell(Notice {
@@ -627,6 +649,7 @@ mod tests {
             warning: false,
             click: None,
             shown: None,
+            automatic: false,
         });
         tray.notice_displayed();
         let _ = commands.try_recv();
@@ -637,12 +660,12 @@ mod tests {
             "another notice is kept"
         );
         // A copy behind a balloon dropped unseen is kept: it was never displayed.
-        tray.tell(offer());
+        tray.tell(offer("6.0.6"));
         let notice = show(&mut tray);
         tray.notice_shown(notice);
-        tray.tell(offer());
+        tray.tell(offer("6.0.6"));
         tray.notice_gone();
-        assert_eq!(show(&mut tray), offer());
+        assert_eq!(show(&mut tray), offer("6.0.6"));
 
         // A click proves it was displayed, whatever the shell said before.
         tray.tell(Notice {
@@ -651,6 +674,7 @@ mod tests {
             warning: false,
             click: Some(update::Command::Install(release("6.0.4"))),
             shown: Some(update::Command::Offered(release("6.0.4").version)),
+            automatic: false,
         });
         let notice = show(&mut tray);
         tray.notice_shown(notice);
@@ -672,6 +696,7 @@ mod tests {
             warning: false,
             click: None,
             shown: None,
+            automatic: false,
         });
         let notice = show(&mut tray);
         tray.notice_shown(notice);
@@ -683,6 +708,7 @@ mod tests {
             warning: false,
             click: Some(update::Command::Install(release("6.0.3"))),
             shown: Some(update::Command::Offered(release("6.0.3").version)),
+            automatic: false,
         });
         assert_eq!(
             tray.next_notice(),
@@ -700,6 +726,75 @@ mod tests {
             commands.try_recv().is_err(),
             "the up-to-date notice led nowhere"
         );
+    }
+
+    #[test]
+    fn an_automatic_notice_is_shown_once_per_version_or_major() {
+        let (tray, _calls, _) = model();
+        let (updates, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let mut tray = tray.with_updates(updates);
+        let announce = |version: &str, automatic: bool| Notice {
+            title: format!("Little Big Mouse {version} exists"),
+            text: "A new major version.".to_owned(),
+            warning: false,
+            click: Some(update::Command::Open(format!(
+                "https://github.com/mgth/LittleBigMouse/releases/tag/lbm-{version}"
+            ))),
+            shown: Some(update::Command::Announced(7)),
+            automatic,
+        };
+        let offer = |size: u64, automatic: bool| Notice {
+            title: "Little Big Mouse 6.0.1 is available".to_owned(),
+            text: "Click to download and install it.".to_owned(),
+            warning: false,
+            click: Some(update::Command::Install(update::Release {
+                size,
+                ..release("6.0.1")
+            })),
+            shown: Some(update::Command::Offered(release("6.0.1").version)),
+            automatic,
+        };
+
+        // 7.0.0 queued; 7.0.1 ships and the next check announces it behind: once 7.0.0
+        // is displayed, the 7.x announcement waiting goes, whatever its title.
+        tray.tell(announce("7.0.0", true));
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
+        tray.tell(announce("7.0.1", true));
+        tray.notice_displayed();
+        assert_eq!(
+            commands.try_recv().ok(),
+            Some(update::Command::Announced(7))
+        );
+        tray.notice_gone();
+        assert_eq!(tray.next_notice(), None, "7.x was announced");
+
+        // A check already under way when the display was confirmed: its copy arrives
+        // after, and goes too.
+        tray.tell(announce("7.0.1", true));
+        assert_eq!(
+            tray.next_notice(),
+            None,
+            "arriving late, still the same major"
+        );
+
+        // The same version offered with an installer re-uploaded (another size).
+        tray.tell(offer(1, true));
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
+        tray.tell(offer(2, true));
+        tray.notice_displayed();
+        let _ = commands.try_recv();
+        tray.notice_gone();
+        assert_eq!(tray.next_notice(), None);
+        tray.tell(offer(2, true));
+        assert_eq!(tray.next_notice(), None);
+
+        // Asked for: always shown.
+        tray.tell(offer(2, false));
+        assert_eq!(show(&mut tray), offer(2, false));
+        tray.tell(announce("7.0.1", false));
+        assert_eq!(show(&mut tray), announce("7.0.1", false));
     }
 
     /// The notice the model says to show now.

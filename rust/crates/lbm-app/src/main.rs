@@ -121,6 +121,9 @@ struct App {
     replacement_draft: Option<serde_json::Value>,
     refresh: lbm_app::refresh::Refresh,
     detecting: Option<u64>,
+    /// The user chose to discard the held edit and reload; carried until the read can
+    /// start, since it waits for the agent's rebuild after the machines changed.
+    discard_requested: bool,
     retry_display_at: std::time::Instant,
     display_error: Option<String>,
     /// Everything the agent has said, and the requests still out.
@@ -593,6 +596,7 @@ impl App {
             _session: session,
             refresh,
             detecting: None,
+            discard_requested: false,
             retry_display_at: std::time::Instant::now(),
             display_error: None,
             layout: None,
@@ -757,6 +761,7 @@ impl App {
         let Some(generation) = self.refresh.begin(self.dirty() && !discard_edits) else {
             return;
         };
+        self.discard_requested = false;
         self.detecting = Some(generation);
         let found = self.found.clone();
         let waker = ctx.clone();
@@ -1050,13 +1055,26 @@ impl App {
         self.machines_request(method, extra);
     }
 
+    /// The remotes on the map are not the ones the window knew. The first multi-PC state
+    /// of a connection only catches the window up with an agent whose snapshot already
+    /// counts them: nothing for the agent to rebuild, so the read goes ahead. After that,
+    /// a change is one the agent rebuilds for, and the read waits for that rebuild.
+    fn machines_changed(&mut self, first_since_connected: bool) {
+        if first_since_connected {
+            self.refresh.invalidate();
+        } else {
+            self.refresh
+                .invalidate_for_machines(std::time::Instant::now());
+        }
+    }
+
     /// The agent's multi-PC state changed. When the remotes on the map are not the same
     /// any more, the displays are read again — the same path a hotplug takes, so an
     /// unsaved edit is kept until the user chooses to reload.
     fn peers_changed(&mut self, state: &serde_json::Value) {
+        let first = self.machines.state.is_none();
         if self.machines.heard(state) {
-            self.refresh
-                .invalidate_for_machines(std::time::Instant::now());
+            self.machines_changed(first);
         }
         let on_the_map: Vec<String> = self
             .machines
@@ -1403,10 +1421,10 @@ impl App {
             if self.remote_rulers.answered(*id, result) {
                 return;
             }
+            let first = self.machines.state.is_none();
             if let Some(changed) = self.machines.answered(*id, result) {
                 if changed {
-                    self.refresh
-                        .invalidate_for_machines(std::time::Instant::now());
+                    self.machines_changed(first);
                 }
                 return;
             }
@@ -3240,11 +3258,14 @@ impl eframe::App for App {
             }
         }
 
-        self.read_displays(&ctx, false);
+        if !self.refresh.pending() {
+            self.discard_requested = false;
+        }
+        self.read_displays(&ctx, self.discard_requested);
         self.sync_wallpaper(&ctx);
         self.sync_remote_wallpapers(&ctx);
         self.screen_overlay_input();
-        if self.refresh.pending() && !self.dirty() {
+        if self.refresh.pending() && (!self.dirty() || self.discard_requested) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
@@ -3315,7 +3336,12 @@ impl eframe::App for App {
                 ui.horizontal_wrapped(|ui| {
                     if self.dirty() {
                         ui.label("Displays changed or the agent reconnected. Your unsaved edits are kept until you reload.");
-                        if ui.add_enabled(self.detecting.is_none(), egui::Button::new("Discard edits and reload screens")).clicked() {
+                        if self.discard_requested {
+                            // Held until the agent has rebuilt for the machines linked
+                            // now: a read before that would be refused all the same.
+                            ui.add_enabled(false, egui::Button::new("Waiting for the agent…"));
+                        } else if ui.add_enabled(self.detecting.is_none(), egui::Button::new("Discard edits and reload screens")).clicked() {
+                            self.discard_requested = true;
                             self.read_displays(&ctx, true);
                         }
                     } else {
@@ -4238,6 +4264,11 @@ mod lifecycle_tests {
         app.preview_tick(&ctx);
         assert_eq!(previews().len(), 1);
 
+        // The multi-PC state as the window first hears it: no remote yet.
+        app.peers_changed(&json!({
+            "Enabled": true, "Port": 24817, "Name": "desk", "MachineId": "a1b2c3d4",
+            "Peers": [],
+        }));
         // The laptop links: the agent says so before it has rebuilt.
         app.peers_changed(&json!({
             "Enabled": true, "Port": 24817, "Name": "desk", "MachineId": "a1b2c3d4",
@@ -5198,6 +5229,70 @@ mod machines_tests {
         );
     }
 
+    /// A held edit, the machines changed, and the user discards it before the agent has
+    /// rebuilt: the click is not lost. The read starts once the rebuild is in.
+    #[test]
+    fn a_reload_asked_while_the_agent_rebuilds_starts_once_it_has() {
+        let (mut app, _incoming) = app_with(desk_and_laptop(false));
+        let id = app.layout.as_ref().unwrap().id.clone();
+        use lbm_ui::resistance::{Action, Edit, Side};
+        app.section_edit(Action::new(
+            &lbm_app::resistance::monitors(app.layout.as_ref().unwrap())[0],
+            Side::Right,
+            Edit::Insert(lbm_layout::model::BorderSection::new(
+                10.0, 50.0, 3.0, false, 0.0, true,
+            )),
+        ));
+        assert!(app.dirty());
+        app.refresh
+            .invalidate_for_machines(std::time::Instant::now());
+        let ctx = egui::Context::default();
+
+        // The click: nothing can start yet, the request is kept.
+        app.discard_requested = true;
+        app.read_displays(&ctx, true);
+        assert!(app.detecting.is_none());
+        assert!(app.discard_requested);
+        // Frames go by: still held, still waiting.
+        app.read_displays(&ctx, app.discard_requested);
+        assert!(app.detecting.is_none());
+
+        // The agent's rebuild: the next frame starts the read, the edit discarded.
+        app.agent_said(Message::State(json!({"LayoutId": id, "LayoutRevision": 2})));
+        app.read_displays(&ctx, app.discard_requested);
+        assert!(app.detecting.is_some(), "the read the user asked for");
+        assert!(!app.discard_requested);
+    }
+
+    /// The window opens on an agent already linked to a remote: the first `Peers` answer
+    /// fills an empty list, but the agent's snapshot already counted that remote, and
+    /// no rebuild will come to wait for.
+    #[test]
+    fn the_first_peers_answer_of_a_connection_reads_the_displays_at_once() {
+        let (mut app, mut incoming) = app_with(desk_and_laptop(false));
+        app.machines.connected(&["MultiPc".to_owned()]);
+        app.machines_request("Peers", json!({}));
+        let (id, method, _) = methods(&mut incoming)
+            .into_iter()
+            .find(|(_, m, _)| *m == "Peers")
+            .expect("the Peers request");
+        assert_eq!(method, "Peers");
+        app.agent_said(Message::Answer {
+            id,
+            result: Ok(json!({"Enabled": true, "Port": 24817, "Name": "desk",
+                "MachineId": "0f", "ListenAddress": null, "Error": null,
+                "Peers": [{"MachineId": LAPTOP, "Name": "laptop", "Connected": true,
+                    "Role": "Remote", "State": "Paired", "Displays": [{"Id": "eDP-1",
+                    "X": 0, "Y": 0, "Width": 1920, "Height": 1080, "Attached": true}]}]})),
+        });
+        assert_eq!(app.machines.remotes.len(), 1);
+        assert!(app.refresh.pending());
+        assert!(
+            app.refresh.begin(false).is_some(),
+            "no wait for a rebuild the agent has no reason to make"
+        );
+    }
+
     #[test]
     fn a_peers_event_reads_the_displays_again_only_when_the_remotes_change() {
         let (mut app, _incoming) = app_with(desk_and_laptop(false));
@@ -5209,6 +5304,10 @@ mod machines_tests {
             "Address": "10.0.0.2:24817", "Connected": true, "Role": "Remote",
             "State": "Paired", "Displays": [{"Id": "eDP-1", "X": 0, "Y": 0,
             "Width": 1920, "Height": 1080, "Attached": true}]}]));
+        // The first state since the connection: the agent's snapshot already counted
+        // no remote, nothing to rebuild.
+        app.agent_said(Message::Peers(state(json!([]))));
+        assert!(!app.refresh.pending());
         app.agent_said(Message::Peers(connected.clone()));
         assert!(
             app.refresh.pending(),

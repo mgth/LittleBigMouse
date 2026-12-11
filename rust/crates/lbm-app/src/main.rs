@@ -196,6 +196,9 @@ struct App {
     detected: lbm_app::properties::Detected,
     /// The connected agent announced `IntrinsicSize`: a size may cross the detected shape.
     agent_keeps_intrinsic_size: bool,
+    /// The agent can be asked to read the displays again without rebuilding
+    /// (capability `ReadDisplays`).
+    agent_reads_on_request: bool,
     /// The connected agent announced `SeparateInputs`: it builds a layout with other
     /// machines by the rules this window builds it by (the panel memory, the fallback
     /// output). One that predates them builds another, which no read here can match.
@@ -265,6 +268,10 @@ struct App {
     /// building the document is a walk over owned data rather than a reactive graph, and
     /// at five times a second it does not show.
     previewed: Option<(String, std::time::Instant)>,
+    /// The live preview sent last, until the agent answers it: refused because a display
+    /// change held the displays, it is sent again once the interval is up (#849 review:
+    /// Live stayed on with nothing sent).
+    preview_pending: Option<u64>,
     view: View,
     settings_open: bool,
     pending_options: lbm_app::settings::PendingOptions,
@@ -721,6 +728,7 @@ impl App {
             reports: HashMap::new(),
             detected: Default::default(),
             agent_keeps_intrinsic_size: false,
+            agent_reads_on_request: false,
             agent_merges_as_here: false,
             split_here: None,
             machines: Default::default(),
@@ -756,6 +764,7 @@ impl App {
             topology_pending: None,
             recording: lbm_ui::shortcut::Recording::default(),
             previewed: None,
+            preview_pending: None,
             view: View::Map,
             settings_open: false,
             pending_options: Default::default(),
@@ -807,6 +816,7 @@ impl App {
                 capabilities,
             } => {
                 self.agent_keeps_intrinsic_size = capabilities.iter().any(|c| c == "IntrinsicSize");
+                self.agent_reads_on_request = capabilities.iter().any(|c| c == "ReadDisplays");
                 // Read again with this agent before saying it builds otherwise.
                 self.split_here = None;
                 self.agent_merges_as_here = capabilities
@@ -879,6 +889,7 @@ impl App {
                 self.probe = lbm_app::probe::Probe::default();
                 self.requests = None;
                 self.agent_keeps_intrinsic_size = false;
+                self.agent_reads_on_request = false;
                 self.agent_merges_as_here = false;
                 self.machines.disconnected();
                 self.remote_wallpapers.disconnected();
@@ -1207,15 +1218,30 @@ impl App {
         let id = self.send(method, extra);
         self.held_pending.insert(id, held);
         self.previewed = Some((document, std::time::Instant::now()));
+        self.preview_pending = Some(id);
+    }
+
+    /// The answer to a live preview: refused for a display change under way, it is not
+    /// the one the agent runs, and is sent again at the next tick past the interval.
+    fn preview_answered(&mut self, result: &Result<serde_json::Value, String>) {
+        self.preview_pending = None;
+        if matches!(result, Err(why) if why == lbm_ipc::displays::DISPLAYS_BUSY) {
+            if let Some((sent, _)) = self.previewed.as_mut() {
+                sent.clear();
+            }
+        }
     }
 
     /// This window's read and the agent's layout are of other outputs: the agent is
     /// asked to read them again too — it may hold a report from before a backend came
     /// back, with no display event to make it read again (#849 review). Once every few
-    /// seconds at most, while they disagree.
+    /// seconds at most, while they disagree. A read, never a `Refresh`: the agent
+    /// rebuilds only if its displays differ, so a preview or a running engine is left
+    /// alone; an agent that cannot be asked that is not asked anything.
     fn ask_agent_to_read(&mut self) {
         let now = std::time::Instant::now();
         if self.requests.is_none()
+            || !self.agent_reads_on_request
             || self
                 .asked_agent_to_read
                 .is_some_and(|asked| now < asked + std::time::Duration::from_secs(5))
@@ -1223,7 +1249,7 @@ impl App {
             return;
         }
         self.asked_agent_to_read = Some(now);
-        self.send("Refresh", serde_json::json!({}));
+        self.send("ReadDisplays", serde_json::json!({}));
     }
 
     /// A report of this machine's outputs differs from the one before it: the displays
@@ -1816,6 +1842,9 @@ impl App {
                     Ok(_) => {}
                 }
                 return;
+            }
+            if self.preview_pending == Some(*id) {
+                self.preview_answered(result);
             }
             // A document the agent took is what it now compares the next one with.
             if let Some(held) = self.held_pending.remove(id) {
@@ -4332,9 +4361,15 @@ mod lifecycle_tests {
         let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
         app.requests = Some(requests);
         app.ask_agent_to_read();
+        assert!(
+            incoming.try_recv().is_err(),
+            "an agent that cannot be asked"
+        );
+        app.agent_reads_on_request = true;
         app.ask_agent_to_read();
-        let first = incoming.try_recv().expect("asked");
-        assert!(format!("{first:?}").contains("Refresh"), "{first:?}");
+        app.ask_agent_to_read();
+        let (_, method, _) = incoming.try_recv().expect("asked");
+        assert_eq!(method, "ReadDisplays", "a read, never a rebuild");
         assert!(incoming.try_recv().is_err(), "not again so soon");
     }
 
@@ -4673,6 +4708,46 @@ mod lifecycle_tests {
                 "overlays never send a Save or Preview request"
             );
         }
+    }
+
+    /// A live preview refused because a display change held the displays is sent again
+    /// once the interval is up; another refusal is not repeated (#849 review).
+    #[test]
+    fn a_live_preview_refused_while_the_displays_are_busy_is_sent_again() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_config(ctx.clone(), None);
+        let mut layout = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(
+            &mut layout,
+            &[lbm_layout::linux::LinuxMonitor::fallback()],
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        app.saved = Some(lbm_app::saved::Reference::of(&layout));
+        let id = layout.id.clone();
+        app.layout = Some(Box::new(layout));
+        let generation = app.refresh.begin(false).unwrap();
+        app.refresh.complete(generation, &id);
+        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        app.requests = Some(requests);
+        says_its_store(&mut app);
+        app.state.live = true;
+        let mut sent = |app: &mut App, answer: Result<serde_json::Value, String>| {
+            app.preview_tick(&ctx);
+            let previews = std::iter::from_fn(|| incoming.try_recv().ok())
+                .filter(|(_, method, _)| *method == "Preview")
+                .count();
+            app.preview_answered(&answer);
+            // The interval is up.
+            if let Some((_, when)) = app.previewed.as_mut() {
+                *when -= lbm_app::settings::PREVIEW_INTERVAL;
+            }
+            previews
+        };
+        let busy = || Err(lbm_ipc::displays::DISPLAYS_BUSY.to_owned());
+        assert_eq!(sent(&mut app, busy()), 1);
+        assert_eq!(sent(&mut app, Err("refused".into())), 1, "sent again");
+        assert_eq!(sent(&mut app, Ok(serde_json::Value::Null)), 0, "not again");
     }
 
     #[test]

@@ -342,7 +342,9 @@ On a remote (`lbm-hook/src/remote`):
     the report it was made of — a reload it asked for is not read twice — and takes a
     read only when its outputs are those the agent's layout was made of
     (`OutputsSignature` in the state; read again otherwise, and the agent is asked to
-    read again too — `Refresh`, once every few seconds at most). A Discard and reload
+    read again too — `ReadDisplays`, a display event that rebuilds only if the
+    displays differ, once every few seconds at most; never `Refresh`, which rebuilds
+    whatever they are; an agent without the capability is not asked). A Discard and reload
     asked while a read cannot start is kept until a read is taken. The signature
     includes each output's rotation and refresh rate, and on Windows each monitor's
     profile identity (`source_id`), rotation and refresh rate; one Windows read of the
@@ -353,8 +355,9 @@ On a remote (`lbm-hook/src/remote`):
     `ApplyTopology`, decided on a fresh report read off the event loop and refused when
     none comes in time, when its revision is not the current one, or when the backend,
     the outputs or the panel each shows differ from those the layout was made of, the
-    edit adopted only once it passed, positions only (the layout's options as they are
-    then, never the document's); on Windows checked by the driver off the event loop,
+    edit adopted only once it passed, with the document's own per-layout options
+    (looping, algorithm, resistances) but the agent's global preferences, excluded list
+    and Enabled as they are then; on Windows checked by the driver off the event loop,
     then — unless the layout was made again meanwhile — the edit made again on the
     layout as it is and saved, then carried out, and the layout put back if the driver
     refuses it in the end; the outputs' list and `ChangeOutput`, run off the
@@ -366,7 +369,8 @@ On a remote (`lbm-hook/src/remote`):
     last report. One display change at a time: a monitor action, a topology change, the
     gaps and the engine's Start hold the displays from their checks to their last write,
     and a change or a preview asked meanwhile is refused (`another display change is
-    under way`). A Start that waited is sent only if no Start nor Stop came since, the
+    under way`; a live preview so refused is sent again by the window at its next
+    tick). A Start that waited is sent only if no Start nor Stop came since, the
     display is not off, and no display change was made meanwhile (the rebuild that
     change brings starts it again); its gaps are not opened once a Stop came. A
     `kscreen-doctor` has failed when it exits with an error, as well as when it says

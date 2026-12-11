@@ -5052,3 +5052,47 @@ async fn keeping_a_panels_inputs_apart_gives_the_remotes_half_its_zone() {
     let (zones, _) = load_after(&master.fake, handed).await;
     assert_eq!(on_the_laptop(&zones), 1, "{zones}");
 }
+
+/// The frontend asks the agent to read the displays again, as a display event would:
+/// unchanged, nothing is rebuilt and a preview runs on (#849 review: the window's
+/// `Refresh` rebuilt an unchanged desktop, ending the preview, every few seconds).
+#[tokio::test]
+async fn a_read_of_unchanged_displays_leaves_a_preview_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hook_endpoint, api_endpoint) = endpoints(&dir);
+    let fake = FakeHook::bind(&hook_endpoint).unwrap();
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, _listener) = listen(&api_endpoint);
+    let world = system_world(dir.path());
+    tokio::spawn(async move {
+        let mut agent = Agent::new(world, Timings::default(), hook, inputs).with_api(calls);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+    let mut frontend = Frontend::connect(&api_endpoint).await;
+    frontend.ask(json!({ "Method": "Subscribe" })).await;
+    let read = json!({ "Method": "ReadDisplays" });
+    let settled = || tokio::time::sleep(Duration::from_millis(1500));
+    // The first read is the first report of the displays: the layout is made of it.
+    assert_eq!(frontend.ask(read.clone()).await["Result"], Value::Null);
+    settled().await;
+    let state = frontend.ask(json!({ "Method": "Snapshot" })).await["Result"].clone();
+    let layout_id = state["LayoutId"].as_str().unwrap().to_owned();
+    let revision = state["LayoutRevision"].clone();
+
+    let edited = frontend_layout(dir.path());
+    let document = serde_json::to_value(lbm_store::LayoutDocument::of(&edited)).unwrap();
+    frontend
+        .ask(json!({ "Method": "Preview", "LayoutId": layout_id, "Document": document }))
+        .await;
+    frontend
+        .state(|s| s["Previewing"] == true && s["Engine"] == "Running")
+        .await;
+
+    assert_eq!(frontend.ask(read).await["Result"], Value::Null);
+    settled().await;
+    let state = frontend.ask(json!({ "Method": "Snapshot" })).await["Result"].clone();
+    assert_eq!(state["Previewing"], true, "{state}");
+    assert_eq!(state["LayoutRevision"], revision, "nothing rebuilt");
+    assert_eq!(loads(&fake), 1);
+}

@@ -1078,6 +1078,13 @@ impl<W: AgentWorld> Agent<W> {
                 self.handle(Input::Refresh);
                 Ok(serde_json::Value::Null)
             }
+            // A display event of the frontend's: a fresh report is asked for, and the
+            // signatures decide (#849 review: a Refresh here rebuilt an unchanged
+            // desktop, ending the preview, every few seconds).
+            Request::ReadDisplays => {
+                self.handle(Input::DisplayChanged);
+                Ok(serde_json::Value::Null)
+            }
             Request::Quit => {
                 // The tray's Quit (C#: QuitAsync): the hook leaves, then the agent.
                 eprintln!("[lbm-agent] -> Quit");
@@ -2713,7 +2720,7 @@ fn unavailable_now(said: Option<&str>, current: Option<&str>) -> Option<String> 
 type Reserved = tokio::sync::OwnedMutexGuard<()>;
 
 /// Why a display change is refused while another is under way.
-const DISPLAYS_BUSY: &str = "another display change is under way; try again once it is done";
+use lbm_ipc::displays::DISPLAYS_BUSY;
 
 /// A topology change checked off the event loop, to be saved and adopted on it before
 /// `apply` carries it out ([`crate::world::Applied::SaveThen`]).

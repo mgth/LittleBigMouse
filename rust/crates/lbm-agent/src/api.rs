@@ -126,6 +126,10 @@ pub const PROTOCOL: u32 = 3;
 /// - `SeparateInputs`: the `SetInputsSeparate` request and `SeparablePanels` in the
 ///   state: a panel two machines show through two inputs side by side
 ///   (picture-by-picture) kept as a monitor per input.
+/// - `ReadDisplays`: the request of that name — the displays read again, as a display
+///   event would, the layout made again only if they differ from those it was made of.
+///   Unlike `Refresh`, which rebuilds whatever they are (ending a preview and stopping
+///   an engine a disabled profile does not run).
 pub const CAPABILITIES: &[&str] = &[
     "IntrinsicSize",
     "MultiPc",
@@ -134,6 +138,7 @@ pub const CAPABILITIES: &[&str] = &[
     "PeerOverlayInput",
     "PeerDiscovery",
     "SeparateInputs",
+    "ReadDisplays",
 ];
 
 //==================//
@@ -296,6 +301,9 @@ pub enum Request {
     Stop,
     /// Rebuild the layout the automatic detection missed (#443).
     Refresh,
+    /// Read the displays again, as a display event: the layout is made again only if
+    /// they differ from those it was made of (capability `ReadDisplays`).
+    ReadDisplays,
     /// Leave: the hook, then the agent.
     Quit,
     /// Probe the agent's current/previewed zones (an XML `Probed` event).

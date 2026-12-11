@@ -703,14 +703,27 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
     }
 }
 
-/// `layout` with what `document` edits, positions only: the options are the layout's as
-/// they are — an excluded list saved, a Stop, after the frontend read its document —
-/// never the document's older ones, which saving the edit would write back (#849
-/// review). What a topology change saves, on Linux and on Windows.
+/// `layout` with what `document` edits: its monitors and its own options (looping, the
+/// algorithm, resistances), which the user changed and applied together. What the agent
+/// keeps for itself stays as it is now — the global preferences, the excluded list and
+/// Enabled, saved or stopped after the frontend read its document — never the
+/// document's older values, which saving the edit would write back (#849 review). What
+/// a topology change saves, on Linux and on Windows.
 pub(crate) fn positions_from(layout: &Layout, document: &LayoutDocument) -> Layout {
     let mut edited = layout.clone();
-    document.apply(&mut edited);
-    edited.options = layout.options.clone();
+    let own = LayoutDocument {
+        global_options: None,
+        excluded: None,
+        ..document.clone()
+    };
+    own.apply(&mut edited);
+    let now = &layout.options;
+    edited.edit_options(|o| {
+        o.enabled = now.enabled;
+        // Legacy per-layout copies of global preferences (read-only, see the mapper).
+        o.priority = now.priority.clone();
+        o.priority_unhooked = now.priority_unhooked.clone();
+    });
     edited
 }
 

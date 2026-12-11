@@ -69,16 +69,30 @@ mod tests {
         layout
     }
 
-    /// The document gives positions only: options saved after the frontend read it —
-    /// an excluded list, a Stop — are the layout's, kept (#849 review).
+    /// The document's own options are applied with its positions (#849 review: LoopX
+    /// was acknowledged and not saved); what the agent keeps — preferences, the excluded
+    /// list, Enabled, saved after the frontend read it — stays.
     #[test]
-    fn the_layouts_options_are_kept_over_the_documents() {
+    fn the_documents_layout_options_are_applied_and_the_agents_kept() {
         let mut current = layout();
-        let read = LayoutDocument::of(&current);
+        let mut wanted = current.clone();
+        wanted.edit_options(|o| {
+            o.loop_x = !o.loop_x;
+            o.algorithm = "Cross".into();
+        });
+        let read = LayoutDocument::of(&wanted);
         current.options.enabled = !current.options.enabled;
         current.options.excluded_list = vec!["game.exe".into()];
+        current.options.start_minimized = !current.options.start_minimized;
         let (edited, _) = prepare(&current, &read, false).unwrap();
-        assert_eq!(edited.options, current.options);
+        assert_eq!(edited.options.loop_x, wanted.options.loop_x);
+        assert_eq!(edited.options.algorithm, "Cross");
+        assert_eq!(edited.options.enabled, current.options.enabled);
+        assert_eq!(edited.options.excluded_list, current.options.excluded_list);
+        assert_eq!(
+            edited.options.start_minimized,
+            current.options.start_minimized
+        );
     }
 
     #[test]

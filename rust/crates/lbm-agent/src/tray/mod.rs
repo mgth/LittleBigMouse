@@ -136,9 +136,10 @@ pub struct TrayModel {
     on_screen: bool,
     /// What a click on the notice last shown does.
     clicked: Option<update::Command>,
-    /// What to tell the check once the shell displays the notice it accepted: Windows
-    /// may queue a balloon (the user away, quiet hours) and drop it unseen.
-    unseen: Option<update::Command>,
+    /// The notice the shell accepted, until it is displayed: Windows may queue a
+    /// balloon (the user away, quiet hours) and drop it unseen. Its acknowledgement is
+    /// sent once it is.
+    unseen: Option<Notice>,
 }
 
 impl TrayModel {
@@ -201,15 +202,23 @@ impl TrayModel {
     /// only once it is displayed ([`TrayModel::notice_displayed`]). Not called for a
     /// notice the shell refused, which the check then tells again at a later time.
     pub fn notice_shown(&mut self, notice: Notice) {
-        self.clicked = notice.click;
-        self.unseen = notice.shown;
+        self.clicked = notice.click.clone();
+        self.unseen = Some(notice);
         self.on_screen = true;
     }
 
     /// The notice the shell accepted is on screen (`NIN_BALLOONSHOW`): the check
-    /// hears it was told, once.
+    /// hears it was told, once. A copy of it waiting behind it goes: a daily check
+    /// tells again a notice the shell held queued (the session left running over a
+    /// weekend), and the user would otherwise see it twice.
     pub fn notice_displayed(&mut self) {
-        if let (Some(shown), Some(updates)) = (self.unseen.take(), &self.updates) {
+        let Some(displayed) = self.unseen.take() else {
+            return;
+        };
+        if self.notice.as_ref() == Some(&displayed) {
+            self.notice = None;
+        }
+        if let (Some(shown), Some(updates)) = (displayed.shown, &self.updates) {
             let _ = updates.send(shown);
         }
     }
@@ -588,6 +597,52 @@ mod tests {
         tray.notice_gone();
         tray.notice_displayed();
         assert!(commands.try_recv().is_err(), "never displayed, never told");
+
+        // Queued over a weekend, told again by the next daily check: once displayed,
+        // the copy waiting behind it goes. A different notice stays.
+        let offer = || Notice {
+            title: "Little Big Mouse 6.0.4 is available".to_owned(),
+            text: "Click to download and install it.".to_owned(),
+            warning: false,
+            click: Some(update::Command::Install(release("6.0.4"))),
+            shown: Some(update::Command::Offered(release("6.0.4").version)),
+        };
+        tray.tell(offer());
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
+        tray.tell(offer());
+        tray.notice_displayed();
+        assert_eq!(
+            commands.try_recv().ok(),
+            Some(update::Command::Offered(release("6.0.4").version))
+        );
+        tray.notice_gone();
+        assert_eq!(tray.next_notice(), None, "the copy went");
+        tray.tell(offer());
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
+        tray.tell(Notice {
+            title: "Little Big Mouse is up to date".to_owned(),
+            text: "Version 6.0.0".to_owned(),
+            warning: false,
+            click: None,
+            shown: None,
+        });
+        tray.notice_displayed();
+        let _ = commands.try_recv();
+        tray.notice_gone();
+        assert_eq!(
+            show(&mut tray).title,
+            "Little Big Mouse is up to date",
+            "another notice is kept"
+        );
+        // A copy behind a balloon dropped unseen is kept: it was never displayed.
+        tray.tell(offer());
+        let notice = show(&mut tray);
+        tray.notice_shown(notice);
+        tray.tell(offer());
+        tray.notice_gone();
+        assert_eq!(show(&mut tray), offer());
 
         // A click proves it was displayed, whatever the shell said before.
         tray.tell(Notice {

@@ -90,19 +90,12 @@ proves all of the above against them.
   6.x release is on top, the first must show a name that is not a version, and the second
   still the 5.x release.
 
-## Accepted risk: a 5.3.0 session that kept an earlier offer
+## Why a running 5.3 is not handed the 6.x installer
 
-Decided by the maintainer on 2026-12-11, against the alternatives of a separate release
-feed for 6.x or a first file that is not an executable.
-
-5.3.0-beta.1 and 5.3.0, and only they, keep one updater for the whole session (a
-singleton of their container), and their check stores the address of the list's first
-entry's first file *before* reading its name; a name they cannot read leaves the version
-found earlier in place. So a user who was offered a 5.x
-update, dismissed it, kept the application running until a 6.x release reached the top
-of the list, then chose *Check for update* again, sees the 5.x version in the window
-while its Update button downloads and runs the 6.x installer.
-
-It takes all four conditions at once, on versions that 5.7 replaces as soon as it is
-installed. 4.x and 5.0-beta1 to 5.2.3 build a new updater at each check, and 5.4.0 to
-5.6.0 skip what they cannot read: none of them is exposed.
+The 5.0 to 5.3.0 check stores the address of the list's first entry's first file *before*
+reading its name, and a name it cannot read leaves the version found earlier in place. It
+would offer a 5.x version and download the 6.x installer if the same updater checked
+twice. None does: 4.x to 5.2.3 build a new updater at each check, and 5.3.0-beta.1 and
+5.3.0 keep their container's single one for the check made at start only, the menu's
+*Check for update* locating the concrete `ApplicationUpdaterViewModel`, which the
+container builds anew each time (it is exported as `IApplicationUpdater` alone).

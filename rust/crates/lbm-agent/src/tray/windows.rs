@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use windows::core::{w, PCWSTR};
@@ -25,19 +26,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    SetMenuItemInfoW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, ICONINFO,
-    MENUITEMINFOW, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, SM_CXSMICON, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuItemInfoW, SetTimer, TrackPopupMenu, TranslateMessage,
+    CW_USEDEFAULT, HICON, ICONINFO, MENUITEMINFOW, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
+    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
-use super::{follow, Action, TrayModel};
+use super::{follow, Action, NextNotice, TrayModel};
 use crate::api::{self, Call};
 use crate::icons::{self, Badge, MenuIcon, Pixmap, TrayIcon};
 use crate::update::{Command, Notice};
@@ -49,6 +51,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_REDRAW: u32 = WM_APP + 2;
 /// The update check's: a notice waits in the model.
 const WM_NOTICE: u32 = WM_APP + 3;
+/// The timer that looks again at a notice held back by the balloon on screen.
+const NOTICE_TIMER: usize = 1;
 /// The icon's id within the window.
 const ICON_ID: u32 = 1;
 
@@ -229,7 +233,17 @@ fn refresh(window: HWND) -> bool {
     done
 }
 
-/// Shows the notice waiting in the model as the icon's balloon.
+/// `f` on the tray's model, if there is a tray.
+fn with_model(f: impl FnOnce(&mut TrayModel)) {
+    TRAY.with(|tray| {
+        if let Some(tray) = tray.borrow().as_ref() {
+            f(&mut tray.model.lock().unwrap_or_else(|p| p.into_inner()));
+        }
+    });
+}
+
+/// Shows the notice waiting in the model as the icon's balloon, unless one is still on
+/// screen ([`TrayModel::next_notice`]).
 fn show_notice(window: HWND) {
     TRAY.with(|tray| {
         let tray = tray.borrow();
@@ -237,8 +251,15 @@ fn show_notice(window: HWND) {
             return;
         };
         let mut model = tray.model.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(notice) = model.take_notice() else {
-            return;
+        let notice = match model.next_notice(Instant::now()) {
+            NextNotice::Nothing => return,
+            NextNotice::Wait(held) => {
+                let millis = u32::try_from(held.as_millis()).unwrap_or(u32::MAX).max(1);
+                // SAFETY: a timer of this thread's window; WM_TIMER brings it back here.
+                unsafe { SetTimer(window, NOTICE_TIMER, millis, None) };
+                return;
+            }
+            NextNotice::Show(notice) => *notice,
         };
         if !tray.shown {
             eprintln!(
@@ -263,7 +284,7 @@ fn show_notice(window: HWND) {
         fill(&mut data.szInfo, &notice.text);
         // SAFETY: a filled NOTIFYICONDATAW of this window's icon.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
-            model.notice_shown(notice);
+            model.notice_shown(notice, Instant::now());
         } else {
             eprintln!("[lbm-agent] {}: {} (not shown)", notice.title, notice.text);
         }
@@ -328,28 +349,36 @@ unsafe extern "system" fn window_procedure(
         WM_TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => act(Action::Open),
             WM_RBUTTONUP => menu(window),
-            NIN_BALLOONUSERCLICK => TRAY.with(|tray| {
-                if let Some(tray) = tray.borrow().as_ref() {
-                    tray.model
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .notice_clicked();
-                }
-            }),
+            NIN_BALLOONUSERCLICK => {
+                with_model(|model| model.notice_clicked());
+                show_notice(window);
+            }
+            NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE => {
+                with_model(|model| model.notice_gone());
+                show_notice(window);
+            }
             _ => {}
         },
         WM_REDRAW => {
             refresh(window);
         }
         WM_NOTICE => show_notice(window),
+        WM_TIMER if wparam.0 == NOTICE_TIMER => {
+            // SAFETY: the timer set by show_notice on this window.
+            let _ = unsafe { KillTimer(window, NOTICE_TIMER) };
+            show_notice(window);
+        }
         _ if Some(msg) == taskbar_created => {
-            // Explorer restarted: it has forgotten the icon, whatever we believed.
+            // Explorer restarted: it has forgotten the icon, whatever we believed, and
+            // any balloon with it.
             TRAY.with(|tray| {
                 if let Some(tray) = tray.borrow_mut().as_mut() {
                     tray.shown = false;
                 }
             });
+            with_model(|model| model.notice_gone());
             refresh(window);
+            show_notice(window);
         }
         WM_CLOSE => {
             notify(window, NIM_DELETE);

@@ -58,6 +58,15 @@ pub fn stop_marker(endpoint: &Path) -> PathBuf {
     endpoint.with_file_name(name)
 }
 
+static PROCESS_START: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
+
+/// When this process started, as far as a stop marker is concerned: `main` calls it
+/// first thing, before the display is opened, so that a stop issued while the window
+/// is still being created is newer than the window. Later calls return that moment.
+pub fn process_start() -> SystemTime {
+    *PROCESS_START.get_or_init(SystemTime::now)
+}
+
 /// Whether a stop was requested after `since`, per the marker beside `endpoint`.
 fn stopped_since(endpoint: &Path, since: SystemTime) -> bool {
     std::fs::metadata(stop_marker(endpoint))
@@ -84,7 +93,7 @@ impl Config {
                     Some(Launch {
                         program,
                         frontend,
-                        since: SystemTime::now(),
+                        since: process_start(),
                     })
                 })
             },

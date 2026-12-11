@@ -3712,6 +3712,9 @@ fn owned(gesture: Option<map::Gesture<'_>>) -> Option<Did> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Before anything opens the display: a stop issued from here on cancels this
+    // window's automatic agent launch (session::stop_marker).
+    lbm_app::session::process_start();
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--test-pattern-host") {
         std::process::exit(lbm_pattern::viewer::run(std::env::args().skip(2)));

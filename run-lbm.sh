@@ -19,6 +19,9 @@
 # stopped. An open Rust window is never closed behind your back: the launcher stops
 # and asks you to close it, since it may hold edits that only a save keeps.
 #
+# With LBM_AGENT_ENDPOINT set (connect-only, for isolated tests), no agent or hook is
+# stopped or started: the launcher builds and opens the window against that socket.
+#
 # Usage (from anywhere):
 #   ./run-lbm.sh [options]
 #
@@ -81,7 +84,11 @@ die()  { echo -e "${R}$*${N}" >&2; exit 1; }
 # running image as "<path> (deleted)".
 #
 # scan: one `find` lists "<pid> <exe>" for every process this user owns — one process
-# per scan, not one per PID. pids_of then filters a scan in the shell.
+# per scan, not one per PID. pids_of then filters a scan in the shell. That needs a find
+# with -uid and -printf (GNU, not BusyBox): checked once, before any signal, since an
+# empty listing from a find that refused would read as "nothing running".
+find /proc/self/exe -maxdepth 0 -uid "$UID" -printf '%h %l\n' 2>/dev/null | grep -q "^/proc/" \
+    || die "this launcher needs GNU find (-uid, -printf) to see LittleBigMouse's processes"
 scan() {
     find /proc -mindepth 2 -maxdepth 2 -name exe -uid "$UID" -printf '%h %l\n' 2>/dev/null
 }
@@ -105,8 +112,13 @@ running() { [[ -n "$(pids_of "$1")" ]]; }
 # Both residents from one scan.
 residents() { local listing; listing="$(scan)"; echo $(pids_of agent "$listing") $(pids_of hook "$listing"); }
 
-# Milliseconds since the epoch, without a fork (bash 5).
-now_ms() { local t="${EPOCHREALTIME/[.,]/}"; echo "${t:0:-3}"; }
+# Milliseconds since the epoch: without a fork on bash 5, from date on bash 4.4.
+if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    now_ms() { local t="${EPOCHREALTIME/[.,]/}"; echo "${t:0:-3}"; }
+else
+    now_ms() { date +%s%3N; }
+fi
+[[ "$(now_ms)" =~ ^[0-9]+$ ]] || die "no millisecond clock (bash 5, or GNU date)"
 
 # stop <label> <kind> <first signal>: signal, wait up to 5 s, then SIGTERM, then
 # SIGKILL. A first signal of WAIT sends nothing: the process was told to leave already.
@@ -156,9 +168,9 @@ MARKER="$ENDPOINT.stopped"
 SETTLE=1
 stop_resident() {
     local round hook_first deadline
-    if [[ -d "${MARKER%/*}" ]]; then
-        : >"$MARKER" || warn "could not write the stop marker $MARKER"
-    fi
+    # The data directory may not exist yet on a first run without XDG_RUNTIME_DIR.
+    mkdir -p "${MARKER%/*}" 2>/dev/null
+    : >"$MARKER" || warn "could not write the stop marker $MARKER"
     for round in 1 2 3; do
         hook_first=TERM
         running agent && hook_first=WAIT  # an agent there tells its hook to quit
@@ -183,7 +195,12 @@ window_note() {
     note "--replace-window to carry its layout draft over (other unsaved edits are lost)."
 }
 
+CONNECT_ONLY=0
+[[ -n "${LBM_AGENT_ENDPOINT:-}" ]] && CONNECT_ONLY=1
+
 if [[ "$STOP_ONLY" -ne 0 ]]; then
+    [[ "$CONNECT_ONLY" -eq 0 ]] \
+        || die "LBM_AGENT_ENDPOINT is set (connect-only): this launcher stops no agent in that mode"
     step "Stopping LittleBigMouse"
     # The agent this window would need to save: the running one, named before it
     # goes, else the one beside the window.
@@ -267,27 +284,39 @@ if [[ "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
     exit 1
 fi
 
-step "Stopping the running agent and hook"
-# The old Avalonia UI relaunches its daemon as long as it lives: it goes first.
-stop "old Avalonia UI" legacy-window TERM
-stop_resident || die "LittleBigMouse is not fully stopped: not launching on top of it"
+if [[ "$CONNECT_ONLY" -ne 0 ]]; then
+    # The window connects to the given socket and never starts an agent: neither does
+    # this launcher, and nothing running is stopped.
+    note "connect-only: LBM_AGENT_ENDPOINT=$LBM_AGENT_ENDPOINT — no agent stopped or started"
+    AGENT_PID=""
+else
+    step "Stopping the running agent and hook"
+    # The old Avalonia UI relaunches its daemon as long as it lives: it goes first.
+    stop "old Avalonia UI" legacy-window TERM
+    stop_resident || die "LittleBigMouse is not fully stopped: not launching on top of it"
 
-# The agent of this build, started here rather than left to the window: a window
-# opened meanwhile (from the desktop, while the stop ran) has spent its one launch on
-# the agent just stopped, and only connects. It finds this one by itself, as does the
-# new window below. The agent is ready once its socket is newer than the marker.
-step "Starting the agent  ($BIN_DIR/lbm-agent)"
-( cd "$BIN_DIR" && exec nohup ./lbm-agent --ui "$APP" </dev/null >/dev/null 2>&1 ) &
-disown
-AGENT_PID=$!
-deadline=$(( $(now_ms) + 10000 ))
-until [[ -S "$ENDPOINT" && ( ! -e "$MARKER" || "$ENDPOINT" -nt "$MARKER" ) ]]; do
-    kill -0 "$AGENT_PID" 2>/dev/null || die "the agent exited at once: see its log"
-    (( $(now_ms) < deadline )) || { warn "the agent is not listening at $ENDPOINT after 10 s"; break; }
-    sleep 0.1
-done
-note "pid $AGENT_PID — listening at $ENDPOINT"
-rm -f "$MARKER"
+    # The agent of this build, started here rather than left to the window: a window
+    # opened meanwhile (from the desktop, while the stop ran) has spent its one launch
+    # on the agent just stopped, and only connects. It finds this one by itself, as
+    # does the new window below. The agent is ready once its socket is newer than the
+    # marker.
+    step "Starting the agent  ($BIN_DIR/lbm-agent)"
+    ( cd "$BIN_DIR" && exec nohup ./lbm-agent --ui "$APP" </dev/null >/dev/null 2>&1 ) &
+    disown
+    AGENT_PID=$!
+    deadline=$(( $(now_ms) + 10000 ))
+    until [[ -S "$ENDPOINT" && "$ENDPOINT" -nt "$MARKER" ]]; do
+        kill -0 "$AGENT_PID" 2>/dev/null || die "the agent exited at once: see its log"
+        if (( $(now_ms) >= deadline )); then
+            warn "the agent is not listening at $ENDPOINT after 10 s: stopping it"
+            stop "agent" agent TERM
+            die "the agent did not start: see its log"
+        fi
+        sleep 0.1
+    done
+    note "pid $AGENT_PID — listening at $ENDPOINT"
+    rm -f "$MARKER"
+fi
 
 # --replace only when asked: the open window hands its layout draft to the new one
 # and closes. Without it, a window opened in the last instant is activated rather than
@@ -300,7 +329,22 @@ else
     step "Launching LittleBigMouse  ($APP)"
 fi
 nohup "${LAUNCH[@]}" >"$LOG" 2>&1 &
+WINDOW_PID=$!
 disown
-note "pid $! — window log: $LOG"
+# The window is up once it has lasted a few seconds; one that exits at once has
+# either handed over to a window already open (which then remains) or failed.
+deadline=$(( $(now_ms) + 3000 ))
+while (( $(now_ms) < deadline )) && kill -0 "$WINDOW_PID" 2>/dev/null; do sleep 0.1; done
+if kill -0 "$WINDOW_PID" 2>/dev/null; then
+    note "pid $WINDOW_PID — window log: $LOG"
+elif running rust-window; then
+    note "the open window (pid $(echo $(pids_of rust-window))) took over"
+else
+    warn "the window exited at once — its log ($LOG) ends with:"
+    tail -n 5 "$LOG" | sed 's/^/      /'
+    # The agent started for it would hold the mice with no window to show it.
+    [[ -n "$AGENT_PID" ]] && stop "agent" agent TERM
+    die "LittleBigMouse did not start"
+fi
 
 echo -e "\n${G}Done.${N}"

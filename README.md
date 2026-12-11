@@ -142,7 +142,8 @@ daemon (`lbm-hook`), and opens the window, `lbm-app`, all from `rust/target/rele
 log. `./run-lbm.sh --no-launch` only builds, `-c Debug` uses the debug profile, and
 `./run-lbm.sh --stop` stops the agent and the hook. The launcher never closes an open
 window for you, since it may hold unsaved edits: close it first, or pass
-`--replace-window` to carry its layout draft over. The `v6` branch is the
+`--replace-window` to carry its layout draft over. With `LBM_AGENT_ENDPOINT` set, the launcher only
+opens the window against that socket, without stopping or starting any agent. The `v6` branch is the
 one with the Rust window; the default branch still builds the 5.x application.
 
 ### Tests

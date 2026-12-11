@@ -49,7 +49,7 @@ async fn main() -> ExitCode {
 
     let mut service = Service::new(PathBuf::from(directory), Setup::new(None));
     let mut notices = service.take_notices().expect("the notices, once");
-    service.local_displays(discovery.peer_displays());
+    service.local_displays(discovery.peer_displays(&discovery.report()));
     let on = service.request(PeerRequest::Set {
         enabled: true,
         port: Some(port),

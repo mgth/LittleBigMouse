@@ -1,10 +1,11 @@
 //! The process-wide reader of this machine's outputs ([`lbm_display::linux::Reader`]):
-//! the tools are never run on the reader's thread, a read waits its budget at most, and a
-//! report that came too late for it, and differs, is said (#849 review: five seconds of
-//! a `kscreen-doctor` or an xrandr that did not answer held the agent's event loop at
-//! every read).
+//! the tools are never run on the reader's thread, a read takes the last report at once
+//! or waits for a fresh one, and every report that changes is said, whoever read it
+//! (#849 review: a `kscreen-doctor` or an xrandr that did not answer held the agent's
+//! event loop; a second reader kept a late report from being said).
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,8 +40,10 @@ struct Session {
     kscreen_answers: Mutex<bool>,
     /// While held, a question to `kscreen-doctor` does not return.
     kscreen_stall: Arc<Mutex<()>>,
-    /// While held, a question to xrandr does not return.
+    /// While held, a question to xrandr does not return (having read the connector).
     xrandr_stall: Arc<Mutex<()>>,
+    /// The connector xrandr reports.
+    xrandr_output: Mutex<String>,
     kscreen_asked: AtomicUsize,
 }
 
@@ -55,121 +58,168 @@ impl Sources for Shared {
         let _held = self.0.kscreen_stall.lock().unwrap();
         (*self.0.kscreen_answers.lock().unwrap()).then(|| Some(vec![output("KDE-panel")]))
     }
+    /// Reads the connector, then stalls while held: a probe held there has read
+    /// what it reports.
     fn xrandr(&self) -> Option<Vec<LinuxMonitor>> {
+        let read = self.0.xrandr_output.lock().unwrap().clone();
         let _held = self.0.xrandr_stall.lock().unwrap();
-        Some(vec![output("DP-1")])
+        Some(vec![output(&read)])
     }
 }
 
-const BUDGET: Duration = Duration::from_millis(100);
-
-fn wait_settled(reader: &Reader<Shared>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !reader.settled() {
-        assert!(Instant::now() < deadline, "the probe never ended");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn session(kde: bool) -> Arc<Session> {
+    let session = Session {
+        kde,
+        ..Default::default()
+    };
+    *session.xrandr_output.lock().unwrap() = "DP-1".to_owned();
+    Arc::new(session)
 }
 
-/// `n` reads, on a thread of their own: one that waited for a stalled tool would wait
-/// for the test to let go, and must fail rather than hang. How long they took.
-fn reads(reader: &Arc<Reader<Shared>>, n: usize) -> (Vec<Option<Backend>>, Duration) {
-    let (done, finished) = std::sync::mpsc::channel();
-    let reading = Arc::clone(reader);
+/// The reader, and what its callback says: one message per change of the report.
+fn reader(session: &Arc<Session>) -> (Arc<Reader<Shared>>, Receiver<()>) {
+    let reader = Arc::new(Reader::new(Shared(session.clone())));
+    let (said, changes) = channel();
+    let said = Mutex::new(said);
+    reader.on_change(move || {
+        let _ = said.lock().unwrap().send(());
+    });
+    (reader, changes)
+}
+
+/// The next change said, within a second.
+fn said(changes: &Receiver<()>) {
+    changes
+        .recv_timeout(Duration::from_secs(1))
+        .expect("a change of the report is said");
+}
+
+fn nothing_more(changes: &Receiver<()>) {
+    assert!(
+        changes.recv_timeout(Duration::from_millis(100)).is_err(),
+        "no change, nothing said"
+    );
+}
+
+/// `f` on a thread of its own: one that waited for a stalled tool would wait for the
+/// test to let go, and must fail rather than hang.
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, finished) = channel();
     std::thread::spawn(move || {
-        let started = Instant::now();
-        let backends: Vec<_> = (0..n).map(|_| reading.report().0).collect();
-        let _ = done.send((backends, started.elapsed()));
+        let _ = done.send(f());
     });
     finished
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(limit)
         .expect("a read waited for a stalled tool")
 }
 
-fn kde() -> Arc<Session> {
-    Arc::new(Session {
-        kde: true,
-        ..Default::default()
-    })
+#[test]
+fn a_read_never_waits_for_the_tools_and_every_change_is_said() {
+    let session = session(true);
+    let (reader, changes) = reader(&session);
+
+    // Stalled from the first read: the reads have the outputs unknown, at once.
+    let held = session.kscreen_stall.lock().unwrap();
+    let reading = reader.clone();
+    let reports = within(Duration::from_millis(500), move || {
+        (0..3).map(|_| reading.latest().1).collect::<Vec<_>>()
+    });
+    assert_eq!(reports, vec![(None, None); 3]);
+    drop(held);
+    // KScreen silent, xrandr reports: a change, said though no read waits for it.
+    said(&changes);
+    assert_eq!(reader.latest().1 .0, Some(Backend::XRandR));
 }
 
 #[test]
-fn a_stalled_kscreen_is_never_waited_for_past_the_budget_and_its_return_is_said() {
-    let session = kde();
-    let reader = Arc::new(Reader::new(Shared(session.clone()), BUDGET));
-    let changes = Arc::new(AtomicUsize::new(0));
-    let counted = changes.clone();
-    reader.on_change(move || {
-        counted.fetch_add(1, SeqCst);
+fn a_silent_kscreen_holds_back_no_probe_and_its_return_is_said() {
+    let session = session(true);
+    let (reader, changes) = reader(&session);
+    assert_eq!(
+        reader.fresh(Duration::from_secs(1)).unwrap().0,
+        Some(Backend::XRandR)
+    );
+    said(&changes);
+
+    // Asked again on its own thread, stalled there: a hotplug's fresh xrandr samples
+    // come all the same (#849 review).
+    let held = session.kscreen_stall.lock().unwrap();
+    *session.xrandr_output.lock().unwrap() = "HDMI-9".to_owned();
+    let reading = reader.clone();
+    let fresh = within(Duration::from_secs(1), move || {
+        reading.fresh(Duration::from_millis(500))
     });
+    assert_eq!(fresh.unwrap().1.unwrap()[0].connector_name, "HDMI-9");
+    said(&changes);
 
-    // Stalled from the first read: the read gives up after its budget, the outputs
-    // unknown; xrandr's report, made after, is said.
-    let held = session.kscreen_stall.lock().unwrap();
-    let (backends, took) = reads(&reader, 2);
-    assert!(took < BUDGET * 4, "two reads took {took:?}");
-    assert_eq!(backends, [None, None], "nothing was reported yet");
-    drop(held);
-    wait_settled(&reader);
-    assert_eq!(changes.load(SeqCst), 1, "xrandr's late report is said");
-    assert_eq!(reader.report().0, Some(Backend::XRandR));
-
-    // Silent now: xrandr first, at once; kscreen asked again after it, one question at
-    // a time.
-    let held = session.kscreen_stall.lock().unwrap();
-    let asked = session.kscreen_asked.load(SeqCst);
-    let (backends, took) = reads(&reader, 3);
-    assert_eq!(backends, [Some(Backend::XRandR); 3]);
-    assert!(took < BUDGET * 4, "three reads took {took:?}");
-    // It answers at last: the reader says so, and the next read is KScreen's.
+    // It answers at last: a probe is started, whose report is KScreen's, and said.
     *session.kscreen_answers.lock().unwrap() = true;
     drop(held);
-    wait_settled(&reader);
-    assert_eq!(
-        session.kscreen_asked.load(SeqCst),
-        asked + 1,
-        "one question at a time"
-    );
-    assert_eq!(changes.load(SeqCst), 2, "KScreen answering again is said");
-    let (backend, report) = reader.report();
+    said(&changes);
+    let (backend, report) = reader.latest().1;
     assert_eq!(backend, Some(Backend::KScreen));
     assert_eq!(report.unwrap()[0].connector_name, "KDE-panel");
-    wait_settled(&reader);
-    assert_eq!(
-        changes.load(SeqCst),
-        2,
-        "a report the read was given is not said"
-    );
 }
 
 #[test]
-fn a_stalled_xrandr_is_never_waited_for_past_the_budget() {
-    let session = Arc::new(Session::default());
-    let reader = Arc::new(Reader::new(Shared(session.clone()), BUDGET));
-    assert_eq!(reader.report().0, Some(Backend::XRandR));
+fn a_fresh_read_waits_for_a_probe_started_after_it_and_no_longer_than_asked() {
+    let session = session(false);
+    let (reader, changes) = reader(&session);
+    reader.fresh(Duration::from_secs(1)).unwrap();
+    said(&changes);
+
     let held = session.xrandr_stall.lock().unwrap();
-    let (backends, took) = reads(&reader, 2);
-    // The last report there is, at once.
-    assert_eq!(backends, [Some(Backend::XRandR); 2]);
-    assert!(took < BUDGET * 4, "two reads took {took:?}");
+    let started = Instant::now();
+    assert_eq!(
+        reader.fresh(Duration::from_millis(100)),
+        None,
+        "none in time"
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+    // The last report stands meanwhile, at once.
+    assert_eq!(reader.latest().1 .1.unwrap()[0].connector_name, "DP-1");
+    *session.xrandr_output.lock().unwrap() = "HDMI-9".to_owned();
+    // Asked while that probe, which read DP-1, still runs: the fresh read is the one
+    // started after it, which has the change.
+    let reading = reader.clone();
+    let fresh = std::thread::spawn(move || reading.fresh(Duration::from_secs(2)));
+    std::thread::sleep(Duration::from_millis(50));
     drop(held);
-    wait_settled(&reader);
+    let fresh = fresh.join().unwrap().unwrap();
+    assert_eq!(fresh.1.unwrap()[0].connector_name, "HDMI-9");
 }
 
 #[test]
-fn a_kscreen_that_answers_is_asked_at_every_read() {
-    let session = kde();
+fn a_report_read_by_another_reader_first_is_said_all_the_same() {
+    let session = session(false);
+    let (reader, changes) = reader(&session);
+    reader.fresh(Duration::from_secs(1)).unwrap();
+    said(&changes);
+    nothing_more(&changes);
+
+    // A change, read by one reader before anything else: said all the same (#849
+    // review: a second reader consumed it, and the layout kept the old one).
+    *session.xrandr_output.lock().unwrap() = "HDMI-9".to_owned();
+    let fresh = reader.fresh(Duration::from_secs(1)).unwrap();
+    assert_eq!(fresh.1.unwrap()[0].connector_name, "HDMI-9");
+    said(&changes);
+    // The same report again: nothing to say.
+    reader.fresh(Duration::from_secs(1)).unwrap();
+    nothing_more(&changes);
+}
+
+#[test]
+fn a_kscreen_that_answers_is_asked_at_every_probe() {
+    let session = session(true);
     *session.kscreen_answers.lock().unwrap() = true;
-    let reader = Reader::new(Shared(session.clone()), BUDGET);
-    let changes = Arc::new(AtomicUsize::new(0));
-    let counted = changes.clone();
-    reader.on_change(move || {
-        counted.fetch_add(1, SeqCst);
-    });
+    let (reader, changes) = reader(&session);
     for _ in 0..3 {
-        assert_eq!(reader.report().0, Some(Backend::KScreen));
-        wait_settled(&reader);
+        assert_eq!(
+            reader.fresh(Duration::from_secs(1)).unwrap().0,
+            Some(Backend::KScreen)
+        );
     }
     assert_eq!(session.kscreen_asked.load(SeqCst), 3);
-    assert_eq!(changes.load(SeqCst), 0, "every report was the read's");
+    said(&changes);
+    nothing_more(&changes);
 }

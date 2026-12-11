@@ -50,6 +50,12 @@ struct Screen {
 
 /// Background results. Screens arrive before the wallpaper decoding completes.
 enum Found {
+    /// A report of this machine's outputs differs from the one before it
+    /// (`lbm_display::linux::on_report_changed`): what the layout was read from may be
+    /// out of date, and the displays are read again — the window's read included, which
+    /// a report coming later than it would otherwise leave as it was (#849 review: the
+    /// window kept xrandr's 1920 logical pixels while KScreen reported 1280).
+    ReportChanged,
     /// The detected layout; the window derives its frames in the current view mode.
     Displays {
         generation: u64,
@@ -382,12 +388,15 @@ fn detect(
     #[cfg(not(windows))]
     let built = {
         // The backend that answers now and its report, as the agent reads them
-        // (`lbm_display::linux::report_now`): `None` when no backend answers or the one
-        // that does fails, when this machine's screens are unknown and the fallback
+        // (`lbm_display::linux::report_fresh`): `None` when no backend answers or the
+        // one that does fails, when this machine's screens are unknown and the fallback
         // output stands for them (`linux::reported_or_fallback`). This read is off the
-        // window's thread, and waits for the tools as long as their deadlines.
+        // window's thread, and waits for a fresh report as long as the tools' deadlines;
+        // the last one there is past that. A later report that differs reads them again
+        // (`Found::ReportChanged`).
         let (backend, reported) =
-            lbm_display::linux::report_within(std::time::Duration::from_secs(12));
+            lbm_display::linux::report_fresh(std::time::Duration::from_secs(12))
+                .unwrap_or_else(lbm_display::linux::report_now);
         let outputs = reported.clone().unwrap_or_default();
         for output in &outputs {
             let mut report = lbm_display::linux::display_json(output);
@@ -592,7 +601,21 @@ fn screens_of(layout: &Layout, mode: lbm_ui::mode::Mode) -> Vec<Screen> {
 
 impl App {
     fn new(ctx: egui::Context) -> Self {
-        Self::with_config(ctx, lbm_app::session::Config::for_session())
+        let app = Self::with_config(ctx.clone(), lbm_app::session::Config::for_session());
+        #[cfg(not(windows))]
+        {
+            let changed = std::sync::Mutex::new(app.found.clone());
+            lbm_display::linux::on_report_changed(move || {
+                let sent = changed
+                    .lock()
+                    .map(|found| found.send(Found::ReportChanged).is_ok())
+                    .unwrap_or(false);
+                if sent {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        app
     }
 
     fn with_config(ctx: egui::Context, config: Option<lbm_app::session::Config>) -> Self {
@@ -840,11 +863,17 @@ impl App {
     }
 
     /// The configuration of the agent this window is connected to, when it says where it
-    /// reads ([`Self::store`]). `None` without an agent, and with an agent that does not
-    /// say (protocol 3 before `ConfigDir`): it may read another directory than the
-    /// default one, and nothing made over one is replayed into it (#849 review).
+    /// reads both ([`Self::store`]): its profiles' folder and its excluded-processes
+    /// file. `None` without an agent, and with an agent that does not say both (protocol
+    /// 3 before `ConfigDir`, or one that says the folder only): it may read another
+    /// directory or another file than the default ones, and nothing made over one is
+    /// written into it (#849 review: a queued exclusion list replayed on the folder's
+    /// word alone).
     fn agent_store(&self) -> Option<String> {
-        (self.requests.is_some() && self.agent.config_dir.is_some()).then(|| self.store())
+        (self.requests.is_some()
+            && self.agent.config_dir.is_some()
+            && self.agent.excluded_file.is_some())
+        .then(|| self.store())
     }
 
     /// The excluded-processes file this window reads: the agent's, as it says, else the
@@ -1401,8 +1430,8 @@ impl App {
     /// The draft the window this one replaces handed over, applied to `layout`, read
     /// from `store`: only when both are the ones it was made over. The same layout id
     /// in another agent configuration is another profile (#849 review). A draft from a
-    /// window that predates `Store` was made over the default configuration, the only
-    /// one such a window reads.
+    /// without `Store` is not restored: windows that read other configurations already
+    /// sent none, so its absence does not say the default one (#849 review).
     ///
     /// `established`: `store` is the configuration of the agent this window is
     /// connected to, as it says. Until then the draft is kept, not judged: a read made
@@ -1419,11 +1448,7 @@ impl App {
         if draft["LayoutId"].as_str() != Some(layout.id.as_str()) {
             return;
         }
-        let made_over = draft["Store"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(default_store);
-        if made_over != store {
+        if draft["Store"].as_str() != Some(store) {
             return;
         }
         if let Ok(document) =
@@ -1573,6 +1598,19 @@ impl App {
     fn send_pending_options(&mut self) {
         if self.requests.is_none() {
             return;
+        }
+        // Where the changes were made against where they would be written, before each
+        // write: an agent that does not say where it reads is written nothing — not the
+        // excluded list this window read from the default file over an agent's other
+        // one (#849 review).
+        if self
+            .pending_options
+            .connected_to(self.agent_store().as_deref())
+        {
+            eprintln!(
+                "[lbm-app] settings changed over another agent configuration than the \
+                 agent's, or one it does not say, were not sent"
+            );
         }
         if let Some((method, extra)) = self.pending_options.request() {
             let id = self.send(method, extra);
@@ -3427,6 +3465,9 @@ impl eframe::App for App {
                         self.display_error = None;
                     }
                     Found::Session(event) => self.session_event(event),
+                    // The same path a hotplug takes: an unsaved edit is kept until the
+                    // user chooses to reload.
+                    Found::ReportChanged => self.refresh.invalidate(),
                     Found::DetectionFailed { generation } => {
                         if self.detecting == Some(generation) {
                             self.detecting = None;
@@ -4069,8 +4110,8 @@ fn main() -> eframe::Result<()> {
 }
 
 /// The default agent configuration, as [`lbm_app::refresh::store_key`] says it: the one
-/// an agent started without `--config-dir` reads, and the only one windows before
-/// `Store` read.
+/// an agent started without `--config-dir` reads.
+#[cfg(test)]
 fn default_store() -> String {
     lbm_app::refresh::store_key(
         &lbm_store::lbm_paths::config_dir(),
@@ -4120,7 +4161,18 @@ mod lifecycle_tests {
             "Selected": monitor,
             "Mode": "size",
         });
-        // A window before `Store` read the default configuration only.
+        // A draft that does not say where it was made over: not restored, even over the
+        // default configuration — windows that read another one already sent no `Store`
+        // (#849 review).
+        let mut unsaid = loaded.clone();
+        let before = lbm_app::settings::document(&unsaid);
+        app.replacement_draft = Some(draft.clone());
+        app.restore_replacement_draft(&mut unsaid, &default_store(), true);
+        assert_eq!(lbm_app::settings::document(&unsaid), before);
+        assert!(app.replacement_draft.is_none(), "dropped, not kept");
+
+        let mut draft = draft;
+        draft["Store"] = default_store().into();
         app.replacement_draft = Some(draft.clone());
         app.restore_replacement_draft(&mut loaded, &default_store(), true);
         assert!(
@@ -4146,8 +4198,8 @@ mod lifecycle_tests {
         app.restore_replacement_draft(&mut other, &default_store(), true);
         assert_eq!(lbm_app::settings::document(&other), before);
 
-        // Nor is it applied to the same id in another configuration than the default
-        // one (#849 review).
+        // Nor is it applied to the same id in another configuration than the one it
+        // was made over (#849 review).
         let mut elsewhere = Layout::new(LayoutOptions::default());
         lbm_layout::linux::populate(&mut elsewhere, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
         assert_eq!(elsewhere.id, edited.id);
@@ -4897,7 +4949,13 @@ mod lifecycle_tests {
         };
         // An agent that does not say where it reads (protocol 3 before `ConfigDir`) may
         // read another directory: nothing is replayed into it (#849 review).
-        for (agent, sent) in [("elsewhere", 0), ("same", 1), ("unsaid", 0)] {
+        // Nor into one that says its folder only: its excluded list may be elsewhere.
+        for (agent, sent) in [
+            ("elsewhere", 0),
+            ("same", 1),
+            ("unsaid", 0),
+            ("folder only", 0),
+        ] {
             let mut app = App::with_config(egui::Context::default(), None);
             let mut layout = Layout::new(LayoutOptions::default());
             layout.id = "A".into();
@@ -4915,12 +4973,14 @@ mod lifecycle_tests {
                 "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true});
             let paths: Option<(std::path::PathBuf, std::path::PathBuf)> = match agent {
                 "elsewhere" => Some(("/elsewhere/config".into(), "/elsewhere/Excluded.txt".into())),
-                "same" => Some((app.config_dir(), app.excluded_file())),
+                "same" | "folder only" => Some((app.config_dir(), app.excluded_file())),
                 _ => None,
             };
             if let Some((config, excluded)) = paths {
                 snapshot["ConfigDir"] = json!(config);
-                snapshot["ExcludedFile"] = json!(excluded);
+                if agent != "folder only" {
+                    snapshot["ExcludedFile"] = json!(excluded);
+                }
             }
             let (requests, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             app.session_event(Event::Connected {
@@ -4929,6 +4989,54 @@ mod lifecycle_tests {
                 capabilities: Vec::new(),
             });
             assert_eq!(saves(&mut receiver), sent, "agent: {agent}");
+        }
+    }
+
+    /// The excluded list edited while connected to an agent that does not say where it
+    /// keeps it is not written: the list this window shows was read from the default
+    /// file, and the agent's may be another (#849 review: the whole default list went
+    /// out in SaveOptions). An agent that says both of its paths is written to.
+    #[test]
+    fn an_exclusion_edited_over_an_agent_that_does_not_say_its_file_is_not_written() {
+        for (agent, sent) in [("unsaid", 0), ("folder only", 0), ("same", 1)] {
+            let mut app = App::with_config(egui::Context::default(), None);
+            let mut layout = Layout::new(LayoutOptions::default());
+            layout.id = "A".into();
+            app.saved = Some(lbm_app::saved::Reference::of(&layout));
+            app.layout = Some(Box::new(layout));
+            let mut snapshot = json!({"LayoutId":"A", "LayoutRevision":1,
+                "DisplaySignature":"1920x1080", "Engine":"Running", "HookConnected":true});
+            if agent != "unsaid" {
+                snapshot["ConfigDir"] = json!(app.config_dir());
+            }
+            if agent == "same" {
+                snapshot["ExcludedFile"] = json!(app.excluded_file());
+            }
+            let (requests, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            app.session_event(Event::Connected {
+                requests,
+                snapshot,
+                capabilities: Vec::new(),
+            });
+            while receiver.try_recv().is_ok() {}
+
+            app.excluded = Some(vec![r"\steamapps\".to_owned()]);
+            let before = app.layout.as_ref().unwrap().options.clone();
+            app.save_options(&before, true);
+            let mut written = Vec::new();
+            while let Ok((_, method, extra)) = receiver.try_recv() {
+                if method == "SaveOptions" {
+                    written.push(extra);
+                }
+            }
+            assert_eq!(written.len(), sent, "agent: {agent}");
+            if sent == 1 {
+                assert_eq!(written[0]["Excluded"], json!([r"\steamapps\"]));
+            }
+            assert!(
+                app.pending_options.is_empty() || sent == 1,
+                "nothing kept to replay"
+            );
         }
     }
 

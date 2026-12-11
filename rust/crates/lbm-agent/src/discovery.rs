@@ -4,12 +4,23 @@
 
 use std::io;
 
-use lbm_display::linux::{display_signature, Backend};
+use lbm_display::linux::{backend_signature, Backend, Report};
 use lbm_layout::linux::LinuxMonitor;
 use lbm_layout::model::Layout;
 
 /// [`Discovery::signature`] when no backend answers: no output's connector name.
 pub const UNANSWERED: &str = "?unanswered";
+
+/// How long a command waits for a fresh report of the outputs it acts on.
+pub const COMMAND_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A read of the outputs as they are now, run off the event loop
+/// ([`Discovery::fresh_probe`]).
+pub type FreshProbe = Box<dyn FnOnce() -> Option<Report> + Send>;
+
+/// A read of the outputs' positions under KScreen, as they are now
+/// ([`Discovery::kscreen_reader`]).
+pub type KScreenReader = Box<dyn Fn() -> Option<Vec<LinuxMonitor>> + Send>;
 
 /// How the agent finds the displays.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,22 +52,43 @@ impl Discovery {
         Discovery::LinuxNow
     }
 
-    /// The Linux backend to act through (a topology change, the outputs' actions): the
-    /// one given, or the one that answers now. `None` for described or fallback outputs
-    /// — every test's — which have no compositor to move.
+    /// The Linux backend to act through (the outputs' actions): the one given, or the
+    /// one that answered last. `None` for described or fallback outputs — every test's —
+    /// which have no compositor to move.
     pub fn backend(&self) -> Option<Backend> {
         self.report().0
     }
 
-    /// The backend that answers now, with its report: the same read as the layout's
-    /// ([`Self::populate_merged`]). What a topology change checks its targets against,
-    /// since the outputs it names come from the layout, made through the backend that
-    /// answered then (#849 review).
-    pub fn report(&self) -> (Option<Backend>, Option<Vec<LinuxMonitor>>) {
+    /// The backend that answered last, with its report, at once: what a layout is made
+    /// of ([`Self::populate_merged`]) and what the settle loop samples. Never waits for
+    /// the tools (`lbm_display::linux::report_now`): what acts on the outputs asks for a
+    /// fresh one instead ([`Self::fresh_probe`]).
+    pub fn report(&self) -> Report {
         match self {
             Discovery::Linux(backend) => (Some(*backend), self.reported()),
             Discovery::LinuxNow => lbm_display::linux::report_now(),
             _ => (None, self.reported()),
+        }
+    }
+
+    /// How to read the outputs as they are now, off the event loop: what a command that
+    /// acts on them checks its targets against, and the gaps their positions, rather than
+    /// the last report there is, which may be out of date (#849 review: Apply authorized
+    /// from a report of an output gone since; the gap journal deleted, or restored over
+    /// the user's move, from one). The probe gives `None` when the tools did not answer
+    /// in time. `None` for described or fallback outputs, read at once anyway.
+    pub fn fresh_probe(&self) -> Option<FreshProbe> {
+        match *self {
+            Discovery::LinuxNow => Some(Box::new(|| {
+                lbm_display::linux::report_fresh(COMMAND_BUDGET)
+            })),
+            Discovery::Linux(backend) => Some(Box::new(move || {
+                backend
+                    .query()
+                    .ok()
+                    .map(|outputs| (Some(backend), Some(outputs)))
+            })),
+            _ => None,
         }
     }
 
@@ -65,67 +97,100 @@ impl Discovery {
     /// the layout it gives (the fallback output) is another than a report of none
     /// gives, and the change between the two has to be one the settle loop rebuilds on.
     pub fn signature(&self) -> String {
-        self.signature_and_panels(false).0
+        self.signature_and_panels(None).0
     }
 
-    /// [`Self::signature`], with the panel each of this machine's outputs shows when
-    /// `with_panels` asks for them, from one query of the system: `output=key` lines,
-    /// in output order, for the outputs whose panel has a key.
+    /// How to read the outputs' positions under KScreen as they are now, off the event
+    /// loop, as often as needed: what the gaps are opened and closed from. `None` from
+    /// the reader when the report that came is not KScreen's, or none came in time —
+    /// the positions are unknown then, never taken from a report that may be out of
+    /// date (#849 review: the journal deleted on a read that gave none, an output put
+    /// back over the user's move from one). `None` without a KScreen to read.
+    pub fn kscreen_reader(&self) -> Option<KScreenReader> {
+        match *self {
+            Discovery::LinuxNow => Some(Box::new(|| {
+                match lbm_display::linux::report_fresh(COMMAND_BUDGET) {
+                    Some((Some(Backend::KScreen), Some(outputs))) => Some(outputs),
+                    _ => None,
+                }
+            })),
+            Discovery::Linux(Backend::KScreen) => Some(Box::new(|| Backend::KScreen.query().ok())),
+            Discovery::Given(outputs) => Some(Box::new(move || Some(outputs.to_vec()))),
+            _ => None,
+        }
+    }
+
+    /// [`Self::signature`] of `report` — the last one there is when `None` — with the
+    /// panel each of this machine's outputs shows: `output=panel` lines, in output
+    /// order ([`panel_line`]).
     ///
     /// The signature says where the outputs are, not which panel each is: a panel
     /// replaced by another on the same output at the same geometry leaves it as it
-    /// was, and so do two panels swapped between two outputs; with a remote or a panel
-    /// kept apart, the layout made of them is another (#849 review). Asked for then
-    /// only: on Windows it is a walk of the device tree, which the signature, read at
-    /// every settle sample, otherwise spares.
-    pub fn signature_and_panels(&self, with_panels: bool) -> (String, Vec<String>) {
+    /// was, and so do two panels swapped between two outputs; the layout made of them
+    /// is another, and so is what this machine publishes to a master (#849 review). On
+    /// Windows a walk of the device tree, `report` unused.
+    pub fn signature_and_panels(&self, report: Option<&Report>) -> (String, Vec<String>) {
         match self {
             #[cfg(windows)]
-            Discovery::Windows => {
-                (
-                    lbm_display::windows::current_display_signature(),
-                    match with_panels {
-                        false => Vec::new(),
-                        true => match lbm_display::windows::discover() {
-                            Ok(tree) => panels_by_output(tree.layout_input().iter().map(|m| {
-                                (
-                                    m.id.clone(),
-                                    m.edid.as_ref().and_then(|e| {
-                                        panel_line(
-                                            e.panel_key(),
-                                            e.manufacturer_code.as_deref(),
-                                            e.product_code.as_deref(),
-                                        )
-                                    }),
+            Discovery::Windows => (
+                lbm_display::windows::current_display_signature(),
+                match lbm_display::windows::discover() {
+                    Ok(tree) => panels_by_output(tree.layout_input().iter().map(|m| {
+                        (
+                            m.id.clone(),
+                            m.edid.as_ref().and_then(|e| {
+                                panel_line(
+                                    e.panel_key(),
+                                    e.manufacturer_code.as_deref(),
+                                    e.product_code.as_deref(),
+                                    None,
                                 )
-                            })),
-                            // Unknown, as the signature of a backend that does not answer.
-                            Err(_) => vec![UNANSWERED.to_owned()],
-                        },
-                    },
-                )
-            }
-            _ => match self.report() {
-                (backend, Some(outputs)) => {
-                    let panels = match with_panels {
-                        false => Vec::new(),
-                        true => panels_by_output(outputs.iter().map(|o| {
+                            }),
+                        )
+                    })),
+                    // Unknown, as the signature of a backend that does not answer.
+                    Err(_) => vec![UNANSWERED.to_owned()],
+                },
+            ),
+            _ => {
+                let latest;
+                let report = match report {
+                    Some(report) => report,
+                    None => {
+                        latest = self.report();
+                        &latest
+                    }
+                };
+                match report {
+                    (backend, Some(outputs)) => {
+                        let edids = self.edids();
+                        let panels = panels_by_output(outputs.iter().map(|o| {
+                            let raw = edids.get(&o.connector_name).map(|e| e.raw.as_slice());
                             (
                                 o.connector_name.clone(),
-                                o.edid.as_ref().and_then(|e| {
-                                    panel_line(
-                                        e.panel_key(),
-                                        e.manufacturer_code.as_deref(),
-                                        e.product_code.as_deref(),
-                                    )
-                                }),
+                                panel_line(
+                                    o.edid.as_ref().and_then(|e| e.panel_key()),
+                                    o.edid.as_ref().and_then(|e| e.manufacturer_code.as_deref()),
+                                    o.edid.as_ref().and_then(|e| e.product_code.as_deref()),
+                                    raw,
+                                ),
                             )
-                        })),
-                    };
-                    (signature_through(backend, &outputs), panels)
+                        }));
+                        (backend_signature(*backend, outputs), panels)
+                    }
+                    (_, None) => (UNANSWERED.to_owned(), Vec::new()),
                 }
-                (_, None) => (UNANSWERED.to_owned(), Vec::new()),
-            },
+            }
+        }
+    }
+
+    /// The raw EDIDs of this machine's outputs, by connector: what it publishes to a
+    /// master ([`Self::peer_displays`]). None for outputs given by hand, whose
+    /// connectors are not the machine's.
+    fn edids(&self) -> lbm_display::linux::drm::EdidMap {
+        match self {
+            Discovery::Linux(_) | Discovery::LinuxNow => lbm_display::linux::drm::read_all(),
+            _ => lbm_display::linux::drm::EdidMap::default(),
         }
     }
 
@@ -136,7 +201,7 @@ impl Discovery {
         layout: &mut Layout,
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.populate_merged(layout, |_| {}, load).map(|_| ())
+        self.populate_merged(&self.report(), layout, |_| {}, load)
     }
 
     /// [`Self::populate`] with the remotes merged by `merge` once this machine's
@@ -147,14 +212,17 @@ impl Discovery {
     /// machine's screen, as without remotes (`linux::reported_or_fallback`, which the
     /// window uses too).
     ///
-    /// Gives back the Linux backend the outputs came from, `None` without one: the one
-    /// whose names the layout's connectors are.
+    /// Made of `report` ([`Self::report`]) on Linux, read once by the caller, which keeps
+    /// it as the report the layout adopted: what a later report is compared with, and
+    /// what is published to a master — never a second read, which could see another
+    /// (#849 review: the layout stayed the fallback while the peers got the real output).
     pub fn populate_merged(
         &self,
+        report: &Report,
         layout: &mut Layout,
         merge: impl FnOnce(&mut Layout),
         load: impl FnOnce(&mut Layout) -> io::Result<()>,
-    ) -> io::Result<Option<Backend>> {
+    ) -> io::Result<()> {
         match self {
             #[cfg(windows)]
             Discovery::Windows => {
@@ -166,25 +234,20 @@ impl Discovery {
                     merge,
                     load,
                 )
-                .map(|()| None)
             }
-            _ => {
-                let (backend, report) = self.report();
-                lbm_layout::linux::populate_merged(
-                    layout,
-                    &lbm_layout::linux::reported_or_fallback(report),
-                    merge,
-                    load,
-                )
-                .map(|()| backend)
-            }
+            _ => lbm_layout::linux::populate_merged(
+                layout,
+                &lbm_layout::linux::reported_or_fallback(report.1.clone()),
+                merge,
+                load,
+            ),
         }
     }
 
     /// This machine's screens as a remote reports them to its master (multi-PC), with
-    /// their raw EDIDs. Asked of the system again rather than taken from the layout:
-    /// the master maps what the detection read, not what this layout made of it.
-    pub fn peer_displays(&self) -> Vec<lbm_ipc::peer::PeerDisplay> {
+    /// their raw EDIDs: the outputs of `adopted`, the report the layout was made of —
+    /// what the detection read, not what this layout made of it, and the same read.
+    pub fn peer_displays(&self, adopted: &Report) -> Vec<lbm_ipc::peer::PeerDisplay> {
         match self {
             #[cfg(windows)]
             Discovery::Windows => match lbm_display::windows::discover() {
@@ -195,7 +258,7 @@ impl Discovery {
                 }
             },
             Discovery::Linux(_) | Discovery::LinuxNow => crate::peers::local::linux_displays(
-                &self.outputs(),
+                adopted.1.as_deref().unwrap_or_default(),
                 &lbm_display::linux::drm::read_all(),
             ),
             // Outputs given by hand have no EDID in sysfs: whatever is there belongs to
@@ -222,47 +285,36 @@ impl Discovery {
             _ => None,
         }
     }
-
-    /// The Linux outputs (the KWin gaps move them), or the given ones; none elsewhere.
-    pub fn outputs(&self) -> Vec<LinuxMonitor> {
-        match self {
-            Discovery::Given(outputs) => outputs.to_vec(),
-            Discovery::Linux(backend) => backend.query().unwrap_or_else(|error| {
-                eprintln!("[lbm-agent] display discovery failed: {error}");
-                Vec::new()
-            }),
-            Discovery::LinuxNow => lbm_display::linux::report_now().1.unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    }
-}
-
-/// The signature of `outputs` reported through `backend`: the backend whose names the
-/// outputs are says itself. Another answering is a change of the displays, though it
-/// reports the same connectors at the same geometry — the layout is the one's that
-/// answered when it was made, and a topology change refuses until it is made again
-/// (#849 review: the same signature skipped that rebuild).
-fn signature_through(backend: Option<Backend>, outputs: &[LinuxMonitor]) -> String {
-    let signature = display_signature(outputs);
-    match backend {
-        Some(backend) => format!("{}:{signature}", backend.name()),
-        None => signature,
-    }
 }
 
 /// What says which panel an output shows: its key, or, for a panel whose EDID has no
 /// serial, its manufacturer and product code (`~` marks it) — two serial-less models
 /// have no key, and one replaced by the other on an output is a change of the displays
-/// all the same (#849 review). `None` for a panel that says neither.
+/// all the same (#849 review) — followed by a fingerprint of the raw EDID when there is
+/// one (`#…`): two units of one model without a serial say the same of themselves, and
+/// differ by their manufacture week and checksum, which a master on Windows tells apart
+/// by (#849 review). `None` for a panel that says nothing.
 fn panel_line(
     key: Option<String>,
     manufacturer: Option<&str>,
     product: Option<&str>,
+    raw: Option<&[u8]>,
 ) -> Option<String> {
-    key.or_else(|| {
+    let said = key.or_else(|| {
         let manufacturer = manufacturer.filter(|m| !m.is_empty())?;
         Some(format!("{manufacturer}{}~", product.unwrap_or("")))
-    })
+    });
+    let fingerprint = raw
+        .filter(|raw| !raw.is_empty())
+        .map(lbm_display::linux::drm::edid_fingerprint);
+    match (said, fingerprint) {
+        (None, None) => None,
+        (said, fingerprint) => Some(format!(
+            "{}{}",
+            said.unwrap_or_default(),
+            fingerprint.map(|f| format!("#{f}")).unwrap_or_default()
+        )),
+    }
 }
 
 /// `output=panel` for each output whose panel says what it is ([`panel_line`]), in
@@ -310,14 +362,39 @@ mod tests {
 
         // Two models with no serial have no key: each is known by its model, and one
         // replaced by the other is a change (#849 review).
-        let line = |product| panel_line(None, Some("DEL"), Some(product));
+        let line = |product| panel_line(None, Some("DEL"), Some(product), None);
         assert_eq!(line("4099").as_deref(), Some("DEL4099~"));
         assert_ne!(line("4099"), line("40A0"));
         assert_eq!(
-            panel_line(Some("DEL4099_X".into()), Some("DEL"), Some("4099")).as_deref(),
+            panel_line(Some("DEL4099_X".into()), Some("DEL"), Some("4099"), None).as_deref(),
             Some("DEL4099_X")
         );
-        assert_eq!(panel_line(None, None, Some("4099")), None);
+        assert_eq!(panel_line(None, None, Some("4099"), None), None);
+        assert_eq!(
+            panel_line(None, None, None, Some(&[])),
+            None,
+            "an empty EDID says nothing"
+        );
+    }
+
+    /// Two units of one model without a serial say the same of themselves; their raw
+    /// EDIDs differ (manufacture week, checksum), which a master on Windows tells apart:
+    /// one replaced by the other is a change of what this machine publishes (#849
+    /// review).
+    #[test]
+    fn two_units_of_one_serial_less_model_are_told_apart_by_their_edid() {
+        let unit = |week: u8| {
+            let mut raw = vec![0u8; 128];
+            raw[16] = week;
+            panel_line(None, Some("DEL"), Some("4099"), Some(&raw))
+        };
+        assert_ne!(unit(10), unit(11));
+        assert_eq!(unit(10), unit(10));
+        assert!(unit(10).unwrap().starts_with("DEL4099~#"));
+        // An EDID that names nothing is still told by its bytes.
+        assert!(panel_line(None, None, None, Some(&[1, 2]))
+            .unwrap()
+            .starts_with('#'));
     }
 
     /// The same connectors at the same geometry, through another backend: another
@@ -326,12 +403,12 @@ mod tests {
     fn the_backend_reporting_the_outputs_is_part_of_the_signature() {
         let outputs = [LinuxMonitor::fallback()];
         assert_ne!(
-            signature_through(Some(Backend::KScreen), &outputs),
-            signature_through(Some(Backend::XRandR), &outputs)
+            backend_signature(Some(Backend::KScreen), &outputs),
+            backend_signature(Some(Backend::XRandR), &outputs)
         );
         assert_eq!(
-            signature_through(Some(Backend::KScreen), &outputs),
-            signature_through(Some(Backend::KScreen), &outputs)
+            backend_signature(Some(Backend::KScreen), &outputs),
+            backend_signature(Some(Backend::KScreen), &outputs)
         );
     }
 
@@ -355,7 +432,11 @@ mod tests {
             Discovery::Fallback.signature(),
             Discovery::Fallback.signature()
         );
-        assert!(Discovery::Fallback.outputs().is_empty());
+        assert_eq!(Discovery::Fallback.report(), (None, None));
+        assert!(
+            Discovery::Fallback.fresh_probe().is_none(),
+            "nothing to wait for"
+        );
     }
 
     /// No backend answering and a backend reporting no output build other layouts (the

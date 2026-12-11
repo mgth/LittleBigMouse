@@ -595,6 +595,30 @@ pub fn apply(
     )
 }
 
+/// [`apply`], from `now`: the outputs as a fresh report gave them, which the caller
+/// checked its targets against — the procedure's first read, so that what it acts on is
+/// what was checked. The re-reads after a real change ask the backend.
+pub fn apply_from(
+    backend: super::Backend,
+    now: Vec<LinuxMonitor>,
+    wanted: &[Wanted],
+    how: How,
+    before_apply: impl FnOnce(&[LinuxMonitor]) -> Vec<String>,
+) -> Result<Applied, String> {
+    let mut first = Some(now);
+    with(
+        backend,
+        wanted,
+        how,
+        || match first.take() {
+            Some(now) => Ok(now),
+            None => backend.query().map_err(|e| e.to_string()),
+        },
+        run_for_real,
+        before_apply,
+    )
+}
+
 /// The procedure itself, reading the outputs through `read` and running through `run`.
 ///
 /// **The two seams are what make any of this testable.** Until they existed, every line

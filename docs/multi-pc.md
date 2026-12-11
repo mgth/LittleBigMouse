@@ -331,13 +331,20 @@ On a remote (`lbm-hook/src/remote`):
     added only when no source is on a desktop once the remotes are merged, or when no
     display backend answers or the one that did fails (`linux::reported_or_fallback`,
     which the agent and the window both use, each reading through the backend that
-    answers at that read, `lbm_display::linux::report_now`, never one chosen once at
-    start; the tools run on a thread of their own, never the reader's: a read waits
-    half a second at most — the window's, off its event loop, as long as the tools'
-    deadlines — then has the last report there is, and a report that came later and
-    differs from it makes the agent read the displays again
-    (`lbm_display::linux::on_report_changed`); a `kscreen-doctor` that did not answer
-    is asked after xrandr until it answers again, when that report is KScreen's). Its
+    answered last, `lbm_display::linux::report_now`, never one chosen once at start;
+    the tools run on a thread of their own, never the reader's: the agent's reads take
+    the last report there is at once, the window's waits for a fresh one off its event
+    loop, as long as the tools' deadlines. Every report that differs from the one
+    before is said to both, whoever read it first, and they read the displays again
+    (`lbm_display::linux::on_report_changed`): the agent compares a later report with
+    the one its layout was made of, never a second read after the rebuild. What acts on
+    the outputs — `ApplyTopology`, decided on a fresh report read off the event loop and
+    refused when none comes in time or it differs from the one the layout was made of;
+    the outputs' list and `ChangeOutput`, run off the event loop; the KWin gaps, put back
+    from positions KScreen gives then, the journal kept while it gives none, and left to
+    an engine started again meanwhile — never acts on the last report. A
+    `kscreen-doctor` that did not answer is asked again on its own thread, xrandr
+    reporting meanwhile, and a report is KScreen's once it answers). Its
     remote monitors are still placed side
     by side, there being no local desktop to place them from, and the hook is told this
     desktop is empty (a 0 x 0 `Desktop`), not left with the last one it was told of; it
@@ -419,7 +426,9 @@ On a remote (`lbm-hook/src/remote`):
     replaced by another on the same connector, and two panels swapped between connectors
     (the signature holds which panel each output shows, always, on Windows too: a
     machine with no remote of its own publishes its screens to a master, which only a
-    rebuild sends again; a panel whose EDID has no serial is known there by its model),
+    rebuild sends again; a panel whose EDID has no serial is known there by its model,
+    and every Linux panel also by a fingerprint of the raw EDID it publishes, which tells
+    two units of one serial-less model apart as a Windows master does),
     and a panel memory readable again after a failed read. On Linux the plug
     signature the watcher polls holds a hash of each connector's EDID, so a KVM
     switching a connector to another monitor of the same EDID length is a change. A window connected to
@@ -431,16 +440,18 @@ On a remote (`lbm-hook/src/remote`):
     again) — also one that greeted it before the mode was turned on: from then its
     requests are refused and it is sent no state. The same holds with the mode off while
     a panel is kept apart (a `~apart` half in the layout); once neither holds, its
-    subscription is given back with the state then, and the `Peers` event of the mode
-    turned off after it. A window likewise says an agent predating `SeparateInputs`
+    subscription is given back with the state then and the multi-PC state as it is,
+    whichever change gave it back (the mode turned off, or the rebuild after it that
+    removed a half). A window likewise says an agent predating `SeparateInputs`
     builds otherwise when it reads a layout with a half, no other machine linked —
     until the agent's state says the displays changed, when a read says again whether a
     half is made. Settings changed in the window, and a draft handed to a window
-    replacing it, carry the configuration they were read from (`ConfigDir`,
-    `ExcludedFile`; a draft without it, from an older window, the default one): sent
-    to, or restored for, that configuration only, once the agent connected has said
-    where it reads — a read made before, or with an agent that does not say, keeps the
-    draft for later, and settings queued then are not sent to such an agent.
+    replacing it, carry the configuration they were read from (`ConfigDir` and
+    `ExcludedFile`): sent to, or restored for, that configuration only, checked before
+    each write, once the agent connected has said both where it reads — a read made
+    before keeps the draft for later; an agent that does not say both is written
+    nothing (not an excluded list read from the default file); a draft that does not
+    say it, from an older window, is not restored.
 - **One profile file across a KVM switch**: a stored `ActiveSource` naming a source
   the layout does not hold now is ignored (the merge's choice stands), and a save keeps
   the stored sources of a monitor that the layout does not hold now when they remember

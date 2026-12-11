@@ -135,6 +135,13 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// What tells one EDID from another, as text: [`fnv1a`] of its bytes, for change
+/// detection only. Two units of one model without a serial differ by their manufacture
+/// week and checksum, which a master on Windows tells apart (#849 review).
+pub fn edid_fingerprint(raw: &[u8]) -> String {
+    format!("{:016x}", fnv1a(raw))
+}
+
 /// [`plug_signature_in`] the system's [`DRM_CLASS`].
 pub fn plug_signature() -> String {
     plug_signature_in(Path::new(DRM_CLASS))

@@ -50,16 +50,16 @@ impl AgentWorld for OutputWorld {
         _: &lbm_store::LayoutDocument,
         _: bool,
         how: lbm_display::linux::topology::How,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<lbm_agent::world::Job<Vec<String>>, String> {
         use std::sync::atomic::Ordering::SeqCst;
         if how == lbm_display::linux::topology::How::ForReal {
             self.commands.fetch_add(1, SeqCst);
             self.live[0].logical_x += 100.;
             if self.fail_after_change.load(SeqCst) {
-                return Err("partially applied topology".into());
+                return lbm_agent::world::done(Err("partially applied topology".into()));
             }
         }
-        Ok(vec!["place Windows screens".into()])
+        lbm_agent::world::done(Ok(vec!["place Windows screens".into()]))
     }
     fn desktop(&self) -> Option<lbm_ipc::protocol::Desktop> {
         None
@@ -76,15 +76,17 @@ impl AgentWorld for OutputWorld {
     fn layout_id(&self) -> Option<String> {
         Some("outputs".into())
     }
-    fn display_outputs(&mut self) -> Result<lbm_ipc::displays::Outputs, String> {
-        Ok(lbm_agent::displays::outputs(self.live.clone()))
+    fn display_outputs(
+        &mut self,
+    ) -> Result<lbm_agent::world::Job<lbm_ipc::displays::Outputs>, String> {
+        lbm_agent::world::done(Ok(lbm_agent::displays::outputs(self.live.clone())))
     }
     fn change_output(
         &mut self,
         connector: &str,
         change: lbm_ipc::displays::Change,
         signature: &str,
-    ) -> Result<lbm_ipc::displays::Outputs, String> {
+    ) -> Result<lbm_agent::world::Job<lbm_ipc::displays::Outputs>, String> {
         use lbm_display::linux::{
             topology::{change_checked_with, Change},
             Backend,
@@ -96,7 +98,7 @@ impl AgentWorld for OutputWorld {
             lbm_ipc::displays::Change::Detach => Change::Detach,
         };
         let live = std::cell::RefCell::new(&mut self.live);
-        change_checked_with(
+        let result = change_checked_with(
             Backend::KScreen,
             action,
             connector,
@@ -119,7 +121,8 @@ impl AgentWorld for OutputWorld {
                 }
             },
         )
-        .map(lbm_agent::displays::outputs)
+        .map(lbm_agent::displays::outputs);
+        lbm_agent::world::done(result)
     }
 }
 
@@ -1321,6 +1324,141 @@ fn an_apply_without_the_scale_choice_does_not_adjust_scales() {
     }
 }
 
+/// A world whose display tools are stalled: listing the outputs takes the time the
+/// test holds them, and a topology change waits as long for its fresh report.
+struct Stalled {
+    inner: Enabled,
+    held: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Topology changes decided so far.
+    decided: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+impl World for Stalled {
+    fn display_signature(&mut self) -> String {
+        self.inner.display_signature()
+    }
+    fn rebuild_layout(&mut self) {
+        self.inner.rebuild_layout();
+    }
+    fn layout(&self) -> Option<LayoutState> {
+        self.inner.layout()
+    }
+    fn set_enabled(&mut self, enabled: bool) {
+        self.inner.set_enabled(enabled);
+    }
+}
+impl AgentWorld for Stalled {
+    fn zones(&self) -> Option<(String, bool)> {
+        self.inner.zones()
+    }
+    fn desktop(&self) -> Option<lbm_ipc::protocol::Desktop> {
+        self.inner.desktop()
+    }
+    fn save_enabled(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn save_layout(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn layout_id(&self) -> Option<String> {
+        self.inner.layout_id()
+    }
+    fn display_outputs(
+        &mut self,
+    ) -> Result<lbm_agent::world::Job<lbm_ipc::displays::Outputs>, String> {
+        let held = self.held.clone();
+        Ok(Box::new(move || {
+            drop(held.lock().unwrap());
+            Ok(lbm_agent::displays::outputs(Vec::new()))
+        }))
+    }
+    fn apply_topology(
+        &mut self,
+        _: &str,
+        _: &lbm_store::LayoutDocument,
+        _: bool,
+        _: lbm_display::linux::topology::How,
+    ) -> Result<lbm_agent::world::Job<Vec<String>>, String> {
+        self.decided
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("this agent cannot change the display topology".to_owned())
+    }
+    fn fresh_probe(&self) -> Option<lbm_agent::discovery::FreshProbe> {
+        let held = self.held.clone();
+        Some(Box::new(move || {
+            drop(held.lock().unwrap());
+            None
+        }))
+    }
+}
+
+/// The display tools stalled: the agent goes on answering while it waits for them —
+/// the outputs' list and a topology change's fresh report are asked off the event loop
+/// (#849 review: a stalled xrandr held the agent 5.5 s) — and answers those once they
+/// come.
+#[tokio::test]
+// The lock is the stalled tool: held across the awaits on purpose, taken only by the
+// blocking threads the agent runs the tools on.
+#[allow(clippy::await_holding_lock)]
+async fn stalled_display_tools_hold_back_no_other_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hook_endpoint, api_endpoint) = endpoints(&dir);
+    let _fake = FakeHook::bind(&hook_endpoint).unwrap();
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, _listener) = listen(&api_endpoint);
+    let held = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let stall = held.lock().unwrap();
+    let decided = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let world = Stalled {
+        inner: Enabled(None),
+        held: held.clone(),
+        decided: decided.clone(),
+    };
+    tokio::spawn(async move {
+        let mut agent = Agent::new(world, Timings::default(), hook, inputs).with_api(calls);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+    let mut frontend = Frontend::connect(&api_endpoint).await;
+    let outputs = frontend.send(json!({"Method":"DisplayOutputs"})).await;
+    let apply = frontend
+        .send(
+            json!({"Method":"ApplyTopology", "LayoutId":"x", "DryRun":true,
+            "Document": lbm_store::LayoutDocument::of(&lbm_layout::model::Layout::new(
+                lbm_layout::model::LayoutOptions::default()))}),
+        )
+        .await;
+    let snapshot = frontend.send(json!({"Method":"Snapshot"})).await;
+    // Answered while both wait.
+    let answer = loop {
+        let frame = frontend.receive().await;
+        if frame.get("Id").is_some() {
+            break frame;
+        }
+    };
+    assert_eq!(answer["Id"], snapshot, "{answer}");
+    assert_eq!(
+        decided.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the topology change waits for its fresh report"
+    );
+
+    drop(stall);
+    let mut answered = std::collections::BTreeMap::new();
+    while answered.len() < 2 {
+        let frame = frontend.receive().await;
+        if let Some(id) = frame["Id"].as_u64() {
+            answered.insert(id, frame);
+        }
+    }
+    assert!(
+        answered[&outputs]["Result"].is_object(),
+        "{:?}",
+        answered[&outputs]
+    );
+    let refused = answered[&apply]["Error"].as_str().unwrap_or_default();
+    assert!(refused.contains("cannot change"), "{:?}", answered[&apply]);
+}
+
 #[tokio::test]
 async fn monitor_actions_rebuild_the_layout_and_reject_stale_or_running_requests() {
     use lbm_layout::linux::LinuxMonitor;
@@ -2071,6 +2209,144 @@ async fn an_older_window_already_there_is_refused_once_the_multi_pc_mode_is_on()
     .unwrap_or_else(|_| panic!("state: {state}, mode off said: {told}"));
     let asked = master.frontend.ask(json!({ "Method": "Snapshot" })).await;
     assert!(asked["Result"]["LayoutId"].is_string(), "{asked}");
+}
+
+/// A topology change is decided on a fresh report of the outputs only: none in time,
+/// and nothing is decided; one of an output replaced since the layout was made of the
+/// report it adopted, and the layout is stale — never a dry run that "succeeds" placing
+/// an output no longer there (#849 review: DP-42 placed, replaced by HDMI-9).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_topology_change_is_decided_on_a_fresh_report_only() {
+    use lbm_display::linux::{topology::How, Backend};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(false)),
+        persistence(tmp.path()),
+    );
+    world.rebuild_layout();
+    let layout = world.layout().unwrap().clone();
+    let document = lbm_store::LayoutDocument::of(&layout);
+
+    world.fresh_report(None);
+    let refused = world
+        .apply_topology(&layout.id, &document, false, How::DryRun)
+        .err()
+        .expect("refused");
+    assert!(refused.contains("did not answer"), "{refused}");
+    assert!(!world.take_stale_displays(), "not known to be stale");
+
+    let mut now = desk_with_g80sd(false).to_vec();
+    now[0].connector_name = "HDMI-9".into();
+    world.fresh_report(Some((Some(Backend::XRandR), Some(now))));
+    let refused = world
+        .apply_topology(&layout.id, &document, false, How::DryRun)
+        .err()
+        .expect("refused");
+    assert!(refused.contains("changed since"), "{refused}");
+    assert!(world.take_stale_displays(), "the layout is made again");
+}
+
+/// The gaps an engine opened are put back from the outputs' positions as they are
+/// then, or not at all: a world that cannot read them now has no epilogue to run, and
+/// the journal — the only record of the original positions — stays (#849 review: an
+/// empty report deleted it).
+#[test]
+fn a_gap_journal_is_kept_while_the_positions_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("kscreen-restore.json");
+    std::fs::write(
+        &file,
+        json!([{ "Name": "B", "OriginalX": 1920, "OriginalY": 0, "AppliedX": 1921, "AppliedY": 0 }])
+            .to_string(),
+    )
+    .unwrap();
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Fallback,
+        persistence(tmp.path()),
+    )
+    .with_gap_guard(lbm_agent::gap_guard::GapGuard::new(file.clone(), true));
+    assert!(world.recover_stale().is_none());
+    assert!(world.restore_after_engine().is_none());
+    assert!(
+        !world.prepare_for_engine(),
+        "no gap opened on positions unknown"
+    );
+    assert!(file.exists());
+}
+
+/// An older window held while the layout has a half only a remote shows, the mode then
+/// turned off: the `Peers` event goes out while it is still held, and the rebuild that
+/// removes the half gives it back. It is told the mode is off then, with its state, or
+/// it shows the mode on for good (#849 review).
+#[tokio::test]
+async fn an_older_window_given_back_by_a_rebuild_is_told_the_mode_as_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = lbm_display::edid::parse("card0-DP-2", G80SD_DP)
+        .to_linux()
+        .panel_key()
+        .unwrap();
+    let config = tmp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("panels.json"),
+        json!({ key.clone(): { "KeepInputsSeparate": true, "Inputs": [key] } }).to_string(),
+    )
+    .unwrap();
+    let mut master = Master::start(
+        &tmp,
+        lbm_agent::discovery::Discovery::Given(desk_with_g80sd(false)),
+    )
+    .await;
+    let mut older = Frontend::connect(&master.api_endpoint).await;
+    let hello = older
+        .ask(json!({ "Method": "Hello", "Client": "lbm-app" }))
+        .await;
+    assert_eq!(hello["Result"]["Agent"], "lbm-agent", "{hello}");
+    let subscribed = older.ask(json!({ "Method": "Subscribe" })).await;
+    assert!(subscribed["Result"]["LayoutId"].is_string(), "{subscribed}");
+
+    let link = master.link_the_laptop().await;
+    link.sender()
+        .control(&lbm_net::wire::Control::Displays {
+            revision: 1,
+            displays: vec![
+                laptop_screen("HDMI-1", Some(G80SD_HDMI.to_vec()), 0),
+                laptop_screen("DP-1", Some(G80SD_DP.to_vec()), 3840),
+            ],
+        })
+        .await
+        .unwrap();
+    master
+        .frontend
+        .state(|s| {
+            s["LayoutId"]
+                .as_str()
+                .is_some_and(|id| id.contains("~apart"))
+        })
+        .await;
+    // Held: whatever the window asks is refused.
+    let asked = older.ask(json!({ "Method": "Snapshot" })).await;
+    assert!(
+        asked.to_string().contains("older than the agent"),
+        "{asked}"
+    );
+
+    let off = master
+        .frontend
+        .ask(json!({ "Method": "SetMultiPc", "Enabled": false, "Port": 0 }))
+        .await;
+    assert_eq!(off["Result"]["Enabled"], false, "{off}");
+    let (mut state, mut told) = (false, false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(state && told) {
+            let frame = older.receive().await;
+            state |= frame["Event"] == "State";
+            told |= frame["Event"] == "Peers" && frame["Peers"]["Enabled"] == false;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("state: {state}, mode off said: {told}"));
 }
 
 /// A panel kept apart with no other machine there, the multi-PC mode off: the layout

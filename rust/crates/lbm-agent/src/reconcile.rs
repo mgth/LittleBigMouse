@@ -74,6 +74,15 @@ pub trait World {
     /// Builds a fresh layout from the displays and the store (C# `UpdateLayout`).
     fn rebuild_layout(&mut self);
 
+    /// [`Self::display_signature`] of the displays the layout was made of, which a
+    /// change of the displays is compared with: not a second read after the rebuild,
+    /// which may see a report newer than the one the layout adopted, and take the
+    /// change for one already built (#849 review). `None` from a world that does not
+    /// know: the signature read before the rebuild stands for it.
+    fn built_signature(&mut self) -> Option<String> {
+        None
+    }
+
     /// The current layout; `None` before the first build.
     fn layout(&self) -> Option<LayoutState>;
 
@@ -489,7 +498,8 @@ impl Reconciler {
                 // The edit was of the desktop that just went away.
                 self.stop_previewing(world);
                 self.rebuild(world, out);
-                self.last_built_signature = settled;
+                // What the layout was made of, which may be newer than what settled.
+                self.last_built_signature = world.built_signature().unwrap_or(settled);
                 self.reconcile_fresh_layout(world, out);
             }
         }
@@ -534,7 +544,10 @@ impl Reconciler {
         }
         self.stop_previewing(world);
         self.rebuild(world, out);
-        self.last_built_signature = world.display_signature();
+        self.last_built_signature = match world.built_signature() {
+            Some(built) => built,
+            None => world.display_signature(),
+        };
         self.reconcile_fresh_layout(world, out);
     }
 

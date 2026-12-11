@@ -37,6 +37,9 @@ struct FakeWorld {
     preview: bool,
     /// The fingerprint of the zones this agent would send, if it has a layout.
     wanted: Option<String>,
+    /// What each rebuild adopts, when the world says ([`World::built_signature`]).
+    adopts: Option<Box<dyn FnMut() -> String>>,
+    adopted: Option<String>,
 }
 
 impl World for FakeWorld {
@@ -47,6 +50,11 @@ impl World for FakeWorld {
 
     fn rebuild_layout(&mut self) {
         self.rebuilds += 1;
+        self.adopted = self.adopts.as_mut().map(|adopts| adopts());
+    }
+
+    fn built_signature(&mut self) -> Option<String> {
+        self.adopted.clone()
     }
 
     fn layout(&self) -> Option<LayoutState> {
@@ -94,6 +102,8 @@ impl Harness {
                 layout,
                 preview: false,
                 wanted: None,
+                adopts: None,
+                adopted: None,
             },
             now: Duration::ZERO,
             timers: Vec::new(),
@@ -361,6 +371,44 @@ fn refresh_does_nothing_while_the_display_is_off() {
     h.send(Input::Refresh);
 
     assert_eq!(h.world.rebuilds, 0);
+}
+
+/// The layout made of one report, the signature read after it of a newer one: the
+/// guard keeps what the layout was made of, and the change the newer report is gets
+/// its rebuild (#849 review: during a Refresh the signature read took the new
+/// connector, the layout kept the old one, and the settle that followed skipped it).
+#[test]
+fn the_guard_keeps_what_the_layout_was_made_of_not_a_newer_read() {
+    for refresh in [false, true] {
+        let mut h = Harness::enabled();
+        h.set_signature("old");
+        h.world.adopts = Some(Box::new(|| "old".to_owned()));
+        h.send(Input::DisplayChanged);
+        h.settle();
+        assert_eq!(h.world.rebuilds, 1);
+
+        // The next rebuild adopts the old report; a newer one is what is read after.
+        h.set_signature("new");
+        if refresh {
+            h.send(Input::Refresh);
+        } else {
+            h.send(Input::DisplayChanged);
+            h.settle();
+        }
+        assert_eq!(h.world.rebuilds, 2);
+        assert_eq!(
+            h.reconciler.last_built_signature(),
+            "old",
+            "refresh: {refresh}"
+        );
+
+        // The newer report's own notice: rebuilt, not taken for done.
+        h.world.adopts = Some(Box::new(|| "new".to_owned()));
+        h.send(Input::DisplayChanged);
+        h.settle();
+        assert_eq!(h.world.rebuilds, 3, "refresh: {refresh}");
+        assert_eq!(h.reconciler.last_built_signature(), "new");
+    }
 }
 
 /// C#: `AFlappingConfigurationDoesNotHangTheSettleLoop` — it builds what it last saw.
@@ -769,6 +817,8 @@ fn focused_processes_are_reported() {
         layout: None,
         preview: false,
         wanted: None,
+        adopts: None,
+        adopted: None,
     };
     let effects = r.handle(
         Input::Hook(HookEvent::FocusChanged("/usr/bin/game".into())),

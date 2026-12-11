@@ -160,10 +160,19 @@ pub fn plan_restore(journal: &[GapEntry], monitors: &[LinuxMonitor]) -> Vec<Stri
 }
 
 /// The prologue and epilogue, over a journal file and a way to run `kscreen-doctor`.
+///
+/// A clone is the same guard: the epilogue runs off the event loop, on positions read
+/// as they are then ([`crate::world::AgentWorld::restore_after_engine`]), and the
+/// prologue on it. One at a time, under one lock, which also holds the number of the
+/// last prologue: an epilogue that waited for the outputs while the engine started again
+/// would otherwise take the new gaps away ([`Self::restore_since`]).
+#[derive(Clone)]
 pub struct GapGuard {
     journal: PathBuf,
     /// Gaps are needed at all: a Wayland Plasma session where the hook uses the portal.
     needed: bool,
+    /// Prologues run so far, under the lock every write to the outputs takes.
+    prologues: std::sync::Arc<std::sync::Mutex<u64>>,
 }
 
 impl GapGuard {
@@ -173,7 +182,36 @@ impl GapGuard {
         GapGuard {
             journal,
             needed: is_wayland_kde() && !evdev_likely_active(),
+            prologues: std::sync::Arc::default(),
         }
+    }
+
+    /// A guard over `journal`, needed or not as said: what a test drives.
+    pub fn new(journal: PathBuf, needed: bool) -> Self {
+        GapGuard {
+            journal,
+            needed,
+            prologues: std::sync::Arc::default(),
+        }
+    }
+
+    /// Gaps are opened at all here.
+    pub fn needed(&self) -> bool {
+        self.needed
+    }
+
+    /// A journal is there: outputs may be gapped, and an epilogue has work.
+    pub fn journaled(&self) -> bool {
+        self.journal.exists()
+    }
+
+    /// The number of the last prologue, for [`Self::restore_since`].
+    pub fn prologues(&self) -> u64 {
+        *self.lock()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.prologues.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// C# `Apply`: open a 1 px logical gap at every shared edge between enabled outputs.
@@ -182,6 +220,8 @@ impl GapGuard {
         if !self.needed {
             return false;
         }
+        let mut prologues = self.lock();
+        *prologues += 1;
         let enabled: Vec<LinuxMonitor> = monitors.iter().filter(|m| m.enabled).cloned().collect();
         let Some((journal, args)) = plan_apply(&enabled, &load(&self.journal)) else {
             return false;
@@ -208,6 +248,27 @@ impl GapGuard {
     /// C# `Restore`: put the journaled outputs back. Returns whether the topology
     /// changed; the journal goes once nothing is left to restore.
     pub fn restore(&self, monitors: &[LinuxMonitor], run: impl FnOnce(&[String]) -> bool) -> bool {
+        let _held = self.lock();
+        self.restore_held(monitors, run)
+    }
+
+    /// [`Self::restore`], unless a prologue ran since the one numbered `since`
+    /// ([`Self::prologues`]): the engine started again meanwhile, its gaps are the
+    /// journal's now, and the journal stays for its own epilogue.
+    pub fn restore_since(
+        &self,
+        since: u64,
+        monitors: &[LinuxMonitor],
+        run: impl FnOnce(&[String]) -> bool,
+    ) -> bool {
+        let held = self.lock();
+        if *held != since {
+            return false;
+        }
+        self.restore_held(monitors, run)
+    }
+
+    fn restore_held(&self, monitors: &[LinuxMonitor], run: impl FnOnce(&[String]) -> bool) -> bool {
         let journal = load(&self.journal);
         if journal.is_empty() {
             return false;

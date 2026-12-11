@@ -960,6 +960,15 @@ impl App {
         if self.refused_by_old_agent() {
             return;
         }
+        // The displays or the linked machines changed since this document was read: the
+        // agent has rebuilt its layout and refuses a document made for the old one
+        // (`editable_by`), so sending it would only bring back the same refusal every
+        // tick. A remote relinking keeps the layout id, so nothing else stops it. The
+        // preview resumes on the document the reload brings, or after the user discards
+        // the edit the banner holds.
+        if self.refresh.pending() {
+            return;
+        }
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
@@ -4168,6 +4177,58 @@ mod lifecycle_tests {
             document,
             lbm_app::settings::document(app.layout.as_ref().unwrap())
         );
+    }
+
+    /// A remote relinking rebuilds the agent's layout under the same id: the document the
+    /// window holds was made for the other set of machines, and the agent refuses it. The
+    /// live preview must wait for the reload instead of sending it again every tick.
+    #[test]
+    fn the_live_preview_waits_for_the_reload_after_the_machines_changed() {
+        use lbm_ui::resistance::{Action, Edit, Side};
+        let ctx = egui::Context::default();
+        let mut app = App::with_config(ctx.clone(), None);
+        let mut layout = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(
+            &mut layout,
+            &[lbm_layout::linux::LinuxMonitor::fallback()],
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        let action = Action::new(
+            &lbm_app::resistance::monitors(&layout)[0],
+            Side::Right,
+            Edit::Insert(lbm_layout::model::BorderSection::new(
+                10.0, 50.0, 3.0, false, 0.0, true,
+            )),
+        );
+        app.saved = Some(lbm_app::saved::Reference::of(&layout));
+        let id = layout.id.clone();
+        app.layout = Some(Box::new(layout));
+        let generation = app.refresh.begin(false).unwrap();
+        app.refresh.complete(generation, &id);
+        let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        app.requests = Some(requests);
+        app.state.live = true;
+        app.section_edit(action);
+        app.preview_tick(&ctx);
+        let (_, method, _) = incoming.try_recv().unwrap();
+        assert_eq!(method, "Preview");
+
+        // What `peers_changed` does when a remote leaves or comes back.
+        app.refresh.invalidate();
+        app.previewed = None;
+        app.preview_tick(&ctx);
+        assert!(
+            incoming.try_recv().is_err(),
+            "no preview of a document read before the machines changed"
+        );
+
+        // The reload brings a document made for the machines linked now.
+        let generation = app.refresh.begin(false).unwrap();
+        assert!(app.refresh.complete(generation, &id));
+        app.preview_tick(&ctx);
+        let (_, method, _) = incoming.try_recv().unwrap();
+        assert_eq!(method, "Preview");
     }
 
     #[cfg(unix)]

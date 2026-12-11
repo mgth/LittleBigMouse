@@ -137,9 +137,8 @@ cd LittleBigMouse
 ```
 
 `run-lbm.sh` builds the Rust workspace (`cargo build --release` in `rust/`), stops any
-running Little Big Mouse and launches the window, `lbm-app`, from `rust/target/release`.
-The window starts the agent beside it (`lbm-agent`), which starts the hook daemon
-(`lbm-hook`). The window's output lands in `/tmp/lbm-app.log`; the agent keeps its own
+running Little Big Mouse, then starts the agent (`lbm-agent`), which starts the hook
+daemon (`lbm-hook`), and opens the window, `lbm-app`, all from `rust/target/release`. The window's output lands in `/tmp/lbm-app.log`; the agent keeps its own
 log. `./run-lbm.sh --no-launch` only builds, `-c Debug` uses the debug profile, and
 `./run-lbm.sh --stop` stops the agent and the hook. The launcher never closes an open
 window for you, since it may hold unsaved edits: close it first, or pass

@@ -2,11 +2,10 @@
 #
 # run-lbm.sh — Dev launcher for the in-progress LittleBigMouse build on Linux.
 #
-# Linux counterpart of run-lbm.ps1. Builds the Rust workspace (rust/) and relaunches
-# the window, lbm-app. lbm-app starts the agent beside it (lbm-agent, same target
-# directory) when none answers, and the agent starts the hook beside itself
-# (lbm-hook): the three binaries cargo leaves in its target directory are already
-# laid out the way the package installs them, so nothing is staged.
+# Linux counterpart of run-lbm.ps1. Builds the Rust workspace (rust/), starts the
+# agent (lbm-agent), which starts the hook beside itself (lbm-hook), then opens the
+# window (lbm-app). The three binaries cargo leaves in its target directory are
+# already laid out the way the package installs them, so nothing is staged.
 #
 # No elevation is needed on Linux — but the evdev/uinput hook backend needs read
 # access to /dev/input and write access to /dev/uinput (be in the `input` group, or
@@ -25,7 +24,6 @@
 #
 # Options:
 #   -c, --config <Release|Debug>   build profile (default: Release)
-#       --no-build                 skip compilation, just relaunch
 #       --no-launch                build only: leave the running instance alone
 #       --replace-window           relaunch even with a Rust window open: it hands
 #                                  its layout draft to the new one (lbm-app
@@ -42,7 +40,6 @@
 set -uo pipefail
 
 CONFIG="Release"
-NO_BUILD=0
 NO_LAUNCH=0
 STOP_ONLY=0
 REPLACE_WINDOW=0
@@ -50,7 +47,6 @@ REPLACE_WINDOW=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -c|--config)   CONFIG="${2:-}"; shift 2 ;;
-        --no-build)    NO_BUILD=1; shift ;;
         --no-launch)   NO_LAUNCH=1; shift ;;
         --stop)        STOP_ONLY=1; shift ;;
         --replace-window) REPLACE_WINDOW=1; shift ;;
@@ -83,36 +79,46 @@ die()  { echo -e "${R}$*${N}" >&2; exit 1; }
 # "littlebigmouse", an old UI run through `dotnet …dll` is named "dotnet". The kernel
 # resolves the exe link, so both read as the real binary here. A rebuild leaves a
 # running image as "<path> (deleted)".
-pids_of() {  # pids_of window|rust-window|legacy-window|agent|hook
-    local kind="$1" dir pid exe base
-    for dir in /proc/[0-9]*; do
-        pid="${dir#/proc/}"
-        [[ -O "$dir" ]] || continue
-        exe="$(readlink "$dir/exe" 2>/dev/null)" || continue
-        base="${exe##*/}"; base="${base% (deleted)}"
+#
+# scan: one `find` lists "<pid> <exe>" for every process this user owns — one process
+# per scan, not one per PID. pids_of then filters a scan in the shell.
+scan() {
+    find /proc -mindepth 2 -maxdepth 2 -name exe -uid "$UID" -printf '%h %l\n' 2>/dev/null
+}
+pids_of() {  # pids_of window|rust-window|legacy-window|agent|hook [scan]
+    local kind="$1" listing="${2-$(scan)}" dir exe base
+    while read -r dir exe; do
+        [[ -n "$dir" ]] || continue
+        exe="${exe% (deleted)}"; base="${exe##*/}"
         case "$kind:$base" in
-            rust-window:lbm-app|window:lbm-app|agent:lbm-agent|hook:lbm-hook) echo "$pid" ;;
-            legacy-window:LittleBigMouse.Ui.Avalonia|window:LittleBigMouse.Ui.Avalonia) echo "$pid" ;;
+            rust-window:lbm-app|window:lbm-app|agent:lbm-agent|hook:lbm-hook) echo "${dir#/proc/}" ;;
+            legacy-window:LittleBigMouse.Ui.Avalonia|window:LittleBigMouse.Ui.Avalonia) echo "${dir#/proc/}" ;;
             legacy-window:dotnet*|window:dotnet*)
                 tr '\0' '\n' <"$dir/cmdline" 2>/dev/null \
-                    | grep -q 'LittleBigMouse\.Ui\.Avalonia\.dll$' && echo "$pid" ;;
+                    | grep -q 'LittleBigMouse\.Ui\.Avalonia\.dll$' && echo "${dir#/proc/}" ;;
         esac
-    done
+    done <<<"$listing"
 }
+exe_of() { local exe; exe="$(readlink "/proc/$1/exe" 2>/dev/null)" && echo "${exe% (deleted)}"; }
 
 running() { [[ -n "$(pids_of "$1")" ]]; }
+# Both residents from one scan.
+residents() { local listing; listing="$(scan)"; echo $(pids_of agent "$listing") $(pids_of hook "$listing"); }
+
+# Milliseconds since the epoch, without a fork (bash 5).
+now_ms() { local t="${EPOCHREALTIME/[.,]/}"; echo "${t:0:-3}"; }
 
 # stop <label> <kind> <first signal>: signal, wait up to 5 s, then SIGTERM, then
 # SIGKILL. A first signal of WAIT sends nothing: the process was told to leave already.
 stop() {
-    local label="$1" kind="$2" signal="$3" pids tries next
+    local label="$1" kind="$2" signal="$3" pids next deadline
     pids="$(pids_of "$kind")"
     if [[ -z "$pids" ]]; then note "no $label running"; return; fi
     for next in "$signal" TERM KILL; do
         # shellcheck disable=SC2086
         [[ "$next" == WAIT ]] || kill "-$next" $pids 2>/dev/null
-        tries=50
-        while (( tries-- > 0 )); do
+        deadline=$(( $(now_ms) + 5000 ))
+        while (( $(now_ms) < deadline )); do
             running "$kind" || { note "$label stopped"; return; }
             sleep 0.1
         done
@@ -120,8 +126,22 @@ stop() {
         [[ "$next" == KILL || "$next" == WAIT ]] || warn "$label still up 5s after SIG$next"
         [[ "$next" == WAIT ]] && warn "$label still up 5s after its Quit"
     done
-    warn "$label survived SIGKILL (pid $(echo $pids))"
 }
+
+# --- the agent's endpoint and the stop marker ----------------------------------------
+#
+# Where the agent listens and the window looks for it (lbm-ipc agent_socket_path):
+# $XDG_RUNTIME_DIR, else the LittleBigMouse data directory. Beside it, the stop marker
+# (lbm-app session::stop_marker): a window opened before the marker was touched does
+# not start an agent, so a window still starting — its one launch not spent yet —
+# cannot bring the agent back behind a stop. A window opened afterwards starts its
+# agent as usual.
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    ENDPOINT="$XDG_RUNTIME_DIR/lbm-agent.sock"
+else
+    ENDPOINT="${XDG_DATA_HOME:-$HOME/.local/share}/LittleBigMouse/lbm-agent.sock"
+fi
+MARKER="$ENDPOINT.stopped"
 
 # The agent, then the hook. SIGTERM is the agent's ordered way out, the same as the
 # tray's Quit: it tells the hook to quit — which releases the grabbed devices and any
@@ -130,26 +150,28 @@ stop() {
 # for a hook the agent could not reach. An agent older than that way out dies on the
 # signal; the next agent's start puts the outputs back (recover_stale).
 #
-# A window that has talked to an agent never starts another one, but a window still
-# starting does, once, on its first attempt to connect: the stop is repeated until
-# nothing comes back for SETTLE seconds. Returns 1 if an agent or a hook survives.
-SETTLE=3
+# The marker goes first. A window that launched its agent just before it is caught by
+# the quiet check: nothing may come back for SETTLE seconds. Returns 1 if an agent or
+# a hook survives.
+SETTLE=1
 stop_resident() {
-    local round hook_first ticks
+    local round hook_first deadline
+    if [[ -d "${MARKER%/*}" ]]; then
+        : >"$MARKER" || warn "could not write the stop marker $MARKER"
+    fi
     for round in 1 2 3; do
         hook_first=TERM
         running agent && hook_first=WAIT  # an agent there tells its hook to quit
         stop "agent" agent TERM
         stop "hook" hook "$hook_first"
-        ticks=$((SETTLE * 10))
-        while (( ticks-- > 0 )); do
-            if running agent || running hook; then break; fi
+        deadline=$(( $(now_ms) + SETTLE * 1000 ))
+        while (( $(now_ms) < deadline )) && [[ -z "$(residents)" ]]; do
             sleep 0.1
         done
-        if ! running agent && ! running hook; then return 0; fi
-        warn "an agent or hook came back (pid $(echo $(pids_of agent) $(pids_of hook))) — a starting window launched it; stopping again"
+        [[ -n "$(residents)" ]] || return 0
+        warn "an agent or hook came back (pid $(residents)); stopping again"
     done
-    warn "an agent or hook is still running (pid $(echo $(pids_of agent) $(pids_of hook))) — it may hold the mice"
+    warn "an agent or hook is still running (pid $(residents)) — it may hold the mice"
     return 1
 }
 
@@ -163,18 +185,26 @@ window_note() {
 
 if [[ "$STOP_ONLY" -ne 0 ]]; then
     step "Stopping LittleBigMouse"
-    # The agent this window would need to save: named before it goes.
-    AGENT_EXE="$(for pid in $(pids_of agent); do readlink "/proc/$pid/exe"; done | head -1)"
-    AGENT_EXE="${AGENT_EXE% (deleted)}"
+    # The agent this window would need to save: the running one, named before it
+    # goes, else the one beside the window.
+    AGENT_EXE=""
+    for pid in $(pids_of agent); do AGENT_EXE="$(exe_of "$pid")"; [[ -n "$AGENT_EXE" ]] && break; done
     stop "old Avalonia UI" legacy-window TERM
     stop_resident; STOPPED=$?
-    if running rust-window; then
+    WINDOWS="$(pids_of rust-window)"
+    if [[ -n "$WINDOWS" ]]; then
+        if [[ -z "$AGENT_EXE" ]]; then
+            for pid in $WINDOWS; do
+                exe="$(exe_of "$pid")" && [[ -x "${exe%/*}/lbm-agent" ]] && { AGENT_EXE="${exe%/*}/lbm-agent"; break; }
+            done
+        fi
         # Releasing the mice comes first, so the window is left as it is: only the
         # agent writes, so its edits can be saved once an agent is back, and it
         # reconnects to one by itself.
         warn "the window stays open, disconnected: it cannot save until an agent runs again"
         if [[ -n "$AGENT_EXE" ]]; then
-            note "To save its edits, start the agent again (it starts the hook):  $AGENT_EXE &"
+            note "To save its edits, start the agent again (it starts the hook):"
+            note "  $(printf '%q' "$AGENT_EXE") &"
         fi
         note "then save or cancel in the window, close it, and run --stop again."
     fi
@@ -189,41 +219,12 @@ fi
 # CARGO_TARGET_DIR (relative to the caller's directory), a configured build.target-dir
 # or an explicit build target all move them. lbm-app, lbm-agent and lbm-hook are
 # packages of one workspace built in one go with one profile, so they land in one
-# directory — which is what lets lbm-app find the agent it starts.
-#
-# --no-build reuses the directory the last build reported, recorded in cargo's own
-# target directory (one record per profile): cargo has no stable way to say where a
-# build would go without building, and a guessed path picks a stale binary. The record
-# carries a fingerprint of the configuration that decides the layout (the CARGO_*
-# variables and every cargo config file cargo reads from here), and is refused once
-# that changed: a build.target added or removed since moves the binaries.
+# directory — which is what lets the agent find the hook it starts. A build with
+# nothing to recompile takes a second, so there is no way to skip it: a path kept
+# from an earlier build could name a stale binary.
 command -v cargo >/dev/null 2>&1 || die "cargo not available"
 CARGO_ARGS=(--manifest-path "$MANIFEST" --bin lbm-app --bin lbm-agent --bin lbm-hook)
 [[ "$CONFIG" == "Release" ]] && CARGO_ARGS+=(--release)
-TARGET_DIR="$(cargo metadata --manifest-path "$MANIFEST" --format-version 1 --no-deps 2>/dev/null \
-    | grep -o '"target_directory":"[^"]*"' | sed 's/^"target_directory":"//; s/"$//')"
-[[ -n "$TARGET_DIR" ]] || die "cargo metadata failed"
-RECORD="$TARGET_DIR/run-lbm-$CONFIG.path"
-
-cargo_config_fingerprint() {
-    {
-        env | grep -E '^CARGO_(BUILD_TARGET|BUILD_TARGET_DIR|TARGET_DIR)=' | sort
-        # Config discovery as cargo does it: the current directory and each parent,
-        # then CARGO_HOME.
-        local dir="$PWD" file
-        while :; do
-            for file in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
-                [[ -f "$file" ]] && { echo "== $file"; cat "$file"; }
-            done
-            [[ "$dir" == / ]] && break
-            dir="${dir%/*}"; [[ -n "$dir" ]] || dir=/
-        done
-        for file in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
-            [[ -f "$file" ]] && { echo "== $file"; cat "$file"; }
-        done
-    } | sha256sum | cut -d' ' -f1
-}
-FINGERPRINT="$(cargo_config_fingerprint)"
 
 # Refuse before building or stopping anything: nothing is lost by asking first.
 if [[ "$NO_LAUNCH" -eq 0 && "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
@@ -231,29 +232,21 @@ if [[ "$NO_LAUNCH" -eq 0 && "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; t
     exit 1
 fi
 
-if [[ "$NO_BUILD" -eq 0 ]]; then
-    # Dev version stamp for the About window: v5.6.0 + 12 commits -> 5.6.0.12 (tags
-    # v* up to 5.x, lbm-* from 6.0.0). Left to Directory.Build.props when git or the
-    # tags are unavailable, or when LBM_VERSION is already set.
-    if [[ -z "${LBM_VERSION:-}" ]]; then
-        LBM_VERSION="$(git -C "$ROOT" describe --tags --long --match 'v[0-9]*' --match 'lbm-[0-9]*' 2>/dev/null \
-            | sed -E 's/^(v|lbm-)//; s/-([0-9]+)-g[0-9a-f]+$/.\1/')"
-        export LBM_VERSION
-    fi
-    step "Building the Rust workspace  (cargo build, $CONFIG${LBM_VERSION:+, v$LBM_VERSION})"
-    # JSON on stdout for the executables' paths, diagnostics rendered on stderr as usual.
-    EXECUTABLES="$(cargo build "${CARGO_ARGS[@]}" --message-format=json-render-diagnostics \
-        | grep -o '"executable":"[^"]*"' | sed 's/^"executable":"//; s/"$//')"
-    [[ "${PIPESTATUS[0]}" -eq 0 ]] || die "cargo build failed"
-    APP="$(grep '/lbm-app$' <<<"$EXECUTABLES")"
-    [[ -n "$APP" ]] || die "cargo reported no lbm-app executable"
-    printf '%s\n%s\n' "$APP" "$FINGERPRINT" >"$RECORD" || warn "could not record the build in $RECORD"
-else
-    [[ -f "$RECORD" ]] || die "no $CONFIG build recorded by run-lbm.sh in $TARGET_DIR: run it once without --no-build"
-    { IFS= read -r APP; IFS= read -r RECORDED; } <"$RECORD"
-    [[ "${RECORDED:-}" == "$FINGERPRINT" ]] \
-        || die "the cargo configuration changed since the last $CONFIG build ($RECORD): run it once without --no-build"
+# Dev version stamp for the About window: v5.6.0 + 12 commits -> 5.6.0.12 (tags v* up
+# to 5.x, lbm-* from 6.0.0). Left to Directory.Build.props when git or the tags are
+# unavailable, or when LBM_VERSION is already set.
+if [[ -z "${LBM_VERSION:-}" ]]; then
+    LBM_VERSION="$(git -C "$ROOT" describe --tags --long --match 'v[0-9]*' --match 'lbm-[0-9]*' 2>/dev/null \
+        | sed -E 's/^(v|lbm-)//; s/-([0-9]+)-g[0-9a-f]+$/.\1/')"
+    export LBM_VERSION
 fi
+step "Building the Rust workspace  (cargo build, $CONFIG${LBM_VERSION:+, v$LBM_VERSION})"
+# JSON on stdout for the executables' paths, diagnostics rendered on stderr as usual.
+EXECUTABLES="$(cargo build "${CARGO_ARGS[@]}" --message-format=json-render-diagnostics \
+    | grep -o '"executable":"[^"]*"' | sed 's/^"executable":"//; s/"$//')"
+[[ "${PIPESTATUS[0]}" -eq 0 ]] || die "cargo build failed"
+APP="$(grep '/lbm-app$' <<<"$EXECUTABLES")"
+[[ -n "$APP" ]] || die "cargo reported no lbm-app executable"
 
 BIN_DIR="${APP%/*}"
 for bin in lbm-app lbm-agent lbm-hook; do
@@ -279,10 +272,26 @@ step "Stopping the running agent and hook"
 stop "old Avalonia UI" legacy-window TERM
 stop_resident || die "LittleBigMouse is not fully stopped: not launching on top of it"
 
+# The agent of this build, started here rather than left to the window: a window
+# opened meanwhile (from the desktop, while the stop ran) has spent its one launch on
+# the agent just stopped, and only connects. It finds this one by itself, as does the
+# new window below. The agent is ready once its socket is newer than the marker.
+step "Starting the agent  ($BIN_DIR/lbm-agent)"
+( cd "$BIN_DIR" && exec nohup ./lbm-agent --ui "$APP" </dev/null >/dev/null 2>&1 ) &
+disown
+AGENT_PID=$!
+deadline=$(( $(now_ms) + 10000 ))
+until [[ -S "$ENDPOINT" && ( ! -e "$MARKER" || "$ENDPOINT" -nt "$MARKER" ) ]]; do
+    kill -0 "$AGENT_PID" 2>/dev/null || die "the agent exited at once: see its log"
+    (( $(now_ms) < deadline )) || { warn "the agent is not listening at $ENDPOINT after 10 s"; break; }
+    sleep 0.1
+done
+note "pid $AGENT_PID — listening at $ENDPOINT"
+rm -f "$MARKER"
+
 # --replace only when asked: the open window hands its layout draft to the new one
 # and closes. Without it, a window opened in the last instant is activated rather than
-# replaced, and the new one exits, so nothing is lost. The new window finds no agent
-# and starts the one beside it.
+# replaced, and the new one exits, so nothing is lost.
 LAUNCH=("$APP")
 if [[ "$REPLACE_WINDOW" -ne 0 ]]; then
     LAUNCH+=(--replace)

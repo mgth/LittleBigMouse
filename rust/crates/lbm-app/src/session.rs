@@ -4,7 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lbm_ipc::framing::{read_frame, write_frame};
 use serde_json::{json, Value};
@@ -42,6 +42,27 @@ pub struct Config {
 pub struct Launch {
     pub program: PathBuf,
     pub frontend: PathBuf,
+    /// When this window started: a stop marker written after it cancels its launch.
+    pub since: SystemTime,
+}
+
+/// The stop marker beside an agent endpoint: `<endpoint>.stopped`. `run-lbm.sh --stop`
+/// (or any tool that stops the agent on purpose) touches it before stopping the
+/// residents, so that a window already open — possibly still starting, its one
+/// launch not yet spent — does not bring the agent back behind the stop. Only windows
+/// older than the marker obey it: a window opened afterwards starts its agent as
+/// usual, so a stop never disables LittleBigMouse for good.
+pub fn stop_marker(endpoint: &Path) -> PathBuf {
+    let mut name = endpoint.file_name().unwrap_or_default().to_os_string();
+    name.push(".stopped");
+    endpoint.with_file_name(name)
+}
+
+/// Whether a stop was requested after `since`, per the marker beside `endpoint`.
+fn stopped_since(endpoint: &Path, since: SystemTime) -> bool {
+    std::fs::metadata(stop_marker(endpoint))
+        .and_then(|marker| marker.modified())
+        .is_ok_and(|stopped| stopped >= since)
 }
 
 impl Config {
@@ -60,7 +81,11 @@ impl Config {
                     } else {
                         "lbm-agent"
                     });
-                    Some(Launch { program, frontend })
+                    Some(Launch {
+                        program,
+                        frontend,
+                        since: SystemTime::now(),
+                    })
                 })
             },
             retry: Duration::from_millis(250),
@@ -154,10 +179,14 @@ async fn maintain(mut config: Config, emit: &impl Fn(Event) -> bool) {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) {
                     if let Some(launch) = config.launch.take() {
-                        why = match launch.start() {
-                            Ok(()) => "starting the agent".into(),
-                            Err(error) => {
-                                format!("could not start {}: {error}", launch.program.display())
+                        why = if stopped_since(&config.endpoint, launch.since) {
+                            "LittleBigMouse was stopped: waiting for an agent".into()
+                        } else {
+                            match launch.start() {
+                                Ok(()) => "starting the agent".into(),
+                                Err(error) => {
+                                    format!("could not start {}: {error}", launch.program.display())
+                                }
                             }
                         };
                     }
@@ -365,6 +394,7 @@ mod tests {
                 launch: Some(Launch {
                     program,
                     frontend: frontend.clone(),
+                    since: SystemTime::now(),
                 }),
                 retry: Duration::from_millis(10),
                 deadline: Duration::from_secs(1),
@@ -384,6 +414,59 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("launched")).unwrap(),
             format!("--ui\n{}\n", frontend.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_after_the_window_opened_cancels_its_launch_but_not_a_later_windows() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("fake-agent");
+        std::fs::write(&program, "#!/bin/sh\necho launched >> launched\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = dir.path().join("missing.sock");
+        let run = |since: SystemTime| {
+            let (send, events) = std::sync::mpsc::channel();
+            let session = spawn(
+                Config {
+                    endpoint: endpoint.clone(),
+                    launch: Some(Launch {
+                        program: program.clone(),
+                        frontend: dir.path().join("frontend"),
+                        since,
+                    }),
+                    retry: Duration::from_millis(10),
+                    deadline: Duration::from_secs(1),
+                },
+                move |event| send.send(event).is_ok(),
+            );
+            let first = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(session);
+            match first {
+                Event::Disconnected(why) => why,
+                _ => panic!("connected to a missing endpoint"),
+            }
+        };
+        let opened = SystemTime::now() - Duration::from_secs(60);
+        std::fs::write(stop_marker(&endpoint), "").unwrap();
+        assert_eq!(
+            run(opened),
+            "LittleBigMouse was stopped: waiting for an agent"
+        );
+        assert!(!dir.path().join("launched").exists());
+        // A window opened after the stop starts its agent as usual.
+        assert_eq!(
+            run(SystemTime::now() + Duration::from_secs(1)),
+            "starting the agent"
+        );
+    }
+
+    #[test]
+    fn the_stop_marker_sits_beside_the_endpoint() {
+        assert_eq!(
+            stop_marker(Path::new("/run/user/1000/lbm-agent.sock")),
+            PathBuf::from("/run/user/1000/lbm-agent.sock.stopped")
         );
     }
 }

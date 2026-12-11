@@ -72,6 +72,9 @@ check() {
   cd "$srcdir/$pkgname/rust"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # Same as build(): lbm-app's build script reruns when LBM_VERSION changes, and the
+  # tests rebuild the lbm-app binary package() installs.
+  export LBM_VERSION="$pkgver"
   cargo test --frozen --release
 }
 

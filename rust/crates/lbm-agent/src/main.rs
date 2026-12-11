@@ -391,9 +391,7 @@ fn run(options: Options) -> ExitCode {
                 None => eprintln!("[lbm-agent] no hook beside the agent: waiting for one"),
             }
         }
-        agent
-            .run(signals, inputs_rx, termination())
-            .await;
+        agent.run(signals, inputs_rx, termination()).await;
         ExitCode::SUCCESS
     })
 }

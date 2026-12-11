@@ -86,9 +86,12 @@ die()  { echo -e "${R}$*${N}" >&2; exit 1; }
 # scan: one `find` lists "<pid> <exe>" for every process this user owns — one process
 # per scan, not one per PID. pids_of then filters a scan in the shell. That needs a find
 # with -uid and -printf (GNU, not BusyBox): checked once, before any signal, since an
-# empty listing from a find that refused would read as "nothing running".
-find /proc/self/exe -maxdepth 0 -uid "$UID" -printf '%h %l\n' 2>/dev/null | grep -q "^/proc/" \
-    || die "this launcher needs GNU find (-uid, -printf) to see LittleBigMouse's processes"
+# empty listing from a find that refused would read as "nothing running". A build-only
+# run (--no-launch) looks at no process and needs neither this nor the clock below.
+if [[ "$NO_LAUNCH" -eq 0 || "$STOP_ONLY" -ne 0 ]]; then
+    find /proc/self/exe -maxdepth 0 -uid "$UID" -printf '%h %l\n' 2>/dev/null | grep -q "^/proc/" \
+        || die "this launcher needs GNU find (-uid, -printf) to see LittleBigMouse's processes"
+fi
 scan() {
     find /proc -mindepth 2 -maxdepth 2 -name exe -uid "$UID" -printf '%h %l\n' 2>/dev/null
 }
@@ -118,7 +121,9 @@ if [[ -n "${EPOCHREALTIME:-}" ]]; then
 else
     now_ms() { date +%s%3N; }
 fi
-[[ "$(now_ms)" =~ ^[0-9]+$ ]] || die "no millisecond clock (bash 5, or GNU date)"
+if [[ "$NO_LAUNCH" -eq 0 || "$STOP_ONLY" -ne 0 ]]; then
+    [[ "$(now_ms)" =~ ^[0-9]+$ ]] || die "no millisecond clock (bash 5, or GNU date)"
+fi
 
 # stop <label> <kind> <first signal>: signal, wait up to 5 s, then SIGTERM, then
 # SIGKILL. A first signal of WAIT sends nothing: the process was told to leave already.
@@ -328,23 +333,40 @@ if [[ "$REPLACE_WINDOW" -ne 0 ]]; then
 else
     step "Launching LittleBigMouse  ($APP)"
 fi
-nohup "${LAUNCH[@]}" >"$LOG" 2>&1 &
+# The window says when it is up: LBM_STARTUP_ACK names a file it writes "opened" to
+# once its native window exists, or "activated" once the session's open editor
+# answered. Exiting without writing is a failed start, whatever the timing.
+ACK="$(mktemp "${TMPDIR:-/tmp}/lbm-app-ack.XXXXXX")" || die "could not create the startup acknowledgement file"
+LBM_STARTUP_ACK="$ACK" nohup "${LAUNCH[@]}" >"$LOG" 2>&1 &
 WINDOW_PID=$!
-disown
-# The window is up once it has lasted a few seconds; one that exits at once has
-# either handed over to a window already open (which then remains) or failed.
-deadline=$(( $(now_ms) + 3000 ))
-while (( $(now_ms) < deadline )) && kill -0 "$WINDOW_PID" 2>/dev/null; do sleep 0.1; done
-if kill -0 "$WINDOW_PID" 2>/dev/null; then
-    note "pid $WINDOW_PID — window log: $LOG"
-elif running rust-window; then
-    note "the open window (pid $(echo $(pids_of rust-window))) took over"
-else
-    warn "the window exited at once — its log ($LOG) ends with:"
-    tail -n 5 "$LOG" | sed 's/^/      /'
-    # The agent started for it would hold the mice with no window to show it.
-    [[ -n "$AGENT_PID" ]] && stop "agent" agent TERM
-    die "LittleBigMouse did not start"
-fi
+deadline=$(( $(now_ms) + 60000 ))
+until [[ -s "$ACK" ]] || ! kill -0 "$WINDOW_PID" 2>/dev/null; do
+    if (( $(now_ms) >= deadline )); then ACKED=pending; break; fi
+    sleep 0.1
+done
+# Left in place while pending: the window may still write to it.
+[[ "${ACKED:-}" == pending ]] || { ACKED="$(<"$ACK")"; rm -f "$ACK"; }
+case "$ACKED" in
+    pending)
+        disown "$WINDOW_PID" 2>/dev/null
+        warn "the window (pid $WINDOW_PID) has not opened after 60 s: still starting? log: $LOG" ;;
+    opened)
+        disown "$WINDOW_PID" 2>/dev/null
+        note "pid $WINDOW_PID — window log: $LOG" ;;
+    activated)
+        wait "$WINDOW_PID" 2>/dev/null
+        note "the open window took the request (pid $(echo $(pids_of rust-window)))" ;;
+    *)
+        wait "$WINDOW_PID"; STATUS=$?
+        warn "the window did not open (exit status $STATUS) — its log ($LOG) ends with:"
+        tail -n 5 "$LOG" | sed 's/^/      /'
+        # The agent and hook started for it would hold the mice with no window.
+        if [[ -n "$AGENT_PID" ]]; then
+            step "Stopping the agent and hook started for it"
+            stop_resident || warn "an agent or hook is still running"
+        fi
+        echo -e "${R}LittleBigMouse did not start${N}" >&2
+        exit "$(( STATUS == 0 ? 1 : STATUS ))" ;;
+esac
 
 echo -e "\n${G}Done.${N}"

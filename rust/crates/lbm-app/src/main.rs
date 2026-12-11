@@ -3715,6 +3715,9 @@ fn main() -> eframe::Result<()> {
     // Before anything opens the display: a stop issued from here on cancels this
     // window's automatic agent launch (session::stop_marker).
     lbm_app::session::process_start();
+    // Taken out of the environment at once: the hosts and the agent this window starts
+    // must not acknowledge in its place.
+    let ack = StartupAck::from_environment();
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--test-pattern-host") {
         std::process::exit(lbm_pattern::viewer::run(std::env::args().skip(2)));
@@ -3747,6 +3750,7 @@ fn main() -> eframe::Result<()> {
         draft,
     } = launch
     else {
+        ack.send("activated");
         return Ok(());
     };
     let options = eframe::NativeOptions {
@@ -3761,6 +3765,8 @@ fn main() -> eframe::Result<()> {
         "LittleBigMouse",
         options,
         Box::new(move |cc| {
+            // The native window and its GL context exist once this runs.
+            ack.send("opened");
             inbox.attach(cc.egui_ctx.clone());
             let mut app = App::new(cc.egui_ctx.clone());
             app.instance = Some(inbox);
@@ -3768,6 +3774,33 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// `LBM_STARTUP_ACK=<file>`: a launcher's way to learn that this editor really
+/// opened its window ("opened") or handed the request to the session's open editor,
+/// which answered ("activated"). Without it a launcher can only guess from timing; an
+/// editor that fails exits without writing.
+struct StartupAck(Option<std::path::PathBuf>);
+
+impl StartupAck {
+    const VARIABLE: &'static str = "LBM_STARTUP_ACK";
+
+    fn from_environment() -> Self {
+        let file = std::env::var_os(Self::VARIABLE).filter(|v| !v.is_empty());
+        std::env::remove_var(Self::VARIABLE);
+        Self(file.map(Into::into))
+    }
+
+    fn send(&self, what: &str) {
+        if let Some(file) = &self.0 {
+            if let Err(error) = std::fs::write(file, format!("{what}\n")) {
+                eprintln!(
+                    "[lbm-app] could not acknowledge the start in {}: {error}",
+                    file.display()
+                );
+            }
+        }
+    }
 }
 
 /// The Little Big Mouse logo for the title bar, taskbar and Alt+Tab. Without it eframe

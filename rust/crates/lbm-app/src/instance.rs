@@ -79,6 +79,11 @@ pub struct Address {
     drafts: PathBuf,
 }
 impl Address {
+    /// Where the editors of this session keep handed-over drafts: the same directory
+    /// for the open editor and a contender, since both name it from the session.
+    pub fn drafts(&self) -> &std::path::Path {
+        &self.drafts
+    }
     pub fn session() -> io::Result<Self> {
         #[cfg(unix)]
         {

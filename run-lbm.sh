@@ -373,13 +373,22 @@ case "$ACKED" in
         # The reason is instance::Refused's, as the new window logged it. A draft the
         # open window could not write refuses it edited or not: saving or discarding
         # changes nothing there, the drafts directory (or the disk) is what to fix.
+        # The directory is the one the new window logged (the open editor's too, both
+        # name it from the session), never a guess: a shared $TMPDIR holds other
+        # accounts' and sessions' drafts. Shown shell-quoted.
         if grep -qF 'could not keep its draft for the handover' "$LOG"; then
-            DRAFTS_DIR="${XDG_RUNTIME_DIR:-}"
-            [[ -n "$DRAFTS_DIR" && -d "$DRAFTS_DIR" ]] || DRAFTS_DIR="${TMPDIR:-/tmp}"
             warn "the open window could not write the layout draft it would hand over"
-            note "its drafts directory must be a real directory (not a symlink) owned by you, mode 0700:"
-            ls -ld "$DRAFTS_DIR"/lbm-editor*.drafts 2>/dev/null | sed 's/^/      /' \
-                || note "  (none found under $DRAFTS_DIR)"
+            DRAFTS_DIR="$(sed -n 's/^\[lbm-app\] editor drafts: //p' "$LOG" | tail -n 1)"
+            if [[ -z "$DRAFTS_DIR" ]]; then
+                note "its drafts directory (lbm-editor-<session>.drafts beside the editor's lock) must be"
+            elif [[ -L "$DRAFTS_DIR" ]]; then
+                note "its drafts directory $(printf '%q' "$DRAFTS_DIR") is a symlink; it must be"
+            elif [[ -e "$DRAFTS_DIR" ]]; then
+                note "its drafts directory $(printf '%q' "$DRAFTS_DIR") is $(LC_ALL=C stat -c '%F, mode %a, owner %U' -- "$DRAFTS_DIR" 2>/dev/null); it must be"
+            else
+                note "its drafts directory $(printf '%q' "$DRAFTS_DIR") is missing (its parent may refuse it); it must be"
+            fi
+            note "a real directory (not a symlink) owned by you, mode 700."
             echo -e "${R}Fix that directory (or free the disk), or save and close the open window, then run again${N}" >&2
         else
             echo -e "${R}Save or discard the edits in the open window, then run again${N}" >&2

@@ -21,7 +21,9 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 pub enum Event {
     Activate(oneshot::Sender<Value>),
-    Replace(oneshot::Sender<Value>),
+    /// The draft to hand over, or why this window cannot hand it over without losing
+    /// edits: then it stays open and the replacement gives up.
+    Replace(oneshot::Sender<Result<Value, String>>),
     Close,
 }
 
@@ -321,7 +323,10 @@ pub fn start(address: Address, replace: bool) -> io::Result<Launch> {
                     let response: Value = serde_json::from_str(&read_frame(&mut stream).await?)
                         .map_err(io::Error::other)?;
                     if response["Protocol"] != 1 || response["Ok"] != true {
-                        return Err(io::Error::other("the existing editor refused the request"));
+                        let why = response["Error"].as_str().unwrap_or("no reason given");
+                        return Err(io::Error::other(format!(
+                            "the existing editor refused the request: {why}"
+                        )));
                     }
                     Ok::<_, io::Error>(response)
                 })
@@ -450,19 +455,30 @@ async fn serve(
             if request["Protocol"] != 1 {
                 return Err(io::Error::other("unsupported editor protocol"));
             }
-            let (answer, response) = oneshot::channel();
             let replace = match request["Command"].as_str() {
-                Some("Activate") => {
-                    emit(events, wake, Event::Activate(answer))?;
-                    false
-                }
-                Some("Replace") => {
-                    emit(events, wake, Event::Replace(answer))?;
-                    true
-                }
+                Some("Activate") => false,
+                Some("Replace") => true,
                 _ => return Err(io::Error::other("unknown editor command")),
             };
-            let draft = response.await.map_err(io::Error::other)?;
+            let draft = if replace {
+                let (answer, response) = oneshot::channel();
+                emit(events, wake, Event::Replace(answer))?;
+                match response.await.map_err(io::Error::other)? {
+                    Ok(draft) => draft,
+                    Err(why) => {
+                        write_frame(
+                            &mut stream,
+                            &json!({"Protocol":1, "Ok":false, "Error":why}).to_string(),
+                        )
+                        .await?;
+                        return Err(io::Error::other(format!("replacement refused: {why}")));
+                    }
+                }
+            } else {
+                let (answer, response) = oneshot::channel();
+                emit(events, wake, Event::Activate(answer))?;
+                response.await.map_err(io::Error::other)?
+            };
             // On disk before it leaves: this editor closes once it is handed over, and
             // the successor may never open a window. Without a copy, no handover — the
             // successor gives up and this window stays with its edits.

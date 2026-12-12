@@ -1702,11 +1702,16 @@ impl App {
         }
     }
 
-    /// What this window hands to a replacement: a draft it holds and has not adopted
-    /// yet, made over what it shows, rather than the layout it shows (freshly loaded,
-    /// it would be written over that draft's only copy); the handed one while no agent
-    /// has said where it reads; else its own layout (#859 review).
-    fn handover_draft(&self) -> serde_json::Value {
+    /// What this window hands to a replacement (#859 review):
+    /// - the layout it shows, when edited: those edits are the newest, and a draft
+    ///   pending for other displays or another configuration stays on disk;
+    /// - nothing, when edited while a draft made over the same profile is still
+    ///   pending: one of the two would be lost, so the replacement is refused and this
+    ///   window stays open with both;
+    /// - unedited, the pending draft made over what it shows (the freshly read layout
+    ///   would be written over that draft's only copy), or the handed one while no
+    ///   agent has said where it reads; else the layout it shows.
+    fn handover_draft(&self) -> Result<serde_json::Value, String> {
         let own = self.layout.as_ref().map(|layout| {
             serde_json::json!({
                 "LayoutId": layout.id,
@@ -1717,13 +1722,19 @@ impl App {
             })
         });
         let shown = own.as_ref().and_then(draft_key);
-        let pending = self
+        let same_profile = self
             .replacement_draft
             .iter()
             .chain(&self.kept_drafts)
-            .find(|d| shown.is_some() && draft_key(d) == shown)
-            .or(self.replacement_draft.as_ref());
-        pending.cloned().or(own).unwrap_or(serde_json::Value::Null)
+            .find(|d| shown.is_some() && draft_key(d) == shown);
+        if self.dirty() {
+            if same_profile.is_some() {
+                return Err("the open window holds unsaved edits and an earlier draft of the same layout that it has not restored yet: save or discard its edits first".into());
+            }
+            return Ok(own.unwrap_or(serde_json::Value::Null));
+        }
+        let pending = same_profile.or(self.replacement_draft.as_ref());
+        Ok(pending.cloned().or(own).unwrap_or(serde_json::Value::Null))
     }
 
     /// Requests from other launches. Run from `logic`, which eframe also calls while the
@@ -1747,7 +1758,13 @@ impl App {
                     Event::Replace(reply) => {
                         // Carry the local layout draft without saving it over the user's
                         // profile. The replacement takes its saved reference from disk.
-                        let _ = reply.send(self.handover_draft());
+                        let handed = self.handover_draft();
+                        if let Err(why) = &handed {
+                            self.draft_note = Some(format!(
+                                "A new window asked to replace this one and was refused: {why}."
+                            ));
+                        }
+                        let _ = reply.send(handed);
                     }
                     Event::Close => {
                         self.test_patterns.stop();
@@ -4856,7 +4873,7 @@ mod lifecycle_tests {
         // The window now shows A as freshly read: a replacement gets the draft.
         app.layout = Some(Box::new(fresh.clone()));
         app.read_from = Some("A".into());
-        assert_eq!(app.handover_draft(), over_a);
+        assert_eq!(app.handover_draft(), Ok(over_a.clone()));
 
         let mut over_a_again = fresh.clone();
         app.restore_replacement_draft(&mut over_a_again, "A", true);
@@ -4866,6 +4883,45 @@ mod lifecycle_tests {
         );
         assert!(drafts.kept().is_empty(), "adopted, so forgotten");
         assert!(app.kept_drafts.is_empty());
+    }
+
+    /// Edits made in the window before a draft pending for the same profile was
+    /// restored: the replacement is refused rather than one of the two lost; pending
+    /// for another profile, the edits are handed over (#859 review).
+    #[test]
+    fn newer_edits_in_the_window_are_never_handed_over_for_an_older_draft() {
+        let mut fresh = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(&mut fresh, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
+        let monitor = fresh.monitors()[0].id.clone();
+        let mut dragged = fresh.clone();
+        dragged.set_location(&monitor, lbm_layout::geo::Point::new(500., 0.));
+        let older = serde_json::json!({
+            "Store": "A",
+            "LayoutId": fresh.id,
+            "Document": lbm_app::settings::document(&fresh),
+        });
+        let mut app = App::with_config(egui::Context::default(), None);
+        app.saved = Some(lbm_app::saved::Reference::of(&fresh));
+        app.layout = Some(Box::new(dragged.clone()));
+        app.read_from = Some("A".into());
+        assert!(app.dirty());
+
+        app.replacement_draft = Some(older.clone());
+        assert!(app.handover_draft().is_err(), "handed, same profile");
+        app.replacement_draft = None;
+        app.kept_drafts = vec![older.clone()];
+        assert!(app.handover_draft().is_err(), "on disk only, same profile");
+
+        let mut elsewhere = older;
+        elsewhere["Store"] = "B".into();
+        app.kept_drafts = Vec::new();
+        app.replacement_draft = Some(elsewhere);
+        let handed = app.handover_draft().unwrap();
+        assert_eq!(handed["Store"], "A");
+        assert_eq!(
+            handed["Document"],
+            serde_json::to_value(lbm_app::settings::document(&dragged)).unwrap()
+        );
     }
 
     #[test]

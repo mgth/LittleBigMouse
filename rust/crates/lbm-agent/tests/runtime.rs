@@ -413,12 +413,17 @@ impl AgentWorld for GappingWorld {
         moved.then(|| Box::new(|| true) as lbm_agent::world::GapJob)
     }
 
+    /// Counted when the job runs, not when it is made: a job made and dropped puts
+    /// nothing back.
     fn restore_after_engine(&mut self) -> Option<lbm_agent::world::GapJob> {
         let moved = std::mem::replace(&mut self.gapped, false);
-        if moved {
-            *self.restores.lock().unwrap() += 1;
-        }
-        moved.then(|| Box::new(|| true) as lbm_agent::world::GapJob)
+        let restores = self.restores.clone();
+        moved.then(|| {
+            Box::new(move || {
+                *restores.lock().unwrap() += 1;
+                true
+            }) as lbm_agent::world::GapJob
+        })
     }
 }
 
@@ -525,6 +530,51 @@ async fn a_termination_signal_quits_the_hook_and_closes_the_gaps() {
     assert_eq!(*restores.lock().unwrap(), 0);
 
     stop.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), agent)
+        .await
+        .expect("the agent leaves")
+        .unwrap();
+    assert_eq!(*restores.lock().unwrap(), 1, "the gaps closed");
+    until("the hook told to quit", || {
+        fake.received().last() == Some(&Command::Quit)
+    })
+    .await;
+}
+
+/// The tray's Quit takes the same way out: the hook is told to quit and the outputs go
+/// back before `run` returns, with no shutdown signal at all.
+#[tokio::test]
+async fn the_trays_quit_quits_the_hook_and_closes_the_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = endpoint(&dir);
+    let fake = FakeHook::bind(&endpoint).unwrap();
+    let restores = Arc::new(Mutex::new(0));
+    let world = GappingWorld {
+        layout: None,
+        gapped: false,
+        rebuilds: Arc::new(Mutex::new(0)),
+        restores: restores.clone(),
+    };
+
+    let (hook, signals) = HookClient::spawn(endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, calls_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = tokio::spawn(async move {
+        let mut agent = Agent::new(world, quick(), hook, inputs).with_api(calls_rx);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+
+    until("running in the gapped geometry", || fake.hooked()).await;
+    assert_eq!(*restores.lock().unwrap(), 0);
+
+    let (tray, _frames) = lbm_agent::api::in_process();
+    calls
+        .send(lbm_agent::api::Call::Asked {
+            id: 1,
+            request: lbm_agent::api::Request::Quit,
+            client: tray,
+        })
+        .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), agent)
         .await
         .expect("the agent leaves")

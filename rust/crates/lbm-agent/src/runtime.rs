@@ -104,6 +104,9 @@ pub struct Agent<W> {
     hook_connected: bool,
     /// A frontend asked the agent to leave.
     quitting: bool,
+    /// The outputs to put back on the way out ([`AgentWorld::restore_after_engine`]),
+    /// run and awaited by the run loop before it returns.
+    quit_restore: Option<crate::world::GapJob>,
     seen: api::SeenProcesses,
     /// System sleep, where the platform reports it to the agent (Linux: logind).
     sleep: Option<UnboundedReceiver<SleepSignal>>,
@@ -285,6 +288,7 @@ impl<W: AgentWorld> Agent<W> {
             published: None,
             hook_connected: false,
             quitting: false,
+            quit_restore: None,
             seen: api::SeenProcesses::default(),
             sleep: None,
             on_the_wire: None,
@@ -2037,9 +2041,15 @@ impl<W: AgentWorld> Agent<W> {
     /// Quit to the hook and returns.
     fn quit(&mut self, why: &str) {
         eprintln!("[lbm-agent] -> Quit ({why})");
+        // A Start still waiting is not sent, and its prologue gaps nothing, after it.
+        self.start_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.hook.send(protocol::frame(&[Command::Quit]));
         // The engine's epilogue, as a Stop has it: nothing to do when it never gapped.
-        self.world.restore_after_engine();
+        // Run by the loop on its way out, after the display work under way.
+        if let Some(job) = self.world.restore_after_engine() {
+            self.quit_restore = Some(job);
+        }
         self.quitting = true;
     }
 
@@ -2087,6 +2097,22 @@ impl<W: AgentWorld> Agent<W> {
                 // The Quit must reach the hook before the process goes.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.hook.flush())
                     .await;
+                // The outputs go back before the process goes: after any display change
+                // or prologue under way (the display lock), off the event loop. Bounded,
+                // so that a KScreen that no longer answers cannot hold the exit.
+                if let Some(job) = self.quit_restore.take() {
+                    let lock = self.display_lock.clone();
+                    let restore = async move {
+                        let _reserved = lock.lock_owned().await;
+                        tokio::task::spawn_blocking(job).await.unwrap_or(false)
+                    };
+                    if tokio::time::timeout(std::time::Duration::from_secs(15), restore)
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("[lbm-agent] the outputs could not be put back in time");
+                    }
+                }
                 // The other machines are told rather than left to notice the silence.
                 if let Some(peers) = &mut self.peers {
                     peers.stop().await;

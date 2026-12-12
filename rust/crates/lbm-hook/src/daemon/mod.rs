@@ -64,6 +64,11 @@ pub fn receive_message(line: &str, client_id: ClientId, server: &ServerHandle, s
                 if let Some(shortcut) = unavailable {
                     server.send_to(client_id, &Event::ShortcutUnavailable { shortcut });
                 }
+                // The same: the backend came up before this client was there.
+                let backend = *shared.backend.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(backend) = backend {
+                    server.send_to(client_id, &Event::InputBackend { backend });
+                }
             }
             Command::Run => run(shared),
             Command::Stop => {
@@ -621,6 +626,24 @@ mod tests {
             agent.next("what was said before it came").await,
             Event::ShortcutUnavailable {
                 shortcut: "Ctrl+Alt+F9".to_string(),
+            }
+        );
+    }
+
+    /// The backend comes up while the hook starts, which is before its agent listens:
+    /// said only then, a fallback would never reach the window that has to show it.
+    #[tokio::test]
+    async fn a_client_arriving_later_hears_which_backend_routes() {
+        use lbm_ipc::protocol::Backend;
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        shared.report_backend(Backend::Portal);
+
+        let mut agent = crate::testing::Listening::to(shared).await;
+
+        assert_eq!(
+            agent.next("what was said before it came").await,
+            Event::InputBackend {
+                backend: Backend::Portal,
             }
         );
     }

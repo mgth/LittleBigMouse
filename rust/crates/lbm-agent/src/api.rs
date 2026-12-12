@@ -563,6 +563,12 @@ pub struct Snapshot {
     /// (`crate::input_sharing`): never watched in between. Additive; absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_sharing: Vec<lbm_ipc::sharing::Running>,
+    /// The backend the hook routes with, as it said (Linux: `Evdev`, or one of the
+    /// fallbacks `Portal` and `X11`, whose limits a window has to be able to tell). In
+    /// the state because the hook says it once, as it starts. Additive; absent until a
+    /// hook has said it, and on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_backend: Option<lbm_ipc::protocol::Backend>,
     /// The user asked for the update check at startup and once a day (`AutoUpdate`).
     /// Read by the agent's own check (`crate::update`, Windows). Additive; absent
     /// before there are options.

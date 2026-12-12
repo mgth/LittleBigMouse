@@ -82,6 +82,9 @@ pub struct Conversation {
     pub excluded_file: Option<std::path::PathBuf>,
     /// The other sharing tools the agent found running, as its state says.
     pub sharing: Vec<lbm_ipc::sharing::Running>,
+    /// The backend the hook routes with, as it said (Linux); `None` until it has, and
+    /// for one this version has no name for.
+    pub input_backend: Option<lbm_ipc::protocol::Backend>,
     /// Whether anything has been heard from the agent yet.
     pub heard: bool,
     /// What an `ApplyTopology` reported: the command lines, and whether they were only
@@ -164,6 +167,8 @@ impl Conversation {
             Message::Hook { name, payload } => {
                 if name == "ShortcutUnavailable" {
                     self.shortcut_unavailable = Some(payload);
+                } else if name == "InputBackend" {
+                    self.input_backend = lbm_ipc::protocol::Backend::named(&payload);
                 }
                 Vec::new()
             }
@@ -251,6 +256,10 @@ impl Conversation {
             .map(std::path::PathBuf::from);
         // Absent from an older agent's state, and when there are none.
         self.sharing = serde_json::from_value(snapshot["InputSharing"].clone()).unwrap_or_default();
+        // The same; and gone from the state with the hook that said it.
+        self.input_backend = snapshot["InputBackend"]
+            .as_str()
+            .and_then(lbm_ipc::protocol::Backend::named);
         // Through `update`, not written straight onto the state: the rule that ends a
         // live preview when the engine goes down lives there, and it needs the transition.
         let said = lbm_ui::Action::AgentSaid {
@@ -476,6 +485,33 @@ mod tests {
         // The agent no longer says it (switched since, or an older agent): gone.
         agent.said(Message::State(snapshot("Running", true)), &mut state);
         assert!(agent.switch_failures.is_empty());
+    }
+
+    #[test]
+    fn the_hooks_backend_is_known_while_the_state_says_it() {
+        use lbm_ipc::protocol::Backend;
+        let mut agent = Conversation::after([]);
+        let mut state = lbm_ui::State::default();
+        let mut found = snapshot("Running", true);
+        found["InputBackend"] = json!("Portal");
+        agent.said(Message::State(found.clone()), &mut state);
+        assert_eq!(agent.input_backend, Some(Backend::Portal));
+        // A backend a newer hook names: nothing is assumed of it.
+        found["InputBackend"] = json!("Libei");
+        agent.said(Message::State(found), &mut state);
+        assert_eq!(agent.input_backend, None);
+        // Said by the hook while this window is open.
+        agent.said(
+            Message::Hook {
+                name: "InputBackend".to_owned(),
+                payload: "X11".to_owned(),
+            },
+            &mut state,
+        );
+        assert_eq!(agent.input_backend, Some(Backend::X11));
+        // The hook is gone, or the agent is an older one that does not say: nothing.
+        agent.said(Message::State(snapshot("Dead", true)), &mut state);
+        assert_eq!(agent.input_backend, None);
     }
 
     #[test]

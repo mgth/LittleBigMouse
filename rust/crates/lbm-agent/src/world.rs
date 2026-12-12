@@ -630,23 +630,27 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
     /// not. A document made while it was (its sources say which machine they are on)
     /// applied to the layout made after it left, or the other way round, would be an
     /// edit of a desktop that is not there.
+    ///
+    /// Not an equality with every machine the layout holds: a document leaves out a
+    /// detached source with no input value (`to_monitor_dto`), so a remote whose only
+    /// source is one of those is in the layout and in no document, the window's
+    /// included. Nor with what a document of the layout would name: an edit that learns
+    /// such a source's input value writes it, and its machine with it. So the document
+    /// names at least the machines a document of the layout would, and only machines
+    /// the layout holds.
     fn editable_by(
         &mut self,
         layout_id: &str,
         document: &LayoutDocument,
     ) -> Result<&mut Layout, String> {
         let layout = self.editable(layout_id)?;
-        if let Some(stored) = &document.layout {
-            let mut theirs: Vec<String> = stored
-                .monitors
-                .values()
-                .filter_map(|m| m.sources.as_ref())
-                .flat_map(|sources| sources.values())
-                .filter_map(|s| s.host.clone())
-                .collect();
-            theirs.sort();
-            theirs.dedup();
-            if theirs != layout.hosts() {
+        if document.layout.is_some() {
+            let theirs = document_hosts(document);
+            let written = document_hosts(&LayoutDocument::of(layout));
+            let held = layout.hosts();
+            if !written.iter().all(|h| theirs.contains(h))
+                || !theirs.iter().all(|h| held.contains(h))
+            {
                 return Err(format!(
                     "the layout {layout_id} was edited with other machines than are linked \
                      now: the displays changed"
@@ -725,6 +729,21 @@ pub(crate) fn positions_from(layout: &Layout, document: &LayoutDocument) -> Layo
         o.priority_unhooked = now.priority_unhooked.clone();
     });
     edited
+}
+
+/// The machines a document's sources name, sorted, each once.
+fn document_hosts(document: &LayoutDocument) -> Vec<String> {
+    let mut hosts: Vec<String> = document
+        .layout
+        .iter()
+        .flat_map(|stored| stored.monitors.values())
+        .filter_map(|m| m.sources.as_ref())
+        .flat_map(|sources| sources.values())
+        .filter_map(|s| s.host.clone())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
 }
 
 /// The signature of displays not read yet ([`World::display_signature`]).

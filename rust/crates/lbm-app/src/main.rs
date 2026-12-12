@@ -1915,7 +1915,8 @@ impl App {
                 }
             }
             if let Some(refused) = self.pending_options.answered(*id, result.is_err()) {
-                self.options_not_saved(&refused);
+                let why = result.as_ref().err().map_or("", String::as_str);
+                self.options_not_saved(&refused.refused_by(why));
             }
             if self.topology_pending == Some(*id) {
                 self.topology_pending = None;

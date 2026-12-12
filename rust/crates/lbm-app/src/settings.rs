@@ -86,6 +86,21 @@ impl Dropped {
     pub fn excluded_changed(&self) -> bool {
         self.request.get("Excluded").is_some()
     }
+
+    /// The changes a refusal `why` says were not kept: the autostart choice only when
+    /// the agent says it stored the rest ([`lbm_ipc::options::AUTOSTART_NOT_SAVED`]),
+    /// else all of them (#849 review: a preference the agent had stored was taken
+    /// back with the autostart).
+    pub fn refused_by(mut self, why: &str) -> Dropped {
+        if why.starts_with(lbm_ipc::options::AUTOSTART_NOT_SAVED) {
+            let load_at_startup = self.request.get("LoadAtStartup").cloned();
+            self.request = serde_json::json!({});
+            if let Some(value) = load_at_startup {
+                self.request["LoadAtStartup"] = value;
+            }
+        }
+        self
+    }
 }
 
 impl PendingOptions {

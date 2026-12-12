@@ -428,13 +428,12 @@ pub fn change(backend: super::Backend, change_: Change, connector: &str) -> Resu
     Ok(())
 }
 
-/// Re-read before acting and after the tool exits. A successful process is not proof
-/// that the compositor accepted the requested state. No shell interpolation is used.
 /// The backend a monitor action goes through: the one answering, unless the session's
-/// own (`preferred`, [`super::Backend::detect`]) is KScreen and only xrandr answers for
-/// now — a `kscreen-doctor` that did not answer is being asked again, and the outputs the
-/// session acts on are KScreen's (#849 review: a detach went through xrandr while
-/// KScreen was back). Refused then, to be tried again once it answers.
+/// own (`preferred`, [`super::Backend::detect`]) is KScreen and the fresh read went
+/// through xrandr — a `kscreen-doctor` that did not answer is being asked again, and
+/// the outputs the session acts on are KScreen's (#849 review: a detach went through
+/// xrandr while KScreen was back). Refused then, to be tried again once the reads are
+/// KScreen's.
 pub fn action_backend(
     answering: Option<super::Backend>,
     preferred: Option<super::Backend>,
@@ -443,13 +442,16 @@ pub fn action_backend(
     match (answering, preferred) {
         (None, _) => Err("No display backend answers.".into()),
         (Some(XRandR), Some(KScreen)) => Err(
-            "KScreen does not answer for now: monitor actions wait for it; try again in a moment"
+            "the outputs were read through xrandr while KScreen is coming back; try again in a \
+             moment"
                 .into(),
         ),
         (Some(backend), _) => Ok(backend),
     }
 }
 
+/// Re-read before acting and after the tool exits. A successful process is not proof
+/// that the compositor accepted the requested state. No shell interpolation is used.
 pub fn change_checked(
     backend: super::Backend,
     action: Change,

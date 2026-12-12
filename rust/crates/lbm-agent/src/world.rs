@@ -1615,7 +1615,11 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         self.persistence
             .save_live(&layout.options)
             .map_err(|e| e.to_string())?;
-        autostart.unwrap_or(Ok(()))
+        // Said as such: the rest is stored, and a frontend takes back the autostart
+        // choice only (#849 review).
+        autostart
+            .unwrap_or(Ok(()))
+            .map_err(|why| format!("{}{why}", lbm_ipc::options::AUTOSTART_NOT_SAVED))
     }
 
     fn app_options(&self) -> Option<(bool, bool)> {

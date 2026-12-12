@@ -5191,3 +5191,35 @@ async fn a_read_of_unchanged_displays_leaves_a_preview_running() {
     assert_eq!(state["LayoutRevision"], revision, "nothing rebuilt");
     assert_eq!(loads(&fake), 1);
 }
+
+/// A SaveOptions whose autostart could not be changed is refused as such: the rest was
+/// stored, and a frontend takes back only the autostart choice (#849 review).
+#[tokio::test]
+async fn an_autostart_that_fails_says_the_rest_was_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hook_endpoint, api_endpoint) = endpoints(&dir);
+    let _fake = FakeHook::bind(&hook_endpoint).unwrap();
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, _listener) = listen(&api_endpoint);
+    let world = system_world(dir.path());
+    tokio::spawn(async move {
+        let mut agent = Agent::new(world, Timings::default(), hook, inputs).with_api(calls);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+    let mut frontend = Frontend::connect(&api_endpoint).await;
+    frontend.ask(json!({ "Method": "Subscribe" })).await;
+    // The autostart entry cannot be written: a file where its folder would be.
+    std::fs::write(dir.path().join("autostart"), b"not a folder").unwrap();
+    let answer = frontend
+        .ask(
+            json!({ "Method": "SaveOptions", "Options": { "StartMinimized": true },
+            "LoadAtStartup": true }),
+        )
+        .await;
+    let why = answer["Error"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with(lbm_ipc::options::AUTOSTART_NOT_SAVED),
+        "{answer}"
+    );
+}

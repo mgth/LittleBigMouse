@@ -200,6 +200,32 @@ fn unanswered_preferences_accumulate_and_only_the_latest_answer_clears_them() {
     );
     assert!(!refused.excluded_changed());
 
+    // Refused for the autostart alone, the rest stored by the agent: only the autostart
+    // choice is taken back (#849 review).
+    pending.add(
+        save_options(&base, &both, Some(&["b.exe".to_owned()])).1,
+        Some("/a"),
+        &base,
+    );
+    pending.sent(5);
+    let why = format!(
+        "{}the entry could not be written",
+        lbm_ipc::options::AUTOSTART_NOT_SAVED
+    );
+    let refused = pending.answered(5, true).unwrap().refused_by(&why);
+    let mut shown = both.clone();
+    refused.revert(&mut shown);
+    assert_eq!(shown.load_at_startup, base.load_at_startup, "taken back");
+    assert_eq!(shown.start_minimized, both.start_minimized, "stored: kept");
+    assert!(!refused.excluded_changed(), "stored: not read again");
+    // Any other refusal takes back everything, as from an older agent.
+    pending.add(save_options(&base, &both, None).1, Some("/a"), &base);
+    pending.sent(6);
+    let refused = pending.answered(6, true).unwrap().refused_by("disk full");
+    let mut shown = both.clone();
+    refused.revert(&mut shown);
+    assert_eq!(shown.start_minimized, base.start_minimized);
+
     // Changes made over one agent configuration are not written into another's: the
     // excluded list of one data directory replayed into another (#849 review).
     pending.add(

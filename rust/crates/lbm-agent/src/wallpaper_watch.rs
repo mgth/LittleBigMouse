@@ -204,9 +204,18 @@ fn places(
 /// Must be called from within the runtime: the reader is a task of it.
 #[cfg(target_os = "linux")]
 pub fn watch_file(file: &std::path::Path, changes: Changes) -> std::io::Result<Watching> {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    use tokio::io::unix::AsyncFd;
 
     use crate::watch::events;
+
+    /// An inotify descriptor handed to the reactor.
+    fn register(fd: OwnedFd) -> std::io::Result<AsyncFd<OwnedFd>> {
+        // SAFETY: the AsyncFd owns this OwnedFd: it stays open, and `as_raw_fd` returns
+        // the same descriptor, until the AsyncFd drops.
+        unsafe { AsyncFd::register(fd) }.map_err(Into::into)
+    }
 
     /// Ends the reader with the watch; the descriptor goes with the task.
     struct Reader(tokio::task::JoinHandle<()>);
@@ -218,7 +227,7 @@ pub fn watch_file(file: &std::path::Path, changes: Changes) -> std::io::Result<W
 
     let file = file.to_path_buf();
     let mut target = places(&file);
-    let mut fd = tokio::io::unix::AsyncFd::new(events::inotify(&target.0)?)?;
+    let mut fd = register(events::inotify(&target.0)?)?;
     let reader = tokio::spawn(async move {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
@@ -248,7 +257,7 @@ pub fn watch_file(file: &std::path::Path, changes: Changes) -> std::io::Result<W
             // that the reading it asks for is taken with the new place already watched.
             let now = places(&file);
             if now != target {
-                match events::inotify(&now.0).and_then(tokio::io::unix::AsyncFd::new) {
+                match events::inotify(&now.0).and_then(register) {
                     Ok(moved) => {
                         fd = moved;
                         target = now;

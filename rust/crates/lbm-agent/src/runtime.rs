@@ -104,6 +104,8 @@ pub struct Agent<W> {
     hook_connected: bool,
     /// A frontend asked the agent to leave.
     quitting: bool,
+    /// How long the way out (`leave`) may take, whatever is left undone then.
+    quit_deadline: std::time::Duration,
     seen: api::SeenProcesses,
     /// System sleep, where the platform reports it to the agent (Linux: logind).
     sleep: Option<UnboundedReceiver<SleepSignal>>,
@@ -257,6 +259,23 @@ pub struct Agent<W> {
     peers_seen: Option<crate::peers::PeersState>,
 }
 
+/// How long an agent that quits may take to leave (`Agent::with_quit_deadline`): less
+/// than a launcher waits after its SIGTERM.
+pub const QUIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How long the runtime may wait, once the agent has returned, for the blocking work
+/// still running (a probe of the displays): not the deadline over again.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Runs `main` on `runtime` to its end, then drops the runtime without waiting past
+/// [`SHUTDOWN_GRACE`] for blocking tasks: dropped plainly, it would wait for every one
+/// of them, however long the agent's deadline (#859 review).
+pub fn run_to_end<T>(runtime: tokio::runtime::Runtime, main: impl Future<Output = T>) -> T {
+    let ended = runtime.block_on(main);
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    ended
+}
+
 impl<W: AgentWorld> Agent<W> {
     /// `inputs` is where timers (and any other source) send their inputs back; its
     /// receiving end is what [`run`](Self::run) reads.
@@ -285,6 +304,7 @@ impl<W: AgentWorld> Agent<W> {
             published: None,
             hook_connected: false,
             quitting: false,
+            quit_deadline: QUIT_DEADLINE,
             seen: api::SeenProcesses::default(),
             sleep: None,
             on_the_wire: None,
@@ -448,6 +468,12 @@ impl<W: AgentWorld> Agent<W> {
         self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::remote::Service::new(path),
         )));
+        self
+    }
+
+    /// Bounds the way out to `deadline` rather than [`QUIT_DEADLINE`].
+    pub fn with_quit_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.quit_deadline = deadline;
         self
     }
 
@@ -1092,10 +1118,7 @@ impl<W: AgentWorld> Agent<W> {
                 Ok(serde_json::Value::Null)
             }
             Request::Quit => {
-                // The tray's Quit (C#: QuitAsync): the hook leaves, then the agent.
-                eprintln!("[lbm-agent] -> Quit");
-                self.hook.send(protocol::frame(&[Command::Quit]));
-                self.quitting = true;
+                self.quit("the tray's Quit");
                 Ok(serde_json::Value::Null)
             }
             // A command, not a question: the report comes back as a Probed event.
@@ -2034,8 +2057,67 @@ impl<W: AgentWorld> Agent<W> {
         &self.world
     }
 
-    /// Boots (the first layout), then handles inputs until `shutdown` completes or the
-    /// hook connection and every input source are gone.
+    /// The agent's way out (C#: QuitAsync), for the tray's Quit and for a termination
+    /// signal alike: the hook is told to leave — it releases what it holds — and the
+    /// outputs the engine gapped go back where they were. The run loop then flushes the
+    /// Quit to the hook and returns.
+    fn quit(&mut self, why: &str) {
+        eprintln!("[lbm-agent] -> Quit ({why})");
+        // A Start still waiting is not sent, and its prologue gaps nothing, after it.
+        self.start_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.hook.send(protocol::frame(&[Command::Quit]));
+        // The engine's epilogue, as a Stop has it, is decided by the loop on its way
+        // out, once the display work under way is over (`leave`).
+        self.quitting = true;
+    }
+
+    /// The last of a run that quits. The Quit reaches the hook; the outputs the engine
+    /// gapped go back, decided once the display work under way is over (a prologue
+    /// still running would otherwise gap after the decision); the other machines are
+    /// told. Bounded as a whole, so that a KScreen that no longer answers cannot hold
+    /// the exit past what a launcher waits for a SIGTERM.
+    async fn leave(&mut self) {
+        let deadline = tokio::time::Instant::now() + self.quit_deadline;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.hook.flush()).await;
+        let lock = self.display_lock.clone();
+        match tokio::time::timeout_at(deadline, lock.lock_owned()).await {
+            Ok(_reserved) => {
+                if let Some(job) = self.world.restore_after_engine() {
+                    // On a thread of its own, not `spawn_blocking`: the runtime waits for
+                    // its blocking tasks when it goes, and a restoration retrying against
+                    // a KScreen that no longer answers would hold the exit past the
+                    // deadline (#859 review). Past it, the process ends under it.
+                    let (done, finished) = tokio::sync::oneshot::channel();
+                    let spawned = std::thread::Builder::new()
+                        .name("lbm-restore-outputs".into())
+                        .spawn(move || {
+                            let _ = done.send(job());
+                        });
+                    match spawned {
+                        Ok(_) => {
+                            if tokio::time::timeout_at(deadline, finished).await.is_err() {
+                                eprintln!("[lbm-agent] the outputs could not be put back in time");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("[lbm-agent] the outputs could not be put back: {error}")
+                        }
+                    }
+                }
+            }
+            Err(_) => eprintln!("[lbm-agent] the displays stayed busy: outputs not put back"),
+        }
+        // The other machines are told rather than left to notice the silence.
+        if let Some(peers) = &mut self.peers {
+            peers.stop().await;
+        }
+    }
+
+    /// Boots (the first layout), then handles inputs until the hook connection and
+    /// every input source are gone, or until it quits. A completed `shutdown` takes the
+    /// same way out as the tray's Quit (`quit`): the Quit is flushed to the
+    /// hook and the peers are stopped before it returns.
     pub async fn run(
         &mut self,
         mut signals: crate::hook::HookSignals,
@@ -2073,17 +2155,21 @@ impl<W: AgentWorld> Agent<W> {
         loop {
             self.publish();
             if self.quitting {
-                // The Quit must reach the hook before the process goes.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.hook.flush())
-                    .await;
-                // The other machines are told rather than left to notice the silence.
-                if let Some(peers) = &mut self.peers {
-                    peers.stop().await;
-                }
+                // What is queued for the loop may hold the displays (a probe back, a
+                // Start ready, a commit): dropped with its reservation, and anything
+                // sent later is dropped at the send.
+                drop((freshened.take(), started.take(), commits.take()));
+                self.leave().await;
                 return;
             }
             let input = tokio::select! {
-                _ = &mut shutdown => return,
+                // SIGINT/SIGTERM take the tray's way out: returning straight away would
+                // leave the outputs gapped and the hook holding whatever it held. The
+                // next turn sees `quitting` and leaves before polling this again.
+                _ = &mut shutdown => {
+                    self.quit("a termination signal");
+                    continue;
+                },
                 call = async {
                     match &mut calls {
                         Some(calls) => calls.recv().await,

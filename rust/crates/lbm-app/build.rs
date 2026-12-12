@@ -4,7 +4,7 @@
 // the generic executable icon. The picture is the C# window's ApplicationIcon
 // (Assets/lbm-logo.ico), the same one the window itself is given in main.rs.
 //
-// Everything here is a no-op off Windows: the Linux build must stay unaffected.
+// Off Windows only the product version is handed to the code (LBM_RELEASE_VERSION).
 
 use std::{env, fs, path::PathBuf};
 
@@ -15,12 +15,17 @@ fn main() {
     println!("cargo:rerun-if-changed=../../build-support/version.rs");
     println!("cargo:rerun-if-changed={ICON}");
 
+    // The product version for the About window, on every platform: CARGO_PKG_VERSION is
+    // the crate's 0.1.0. LBM_VERSION (release CI, the Arch recipe, run-lbm.sh) else
+    // Directory.Build.props.
+    let version = resolve_version();
+    println!("cargo:rustc-env=LBM_RELEASE_VERSION={version}");
+
     // Cargo builds this crate for Linux too; only a Windows target gets a resource.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let version = resolve_version();
     let (major, minor, patch, build) = numeric_version(&version);
     let packed = (u64::from(major) << 48)
         | (u64::from(minor) << 32)

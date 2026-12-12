@@ -617,6 +617,21 @@ pub fn populate<E>(
     monitors: &[WindowsMonitor],
     load: impl FnOnce(&mut Layout) -> Result<(), E>,
 ) -> Result<(), E> {
+    populate_merged(layout, dpi_awareness, monitors, |_| {}, load)
+}
+
+/// [`populate`] with the remotes merged by `merge` once this machine's monitors are
+/// mapped, before the halves of the panels kept apart are split and the id computed:
+/// whether a panel's inputs are kept apart depends on the remotes' displays too (twins
+/// reporting one key on both machines merge), and the id is the one of every monitor
+/// shown (`linux::populate_merged`, the window's `machines::build`; #849 review).
+pub fn populate_merged<E>(
+    layout: &mut Layout,
+    dpi_awareness: DpiAwareness,
+    monitors: &[WindowsMonitor],
+    merge: impl FnOnce(&mut Layout),
+    load: impl FnOnce(&mut Layout) -> Result<(), E>,
+) -> Result<(), E> {
     layout.dpi_awareness = dpi_awareness;
     for monitor in monitors {
         if monitor.is_specialized {
@@ -624,6 +639,10 @@ pub fn populate<E>(
         }
         add_or_update_monitor_device(layout, monitor);
     }
+    merge(layout);
+    // A panel kept apart is calibrated per input even while no remote is merged (the
+    // other machine away, the panel still in picture-by-picture).
+    layout.split_models_of_separate_inputs();
     layout.id = layout.compute_id();
     load(layout)?;
     layout.set_locations_from_system_configuration(false);

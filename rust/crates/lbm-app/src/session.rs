@@ -275,7 +275,16 @@ async fn answer(stream: &mut Stream, id: u64, method: &str, extra: Value) -> io:
 
 /// The Subscribe answer and the capabilities the agent announced.
 async fn greet(stream: &mut Stream) -> io::Result<(Value, Vec<String>)> {
-    let hello = answer(stream, 1, "Hello", json!({"Client": "lbm-app"})).await?;
+    // `SeparateInputs`: this window builds the layout with other machines by the rules
+    // of the agents that announce it; an agent in the multi-PC mode refuses a window
+    // that does not say so, which would build another layout (#849 review).
+    let hello = answer(
+        stream,
+        1,
+        "Hello",
+        json!({"Client": "lbm-app", "Capabilities": [crate::machines::SEPARATE_INPUTS]}),
+    )
+    .await?;
     if hello["Agent"] != "lbm-agent" || hello["Protocol"].as_u64() != Some(client::PROTOCOL) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

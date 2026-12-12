@@ -32,11 +32,20 @@ pub const PATIENCE: Duration = Duration::from_secs(5);
 /// the only signal is the word "failed" on its output — dropping stderr would drop the
 /// only evidence that a topology change did not take.
 pub fn run_with_stderr(program: &str, args: &[&str], patience: Duration) -> Option<String> {
-    run_inner(program, args, patience, Stdio::piped(), true)
+    run_inner(program, args, patience, Stdio::piped()).map(|(_, text)| text)
+}
+
+/// [`run_with_stderr`], with whether it exited successfully: for a command that fails by
+/// its exit code as well as by its words (`kscreen-doctor` with no compositor to talk to
+/// exits 1 without saying "failed", #849 review).
+pub fn run_checked(program: &str, args: &[&str], patience: Duration) -> Option<(bool, String)> {
+    run_inner(program, args, patience, Stdio::piped())
 }
 
 pub fn run(program: &str, args: &[&str], patience: Duration) -> Option<String> {
-    run_inner(program, args, patience, Stdio::null(), false)
+    run_inner(program, args, patience, Stdio::null())
+        .filter(|(succeeded, _)| *succeeded)
+        .map(|(_, text)| text)
 }
 
 fn run_inner(
@@ -44,8 +53,7 @@ fn run_inner(
     args: &[&str],
     patience: Duration,
     stderr: Stdio,
-    keep_failure: bool,
-) -> Option<String> {
+) -> Option<(bool, String)> {
     let started = Instant::now();
     let mut child = Command::new(program)
         .args(args)
@@ -94,9 +102,9 @@ fn run_inner(
     // what this whole module is about.
     loop {
         match child.try_wait() {
-            // `keep_failure` is for a command that reports failure in words: its output
-            // is the evidence, so it comes back whatever the exit code was.
-            Ok(Some(status)) => return (status.success() || keep_failure).then_some(text),
+            // With whether it succeeded: a command that reports failure in words has its
+            // output as the evidence, so it comes back whatever the exit code was.
+            Ok(Some(status)) => return Some((status.success(), text)),
             Ok(None) if started.elapsed() < patience => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -107,7 +115,7 @@ fn run_inner(
 }
 
 /// Out of time: end it, and say so once. Silence here would be the bug all over again.
-fn give_up(program: &str, child: &mut std::process::Child) -> Option<String> {
+fn give_up<T>(program: &str, child: &mut std::process::Child) -> Option<T> {
     eprintln!("[lbm-display] {program} did not answer in time; ignoring this source");
     let _ = child.kill();
     let _ = child.wait();
@@ -129,6 +137,20 @@ mod tests {
         assert_eq!(
             run("sh", &["-c", "printf hello"], PATIENCE).as_deref(),
             Some("hello")
+        );
+    }
+
+    /// A command that fails by its exit code alone is said to have failed, with what it
+    /// said (#849 review: `kscreen-doctor` exits 1 without "failed").
+    #[test]
+    fn a_checked_command_says_whether_it_succeeded() {
+        assert_eq!(
+            run_checked("sh", &["-c", "printf out; exit 1"], PATIENCE),
+            Some((false, "out".to_owned()))
+        );
+        assert_eq!(
+            run_checked("sh", &["-c", "printf out"], PATIENCE),
+            Some((true, "out".to_owned()))
         );
     }
 

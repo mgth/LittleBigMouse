@@ -107,6 +107,12 @@ impl<S: LayoutStore, P: PersistencePlatform> LayoutPersistence<S, P> {
         &self.store
     }
 
+    /// The excluded-processes file this persistence reads and writes (`--data-dir`
+    /// moves it), now.
+    pub fn excluded_list_file(&self) -> PathBuf {
+        self.excluded.file()
+    }
+
     /// The platform hooks (elevation, the session autostart).
     pub fn platform(&self) -> &P {
         &self.platform
@@ -176,12 +182,18 @@ impl<S: LayoutStore, P: PersistencePlatform> LayoutPersistence<S, P> {
     /// be read must not keep the app from starting (#589). The layout then loads as on
     /// a first run, placed from the system configuration, nothing saved.
     fn read_store(&self, layout: &Layout) -> LayoutStoreData {
-        let mut pnp_codes: Vec<&str> = Vec::new();
-        for monitor in layout.monitors() {
-            if !pnp_codes.contains(&monitor.model.as_str()) {
-                pnp_codes.push(&monitor.model);
+        let mut codes: Vec<String> = Vec::new();
+        // A half of a panel kept apart asks for the whole panel's models too: it starts
+        // from that calibration until it has one of its own (`mapper::apply_layout`).
+        let wanted = layout.monitors().iter().flat_map(|monitor| {
+            std::iter::once(monitor.model.clone()).chain(layout.whole_panel_models(monitor))
+        });
+        for code in wanted {
+            if !codes.contains(&code) {
+                codes.push(code);
             }
         }
+        let pnp_codes: Vec<&str> = codes.iter().map(String::as_str).collect();
         self.store
             .read(&layout.id, &pnp_codes)
             .unwrap_or_else(|error| {

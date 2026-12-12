@@ -405,16 +405,20 @@ impl AgentWorld for GappingWorld {
         Ok(())
     }
 
-    fn prepare_for_engine(&mut self) -> bool {
-        !std::mem::replace(&mut self.gapped, true)
+    fn engine_prologue(
+        &mut self,
+        _: lbm_agent::world::StillWanted,
+    ) -> Option<lbm_agent::world::GapJob> {
+        let moved = !std::mem::replace(&mut self.gapped, true);
+        moved.then(|| Box::new(|| true) as lbm_agent::world::GapJob)
     }
 
-    fn restore_after_engine(&mut self) -> bool {
+    fn restore_after_engine(&mut self) -> Option<lbm_agent::world::GapJob> {
         let moved = std::mem::replace(&mut self.gapped, false);
         if moved {
             *self.restores.lock().unwrap() += 1;
         }
-        moved
+        moved.then(|| Box::new(|| true) as lbm_agent::world::GapJob)
     }
 }
 

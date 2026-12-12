@@ -32,6 +32,13 @@ pub struct MonitorModel {
     /// and gives way to the current one ([`MonitorModel::is_obsolete_size`]). Not
     /// persisted.
     pub obsolete_size: Option<(f64, f64)>,
+    /// The stored size as read, when it was saved by a version that did not check it
+    /// against an EDID timing and this detection could not check it either (it rejects
+    /// no timing); `None` otherwise. Neither persisted nor tracked for `saved`: it only
+    /// tells the next save not to say this size checked unless the user has changed it
+    /// since, so that an input of the same panel that does reject a timing still takes
+    /// it for that timing (`ModelDto::edid_timing_checked`).
+    pub unchecked_stored_size: Option<(f64, f64)>,
 }
 
 impl MonitorModel {
@@ -51,6 +58,7 @@ impl MonitorModel {
             detected_size: None,
             unresolved_stored_size: None,
             obsolete_size: None,
+            unchecked_stored_size: None,
         }
     }
 }

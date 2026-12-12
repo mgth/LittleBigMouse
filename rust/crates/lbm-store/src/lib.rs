@@ -66,6 +66,7 @@ pub mod layout_persistence;
 pub mod layout_store;
 pub mod layout_store_key;
 pub mod lbm_paths;
+pub mod panel_memory;
 pub mod reg_file;
 pub mod registry_import;
 pub mod registry_layout_store;
@@ -73,12 +74,12 @@ pub mod wallpaper_settings;
 #[cfg(windows)]
 pub mod windows_registry;
 
-pub use excluded_list_persistence::ExcludedListPersistence;
+pub use excluded_list_persistence::{read_excluded_list, ExcludedListPersistence};
 pub use json_layout_store::JsonLayoutStore;
 pub use layout_document::LayoutDocument;
 pub use layout_dtos::{
     BorderResistanceDto, BorderSectionDto, BorderSideDto, BordersDto, GlobalOptionsDto, LayoutDto,
-    LayoutOptionsDto, ModelDto, MonitorDto, SourceDto, UnknownMembers,
+    LayoutOptionsDto, ModelDto, MonitorDto, PanelDto, SourceDto, UnknownMembers,
 };
 pub use layout_persistence::{LayoutPersistence, PersistencePlatform};
 pub use layout_store::{LayoutStore, LayoutStoreData};

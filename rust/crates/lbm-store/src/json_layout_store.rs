@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::json_format;
-use crate::layout_dtos::{GlobalOptionsDto, LayoutDto, ModelDto};
+use crate::layout_dtos::{GlobalOptionsDto, LayoutDto, ModelDto, PanelDto};
 use crate::layout_store::{LayoutStore, LayoutStoreData};
 use crate::layout_store_key;
 use crate::lbm_paths;
@@ -62,6 +62,13 @@ impl JsonLayoutStore {
     /// C# `JsonLayoutStore.ModelsPath`.
     pub fn models_path(&self) -> PathBuf {
         self.config_dir.join("models.json")
+    }
+
+    /// What is remembered of the panels shared with other machines
+    /// ([`LayoutStore::read_panels`]): one document beside `models.json`, which, like
+    /// it, belongs to no layout.
+    pub fn panels_path(&self) -> PathBuf {
+        self.config_dir.join("panels.json")
     }
 
     /// C# `JsonLayoutStore.LayoutPath`: the file a layout is stored in. The id loses
@@ -118,6 +125,33 @@ impl LayoutStore for JsonLayoutStore {
             all.insert(pnp_code.clone(), model.clone());
         }
         write_json(&path, &all)
+    }
+
+    /// `panels.json`; empty when it is missing. Unlike the other files, one that is there
+    /// but cannot be read or parsed is an error: what is remembered of the panels is
+    /// rewritten as a whole ([`crate::panel_memory::write`]), and a file taken for empty
+    /// would be replaced, and whatever it held lost.
+    fn read_panels(&self) -> io::Result<IndexMap<String, PanelDto>> {
+        let path = self.panels_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(IndexMap::new()),
+            Err(error) => return Err(error),
+        };
+        json_format::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} does not parse: {error}", path.display()),
+            )
+        })
+    }
+
+    fn write_panels(&self, panels: &IndexMap<String, PanelDto>) -> io::Result<()> {
+        write_json(&self.panels_path(), panels)
+    }
+
+    fn directory(&self) -> Option<&Path> {
+        Some(&self.config_dir)
     }
 }
 

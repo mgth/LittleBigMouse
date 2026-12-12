@@ -141,8 +141,12 @@ fn unanswered_preferences_accumulate_and_only_the_latest_answer_clears_them() {
 
     let mut pending = PendingOptions::default();
     assert!(pending.is_empty());
-    pending.add(save_options(&base, &minimized, None).1);
-    pending.add(save_options(&minimized, &both, Some(&["game.exe".to_owned()])).1);
+    pending.add(save_options(&base, &minimized, None).1, Some("/a"), &base);
+    pending.add(
+        save_options(&minimized, &both, Some(&["game.exe".to_owned()])).1,
+        Some("/a"),
+        &minimized,
+    );
     let (method, request) = pending.request().unwrap();
     assert_eq!(method, "SaveOptions");
     assert_eq!(
@@ -161,12 +165,80 @@ fn unanswered_preferences_accumulate_and_only_the_latest_answer_clears_them() {
     assert_eq!(reloaded.load_at_startup, both.load_at_startup);
 
     pending.sent(7);
-    pending.answered(6);
+    assert!(pending.answered(6, true).is_none());
     assert!(!pending.is_empty(), "an older answer says nothing");
     pending.disconnected();
-    pending.answered(7);
+    assert!(pending.answered(7, true).is_none());
     assert!(!pending.is_empty(), "that connection's ids are gone");
+    assert!(
+        pending.connected_to(Some("/a")).is_none(),
+        "the same configuration"
+    );
     pending.sent(3);
-    pending.answered(3);
+    assert!(
+        pending.answered(3, false).is_none(),
+        "taken: nothing to put back"
+    );
     assert!(pending.is_empty());
+
+    // Refused: what the controls showed before the first change comes back, and only
+    // what the changes changed (#849 review).
+    pending.add(save_options(&base, &both, None).1, Some("/a"), &base);
+    pending.sent(4);
+    let refused = pending.answered(4, true).expect("refused, given back");
+    assert!(pending.is_empty());
+    let mut shown = both.clone();
+    shown.loop_x = !base.loop_x;
+    shown.vcp_control = !base.vcp_control;
+    refused.revert(&mut shown);
+    assert_eq!(shown.start_minimized, base.start_minimized);
+    assert_eq!(shown.load_at_startup, base.load_at_startup);
+    assert_eq!(shown.loop_x, !base.loop_x, "a layout edit stays");
+    assert_eq!(
+        shown.vcp_control, !base.vcp_control,
+        "a preference the refused changes did not touch stays"
+    );
+    assert!(!refused.excluded_changed());
+
+    // Refused for the autostart alone, the rest stored by the agent: only the autostart
+    // choice is taken back (#849 review).
+    pending.add(
+        save_options(&base, &both, Some(&["b.exe".to_owned()])).1,
+        Some("/a"),
+        &base,
+    );
+    pending.sent(5);
+    let why = format!(
+        "{}the entry could not be written",
+        lbm_ipc::options::AUTOSTART_NOT_SAVED
+    );
+    let refused = pending.answered(5, true).unwrap().refused_by(&why);
+    let mut shown = both.clone();
+    refused.revert(&mut shown);
+    assert_eq!(shown.load_at_startup, base.load_at_startup, "taken back");
+    assert_eq!(shown.start_minimized, both.start_minimized, "stored: kept");
+    assert!(!refused.excluded_changed(), "stored: not read again");
+    // Any other refusal takes back everything, as from an older agent.
+    pending.add(save_options(&base, &both, None).1, Some("/a"), &base);
+    pending.sent(6);
+    let refused = pending.answered(6, true).unwrap().refused_by("disk full");
+    let mut shown = both.clone();
+    refused.revert(&mut shown);
+    assert_eq!(shown.start_minimized, base.start_minimized);
+
+    // Changes made over one agent configuration are not written into another's: the
+    // excluded list of one data directory replayed into another (#849 review).
+    pending.add(
+        save_options(&base, &minimized, Some(&["a.exe".to_owned()])).1,
+        Some("/a"),
+        &base,
+    );
+    let dropped = pending
+        .connected_to(Some("/b"))
+        .expect("dropped, given back");
+    assert!(pending.is_empty());
+    let mut shown = minimized.clone();
+    dropped.revert(&mut shown);
+    assert_eq!(shown.start_minimized, base.start_minimized);
+    assert!(dropped.excluded_changed());
 }

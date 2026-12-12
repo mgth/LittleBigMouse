@@ -48,13 +48,14 @@ $rustDir    = Join-Path $root 'rust'
 $rustExe    = Join-Path $rustDir 'target\debug\lbm-hook.exe'
 $stagedHook = Join-Path $binDir 'LittleBigMouse.Hook.exe'
 
-# Dev version stamp: v5.4.1 + 12 commits -> 5.4.1.12, so the About window tells
-# dev builds apart from releases. Empty (Directory.Build.props version applies)
-# when git or the tags are unavailable.
+# Dev version stamp: lbm-6.0.0 + 12 commits -> 6.0.0.12, so the About window tells
+# dev builds apart from releases. This branch is the 6.x line: only its lbm-* tags
+# count (docs/release-naming.md), never the 5.x line's v* tags it also carries.
+# Empty (Directory.Build.props version applies) when git or such a tag is unavailable.
 $version = ''
 try {
-    $described = & git -C $root describe --tags --long --match 'v*' 2>$null
-    if ($LASTEXITCODE -eq 0 -and $described -match '^v(.+)-(\d+)-g[0-9a-f]+$') {
+    $described = & git -C $root describe --tags --long --match 'lbm-[0-9]*' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $described -match '^lbm-(.+)-(\d+)-g[0-9a-f]+$') {
         $version = '{0}.{1}' -f $Matches[1], $Matches[2]
     }
 } catch { }

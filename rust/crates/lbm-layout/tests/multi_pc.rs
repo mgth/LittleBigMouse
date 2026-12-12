@@ -8,7 +8,7 @@ use common::design_options;
 use lbm_layout::geo::Rect;
 use lbm_layout::linux::{add_monitor, LinuxEdid, LinuxMonitor};
 use lbm_layout::model::{panel_key, Layout, HOST_GAP_PX};
-use lbm_layout::remote::{merge_remote, remote_source_id, RemoteMonitor};
+use lbm_layout::remote::{merge_remote, merge_remotes, remote_source_id, RemoteMonitor};
 use lbm_layout::zoning::{compute_zones, ZonesLayout};
 
 const LAPTOP: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -944,4 +944,1074 @@ fn merging_a_remote_again_reconsiders_what_its_displays_took_by_identity() {
     );
     let active = local.active_source.as_ref().unwrap();
     assert!(local.sources.contains(active), "{active}");
+}
+
+const G80SD: &str = "SAM/13:Odyssey G80SD_H1AK500000";
+
+/// The G80SD shown by both machines, the laptop on HDMI: what this machine remembers of
+/// it then.
+fn g80sd_remembered() -> lbm_layout::model::PanelMemory {
+    let mut layout = g80sd_here();
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    assert!(layout.remember_panel_ids());
+    assert!(!layout.remember_panel_ids(), "nothing new the second time");
+    layout.panels.clone()
+}
+
+/// What choosing to keep the G80SD's inputs apart stores over `memory`, the choice made
+/// while both machines show it: under the panel keys of both its inputs.
+fn g80sd_kept_apart(memory: lbm_layout::model::PanelMemory) -> lbm_layout::model::PanelMemory {
+    let mut merged = g80sd_here();
+    merged.panels = memory;
+    merge_remote(
+        &mut merged,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    let monitor = merged.monitor("SAME035_H1AK500000").unwrap();
+    assert_eq!(monitor.sources.len(), 2, "merged when chosen");
+    lbm_layout::model::with_inputs_separate(&merged.panels, &merged, monitor, true)
+}
+
+/// The input switch takes the DisplayPort input off this machine: only the laptop shows
+/// the panel now, through its HDMI input of another product code. The monitor keeps the
+/// id it had while both showed it, and the layout its id, hence its profile.
+#[test]
+fn a_shared_panel_keeps_its_id_when_this_machines_input_goes() {
+    let panels = g80sd_remembered();
+    assert_eq!(
+        panels.get(G80SD).and_then(|s| s.id.as_deref()),
+        Some("SAME035_H1AK500000")
+    );
+    let mut shared = g80sd_here();
+    merge_remote(
+        &mut shared,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+
+    let mut there_only = Layout::new(design_options());
+    there_only.panels = panels;
+    merge_remote(
+        &mut there_only,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+
+    let ids: Vec<&str> = there_only
+        .monitors()
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(ids, ["SAME035_H1AK500000"]);
+    assert_eq!(there_only.compute_id(), shared.compute_id());
+}
+
+/// Without a memory the remote's display is named as before, by its own input.
+#[test]
+fn a_panel_never_shared_is_named_by_the_input_that_shows_it() {
+    let mut there_only = Layout::new(design_options());
+    merge_remote(
+        &mut there_only,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    assert_eq!(there_only.monitors()[0].id, "SAME031_H1AK500000");
+}
+
+/// The remembered id is a name like the others: never one a monitor of the layout
+/// holds, here another panel whose key happens to give it that id.
+#[test]
+fn a_remembered_id_a_monitor_already_holds_is_passed_over() {
+    let mut layout = Layout::new(design_options());
+    layout.panels = g80sd_remembered();
+    let mut other = edid("SAM", "E035", "H1AK500000", 697.0, 392.0);
+    other.model = Some("Odyssey G70D".to_owned());
+    add_monitor(&mut layout, &output("DP-1", 0.0, 3840.0, 2160.0, other));
+    assert!(layout.monitor("SAME035_H1AK500000").is_some());
+
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    assert_eq!(layout.monitors().len(), 2);
+    assert!(layout.monitor("SAME031_H1AK500000").is_some());
+}
+
+/// Two local twins of one panel key, the remote's input on the first: which of them the
+/// id belongs to is not something to remember for later.
+#[test]
+fn the_id_of_a_panel_with_a_twin_is_not_remembered() {
+    let mut layout = Layout::new(design_options());
+    for (i, connector) in ["DP-1", "DP-2"].iter().enumerate() {
+        add_monitor(
+            &mut layout,
+            &output(
+                connector,
+                2560.0 * i as f64,
+                2560.0,
+                1440.0,
+                edid("DEL", "4065", "ABC123", 597.0, 336.0),
+            ),
+        );
+    }
+    let dell = remote(
+        "DEL4065_ABC123",
+        "HDMI-1",
+        Some("DEL4065_ABC123"),
+        0,
+        1920,
+        1080,
+    );
+    merge_remote(&mut layout, LAPTOP, "laptop", &[dell]);
+    assert!(layout.monitors().iter().any(|m| m.sources.len() == 2));
+
+    assert!(!layout.remember_panel_ids());
+    assert!(layout.panels.is_empty());
+}
+
+/// The panel in picture-by-picture: each machine shows half of it through its own
+/// input. With its inputs kept apart, each is a monitor of its own with its zone;
+/// merged, the laptop's half would be a source that is not active, and have none.
+#[test]
+fn a_panel_whose_inputs_are_kept_apart_is_a_monitor_and_a_zone_per_input() {
+    let merged = {
+        let mut layout = g80sd_here();
+        merge_remote(
+            &mut layout,
+            LAPTOP,
+            "laptop",
+            &[g80sd_there("Odyssey G80SD")],
+        );
+        layout
+    };
+    assert_eq!(compute_zones(&merged).main_zones.len(), 1);
+
+    let mut layout = g80sd_here();
+    layout.panels = g80sd_kept_apart(g80sd_remembered());
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+
+    assert_eq!(
+        holders(&layout),
+        [
+            (
+                remote_source_id(LAPTOP, "SAME031_H1AK500000"),
+                vec![remote_source_id(LAPTOP, "SAME031_H1AK500000")]
+            ),
+            (
+                "SAME035_H1AK500000".to_owned(),
+                vec!["SAME035_H1AK500000".to_owned()]
+            ),
+        ]
+    );
+    layout.set_locations_from_system_configuration(false);
+    let zones = zone_summary(&compute_zones(&layout));
+    assert_eq!(zones.len(), 2, "{zones:?}");
+    assert!(zones
+        .iter()
+        .any(|(_, host, _)| host.as_deref() == Some(LAPTOP)));
+    // Nothing shared, nothing new to remember; the choice itself stays.
+    assert!(!layout.remember_panel_ids());
+    assert!(lbm_layout::model::keeps_inputs_separate(
+        &layout.panels,
+        Some("SAME035_H1AK500000"),
+    ));
+}
+
+/// Kept apart, the remote's input is named by its source, with this machine's input
+/// gone too: the id remembered was the merged monitor's, which is now this machine's
+/// half.
+#[test]
+fn a_panel_kept_apart_names_the_remote_input_by_itself() {
+    let mut layout = Layout::new(design_options());
+    layout.panels = g80sd_kept_apart(g80sd_remembered());
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    assert_eq!(
+        layout.monitors()[0].id,
+        remote_source_id(LAPTOP, "SAME031_H1AK500000")
+    );
+}
+
+/// The ids of the monitors of `layout`, sorted.
+fn monitor_ids(layout: &Layout) -> Vec<String> {
+    let mut ids: Vec<String> = layout.monitors().iter().map(|m| m.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// One EDID on both inputs, kept apart: this machine's half holds the panel's own id.
+/// Its input switched away, the remote's half keeps its name rather than take that id,
+/// which would load the merged panel's profile while the panel is still split.
+#[test]
+fn a_half_kept_apart_keeps_its_name_when_this_machines_input_goes() {
+    let mut both = local();
+    both.set_keep_inputs_separate(shared_id(), true);
+    let panels = both.panels.clone();
+    merge_remote(&mut both, LAPTOP, "laptop", &laptop());
+    let remote_half = remote_source_id(LAPTOP, "DEL4065_ABC123");
+    assert!(both.monitor(shared_id()).is_some());
+    assert!(both.monitor(&remote_half).is_some());
+
+    let mut there_only = Layout::new(design_options());
+    there_only.panels = panels;
+    merge_remote(&mut there_only, LAPTOP, "laptop", &laptop());
+    assert!(there_only.monitor(&remote_half).is_some());
+    assert!(there_only.monitor(shared_id()).is_none());
+}
+
+/// The panel shown only by the laptop again keeps the model it was calibrated under
+/// while this machine showed it, not the one of the HDMI input's product code: its size,
+/// hence its zone, stays.
+#[test]
+fn a_shared_panel_keeps_its_model_when_this_machines_input_goes() {
+    let panels = g80sd_remembered();
+    assert_eq!(
+        panels.get(G80SD).and_then(|s| s.model.as_deref()),
+        Some("SAME035")
+    );
+    let mut there_only = Layout::new(design_options());
+    there_only.panels = panels;
+    merge_remote(
+        &mut there_only,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    assert_eq!(there_only.monitors()[0].model, "SAME035");
+}
+
+/// Only this machine's EDID gives a model name: the halves match by panel key, and
+/// their identities differ. Kept apart from the merged monitor, both halves say so,
+/// and either merges them again.
+#[test]
+fn either_half_of_an_exact_key_match_undoes_the_split() {
+    let merged = with_laptop();
+    let monitor = merged.monitor(shared_id()).unwrap();
+    assert!(monitor.panel_identity.is_some());
+    let memory = lbm_layout::model::with_inputs_separate(&merged.panels, &merged, monitor, true);
+
+    let mut split = local();
+    split.panels = memory.clone();
+    merge_remote(&mut split, LAPTOP, "laptop", &laptop());
+    let remote_half = remote_source_id(LAPTOP, "DEL4065_ABC123");
+    let half = split.monitor(&remote_half).unwrap();
+    assert!(split.keeps_inputs_separate(split.monitor(shared_id()).unwrap()));
+    assert!(split.keeps_inputs_separate(half));
+
+    let merged_again = lbm_layout::model::with_inputs_separate(&memory, &split, half, false);
+    assert!(merged_again.is_empty(), "{merged_again:?}");
+}
+
+/// Two units of one model, with one placeholder serial string but product codes that
+/// tell them apart, both shared with the laptop: keeping one's inputs apart leaves the
+/// other merged.
+#[test]
+fn keeping_one_panels_inputs_apart_leaves_its_twin_merged() {
+    let units = |layout: &mut Layout| {
+        for (i, product) in ["E035", "E036"].iter().enumerate() {
+            let mut edid = edid("SAM", product, "H1AK500000", 697.0, 392.0);
+            edid.model = Some("Odyssey G80SD".to_owned());
+            let connector = format!("DP-{}", i + 1);
+            add_monitor(
+                layout,
+                &output(&connector, 3840.0 * i as f64, 3840.0, 2160.0, edid),
+            );
+        }
+    };
+    let there: Vec<RemoteMonitor> = ["E035", "E036"]
+        .iter()
+        .map(|product| {
+            let key = format!("SAM{product}_H1AK500000");
+            let mut display = remote(&key, "HDMI-1", Some(&key), 0, 3840, 2160);
+            display.model_name = Some("Odyssey G80SD".to_owned());
+            display.panel_identity = lbm_layout::model::panel_identity(
+                Some("SAM"),
+                Some("Odyssey G80SD"),
+                Some("H1AK500000"),
+            );
+            display
+        })
+        .collect();
+    let mut merged = Layout::new(design_options());
+    units(&mut merged);
+    merge_remote(&mut merged, LAPTOP, "laptop", &there);
+    assert_eq!(merged.monitors().len(), 2);
+    let first = merged.monitor("SAME035_H1AK500000").unwrap();
+    let memory = lbm_layout::model::with_inputs_separate(&merged.panels, &merged, first, true);
+
+    let mut split = Layout::new(design_options());
+    split.panels = memory;
+    units(&mut split);
+    merge_remote(&mut split, LAPTOP, "laptop", &there);
+    assert_eq!(
+        monitor_ids(&split),
+        [
+            "SAME035_H1AK500000".to_owned(),
+            remote_source_id(LAPTOP, "SAME035_H1AK500000"),
+            "SAME036_H1AK500000".to_owned(),
+        ]
+    );
+    assert_eq!(
+        split.monitor("SAME036_H1AK500000").unwrap().sources.len(),
+        2
+    );
+}
+
+/// One input here, two displays of the remote claiming the same panel by identity,
+/// neither by its key: which is the input of the panel known here is not known. Neither
+/// joins it, whatever the remote's order.
+#[test]
+fn two_remote_displays_of_one_identity_join_no_monitor() {
+    let mut other = g80sd_there("Odyssey G80SD");
+    other.id = "SAME032_H1AK500000".to_owned();
+    other.panel_key = Some("SAME032_H1AK500000".to_owned());
+    other.pnp_code = Some("SAME032".to_owned());
+    other.connector = "HDMI-2".to_owned();
+    for displays in [
+        [g80sd_there("Odyssey G80SD"), other.clone()],
+        [other.clone(), g80sd_there("Odyssey G80SD")],
+    ] {
+        let mut layout = g80sd_here();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        assert_eq!(
+            layout.monitor("SAME035_H1AK500000").unwrap().sources,
+            ["SAME035_H1AK500000"]
+        );
+        assert_eq!(layout.monitors().len(), 3);
+    }
+}
+
+/// This machine's input gone, the remote reports both of the panel's other inputs, the
+/// one this machine's id came from among them: each is named by its own input, in either
+/// order, rather than the first taking the remembered id.
+#[test]
+fn a_remembered_id_two_displays_claim_goes_to_neither() {
+    let mut displayport = g80sd_displayport_there();
+    displayport.x = 0;
+    for displays in [
+        [g80sd_there("Odyssey G80SD"), displayport.clone()],
+        [displayport.clone(), g80sd_there("Odyssey G80SD")],
+    ] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = g80sd_remembered();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        assert_eq!(
+            monitor_ids(&layout),
+            ["SAME031_H1AK500000", "SAME035_H1AK500000"]
+        );
+    }
+}
+
+/// Each half of a panel kept apart is calibrated under a model of its own: a half's
+/// size set to half the panel's must leave the whole panel's model, which the merged
+/// layout uses, alone.
+#[test]
+fn the_halves_of_a_panel_kept_apart_have_models_of_their_own() {
+    let mut layout = local();
+    layout.set_keep_inputs_separate(shared_id(), true);
+    merge_remote(&mut layout, LAPTOP, "laptop", &laptop());
+    let remote_half = remote_source_id(LAPTOP, "DEL4065_ABC123");
+    let models: Vec<String> = [shared_id(), remote_half.as_str()]
+        .iter()
+        .map(|id| layout.monitor(id).unwrap().model.clone())
+        .collect();
+    assert_eq!(
+        models,
+        [
+            lbm_layout::model::split_model_code("DEL4065", shared_id()),
+            lbm_layout::model::split_model_code("DEL4065", &remote_half),
+        ]
+    );
+    assert_eq!(
+        lbm_layout::model::panel_model_code(&models[0]),
+        "DEL4065",
+        "what the hardware reports"
+    );
+    // A second merge, as the window's, gives them the same models, not split again.
+    merge_remote(&mut layout, LAPTOP, "laptop", &laptop());
+    assert_eq!(layout.monitor(shared_id()).unwrap().model, models[0]);
+
+    // Merged, the panel is the whole one again.
+    let merged = with_laptop();
+    assert_eq!(merged.monitor(shared_id()).unwrap().model, "DEL4065");
+}
+
+/// The master's only output is the panel it shares, its input switched to the remote:
+/// the panel is the remote's monitor, and no made-up local output joins it.
+#[test]
+fn no_fallback_output_while_a_remote_shows_a_screen() {
+    let mut layout = Layout::new(design_options());
+    lbm_layout::linux::populate_merged(
+        &mut layout,
+        &[],
+        |layout| merge_remote(layout, LAPTOP, "laptop", &[g80sd_there("Odyssey G80SD")]),
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    assert_eq!(monitor_ids(&layout), ["SAME031_H1AK500000"]);
+
+    let mut alone = Layout::new(design_options());
+    lbm_layout::linux::populate_merged(&mut alone, &[], |_| {}, |_| Ok::<(), ()>(())).unwrap();
+    assert_eq!(monitor_ids(&alone), ["FALLBACK"]);
+}
+
+/// Kept apart holds for a panel whose inputs share one EDID too: same panel key on both
+/// machines, which would merge it otherwise.
+#[test]
+fn a_panel_of_one_panel_key_can_be_kept_apart_too() {
+    // Remembered by this machine's monitor's key, or by the remote display's (here the
+    // fixture's remote has no identity, so the two differ): either keeps them apart.
+    let local_key = local()
+        .monitor(shared_id())
+        .unwrap()
+        .panel_key
+        .clone()
+        .unwrap();
+    for key in [local_key.as_str(), "DEL4065_ABC123"] {
+        let mut layout = local();
+        layout.set_keep_inputs_separate(key, true);
+        merge_remote(&mut layout, LAPTOP, "laptop", &laptop());
+
+        assert_eq!(
+            layout.monitor(shared_id()).unwrap().sources.len(),
+            1,
+            "{key}"
+        );
+        assert!(
+            layout
+                .monitors()
+                .iter()
+                .any(|m| m.sources == [remote_source_id(LAPTOP, "DEL4065_ABC123")]),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn an_entry_with_nothing_left_to_say_is_dropped() {
+    let mut layout = Layout::new(design_options());
+    assert!(layout.set_keep_inputs_separate(G80SD, true));
+    assert!(!layout.set_keep_inputs_separate(G80SD, true));
+    assert!(layout.set_keep_inputs_separate(G80SD, false));
+    assert!(layout.panels.is_empty());
+}
+
+/// The panel kept apart, its DisplayPort input then gone from this machine: merging it
+/// again through the HDMI half still seen clears the choice under the DisplayPort key
+/// too, and the panel is one monitor again when DisplayPort comes back (#849 review).
+#[test]
+fn the_half_still_seen_merges_the_panel_again_under_every_input() {
+    let memory = g80sd_kept_apart(g80sd_remembered());
+    let mut there_only = Layout::new(design_options());
+    there_only.panels = memory.clone();
+    merge_remote(
+        &mut there_only,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD")],
+    );
+    let half = there_only.monitors()[0].clone();
+    assert!(there_only.keeps_inputs_separate(&half));
+
+    let merged = lbm_layout::model::with_inputs_separate(&memory, &there_only, &half, false);
+    assert!(
+        !merged
+            .values()
+            .any(|s| s.keep_inputs_separate || !s.inputs.is_empty()),
+        "{merged:?}"
+    );
+    let mut both = g80sd_here();
+    both.panels = merged;
+    merge_remote(&mut both, LAPTOP, "laptop", &[g80sd_there("Odyssey G80SD")]);
+    assert_eq!(both.monitors().len(), 1);
+}
+
+/// A second G80SD, of the same placeholder serial string hence the same identity, plugged
+/// in after the first one's inputs were kept apart: the choice was stored under the first
+/// one's inputs, and the second stays one monitor (#849 review).
+#[test]
+fn a_twin_connected_after_the_choice_stays_merged() {
+    let memory = g80sd_kept_apart(g80sd_remembered());
+    assert!(
+        !memory.get(G80SD).is_some_and(|s| s.keep_inputs_separate),
+        "not under the identity"
+    );
+    let mut layout = g80sd_here();
+    layout.panels = memory;
+    let mut twin_edid = edid("SAM", "E036", "H1AK500000", 697.0, 392.0);
+    twin_edid.model = Some("Odyssey G80SD".to_owned());
+    add_monitor(
+        &mut layout,
+        &output("DP-2", 3840.0, 3840.0, 2160.0, twin_edid),
+    );
+    let mut twin_there = g80sd_there("Odyssey G80SD");
+    twin_there.id = "SAME036_H1AK500000".to_owned();
+    twin_there.connector = "HDMI-2".to_owned();
+    twin_there.panel_key = Some("SAME036_H1AK500000".to_owned());
+    twin_there.pnp_code = Some("SAME036".to_owned());
+    merge_remote(
+        &mut layout,
+        LAPTOP,
+        "laptop",
+        &[g80sd_there("Odyssey G80SD"), twin_there],
+    );
+    assert_eq!(layout.monitors().len(), 3, "{:?}", monitor_ids(&layout));
+    assert_eq!(
+        layout.monitor("SAME036_H1AK500000").unwrap().sources.len(),
+        2
+    );
+}
+
+/// A panel whose two inputs give one panel key (a binary serial, no serial string, so
+/// no identity) but different ids here (a Windows id carries the EDID checksum, which
+/// differs between them): the id remembered for it is found by that key, and the
+/// layout keeps its id when this machine's input goes (#849 review).
+#[test]
+fn an_id_is_remembered_by_the_panel_key_where_there_is_no_identity() {
+    let mut there = remote("DP-1", "DP-1", Some("SAM0E35_01000E00"), 0, 3840, 2160);
+    there.local_id = Some("SAM0E35_0_0_44".to_owned());
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    memory.insert(
+        "SAM0E35_01000E00".to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("SAM0E35_0_0_41".to_owned()),
+            model: Some("SAM0E35".to_owned()),
+            ..Default::default()
+        },
+    );
+    let mut layout = Layout::new(design_options());
+    layout.panels = memory;
+    merge_remote(&mut layout, LAPTOP, "laptop", &[there]);
+    assert_eq!(monitor_ids(&layout), ["SAM0E35_0_0_41"]);
+}
+
+/// Shown by both machines, the G80SD is remembered under the keys of both its inputs as
+/// well as under its identity: an input that gives no model name, hence no identity, is
+/// still recognised.
+#[test]
+fn a_shared_panel_is_remembered_under_each_of_its_inputs() {
+    let memory = g80sd_remembered();
+    for key in [G80SD, "SAME035_H1AK500000", "SAME031_H1AK500000"] {
+        assert_eq!(
+            memory.get(key).and_then(|s| s.id.as_deref()),
+            Some("SAME035_H1AK500000"),
+            "{key}"
+        );
+    }
+}
+
+/// One pair of inputs kept apart, by exact key, and another pair joined by identity
+/// only: the display kept apart claims nothing, and leaves the identity to the one
+/// display that can join by it (#849 review).
+#[test]
+fn a_display_kept_apart_takes_no_part_in_a_match_by_identity() {
+    let mut layout = g80sd_here();
+    let mut twin_edid = edid("SAM", "E036", "H1AK500000", 697.0, 392.0);
+    twin_edid.model = Some("Odyssey G80SD".to_owned());
+    add_monitor(
+        &mut layout,
+        &output("DP-2", 3840.0, 3840.0, 2160.0, twin_edid),
+    );
+    layout.set_keep_inputs_separate("SAME035_H1AK500000", true);
+    // The first panel's own EDID on the remote too, kept apart; the second one's HDMI.
+    let mut exact = g80sd_there("Odyssey G80SD");
+    exact.id = "SAME035_H1AK500000".to_owned();
+    exact.panel_key = Some("SAME035_H1AK500000".to_owned());
+    exact.pnp_code = Some("SAME035".to_owned());
+    let mut other = g80sd_there("Odyssey G80SD");
+    other.connector = "HDMI-2".to_owned();
+    for displays in [
+        [exact.clone(), other.clone()],
+        [other.clone(), exact.clone()],
+    ] {
+        let mut merged = layout.clone();
+        merge_remote(&mut merged, LAPTOP, "laptop", &displays);
+        assert_eq!(merged.monitors().len(), 3, "{:?}", monitor_ids(&merged));
+        assert_eq!(
+            merged.monitor("SAME036_H1AK500000").unwrap().sources.len(),
+            2
+        );
+    }
+}
+
+/// The remote reports two inputs of the panel, one giving no model name: the id
+/// remembered under the identity is the one the other is named by itself, and it never
+/// goes to the first, whatever the remote's order (#849 review).
+#[test]
+fn a_remembered_id_is_never_taken_from_the_display_it_names() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    memory.insert(
+        G80SD.to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("SAME035_H1AK500000".to_owned()),
+            model: Some("SAME035".to_owned()),
+            ..Default::default()
+        },
+    );
+    let mut nameless = g80sd_displayport_there();
+    nameless.x = 0;
+    nameless.model_name = None;
+    nameless.panel_identity = None;
+    for displays in [
+        [g80sd_there("Odyssey G80SD"), nameless.clone()],
+        [nameless.clone(), g80sd_there("Odyssey G80SD")],
+    ] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        assert_eq!(
+            monitor_ids(&layout),
+            ["SAME031_H1AK500000", "SAME035_H1AK500000"]
+        );
+    }
+}
+
+/// The panel kept apart and the other machine away, the panel still in
+/// picture-by-picture: this machine's half keeps the model of its own, and an edit of
+/// it never reaches the whole panel's (#849 review).
+#[test]
+fn a_half_kept_apart_keeps_its_model_while_the_other_machine_is_away() {
+    let mut layout = Layout::new(design_options());
+    layout.set_keep_inputs_separate(shared_id(), true);
+    lbm_layout::linux::populate_merged(
+        &mut layout,
+        &[output(
+            "DP-1",
+            0.0,
+            2560.0,
+            1440.0,
+            edid("DEL", "4065", "ABC123", 597.0, 336.0),
+        )],
+        |_| {},
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    assert_eq!(
+        layout.monitor(shared_id()).unwrap().model,
+        lbm_layout::model::split_model_code("DEL4065", shared_id())
+    );
+
+    // Nor does a scale or a place saved on it: the layout of the half is another
+    // profile than the whole panel's, though the monitor is the same one by its id.
+    let mut whole = Layout::new(design_options());
+    lbm_layout::linux::populate_merged(
+        &mut whole,
+        &[output(
+            "DP-1",
+            0.0,
+            2560.0,
+            1440.0,
+            edid("DEL", "4065", "ABC123", 597.0, 336.0),
+        )],
+        |_| {},
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    assert_eq!(whole.id, shared_id());
+    assert_eq!(layout.id, format!("{}~apart", shared_id()));
+}
+
+/// A master with no output of its own, two screens of a remote shown and nothing placed
+/// yet: they are placed side by side, not one over the other at the origin (#849
+/// review).
+#[test]
+fn without_a_screen_here_the_remotes_screens_are_still_placed() {
+    let mut layout = Layout::new(design_options());
+    let displays = [
+        remote("A", "HDMI-1", Some("AAA0001_1"), 0, 1920, 1080),
+        remote("B", "HDMI-2", Some("BBB0002_2"), 1920, 1920, 1080),
+    ];
+    lbm_layout::linux::populate_merged(
+        &mut layout,
+        &[],
+        |layout| merge_remote(layout, LAPTOP, "laptop", &displays),
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    let locations: Vec<f64> = layout
+        .monitors()
+        .iter()
+        .map(|m| layout.depth_projection(m).unwrap().x)
+        .collect();
+    assert_eq!(locations.len(), 2);
+    assert!((locations[0] - locations[1]).abs() > 100.0, "{locations:?}");
+}
+
+/// No output here and a remote whose only display is detached: nothing is on a desktop,
+/// and the fallback output gives the layout its zone, as without remotes; with no
+/// backend answering, the fallback output stands for this machine's screens whatever
+/// the remotes show (#849 review).
+#[test]
+fn the_fallback_output_comes_when_nothing_is_on_a_desktop_or_nothing_answers() {
+    let mut detached = g80sd_there("Odyssey G80SD");
+    detached.attached = false;
+    let mut layout = Layout::new(design_options());
+    lbm_layout::linux::populate_merged(
+        &mut layout,
+        &[],
+        |layout| merge_remote(layout, LAPTOP, "laptop", &[detached.clone()]),
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    assert!(monitor_ids(&layout).contains(&"FALLBACK".to_owned()));
+    assert_eq!(compute_zones(&layout).main_zones.len(), 1);
+
+    let mut unknown = Layout::new(design_options());
+    lbm_layout::linux::populate_merged(
+        &mut unknown,
+        &lbm_layout::linux::reported_or_fallback(None),
+        |layout| merge_remote(layout, LAPTOP, "laptop", &[g80sd_there("Odyssey G80SD")]),
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    assert_eq!(
+        monitor_ids(&unknown),
+        ["FALLBACK".to_owned(), "SAME031_H1AK500000".to_owned()]
+    );
+}
+
+/// Twins reporting one panel key on both machines, one of them split before the other
+/// was connected: the choice, stored under that key, cannot say which of them it was
+/// made for, and both pairs merge as they do without it, rather than both split (#849
+/// review).
+#[test]
+fn twins_of_one_key_on_both_machines_merge_whatever_was_chosen_for_that_key() {
+    let dell = |connector: &str, x: f64| {
+        output(
+            connector,
+            x,
+            2560.0,
+            1440.0,
+            edid("DEL", "4065", "ABC123", 597.0, 336.0),
+        )
+    };
+    let build = |kept_apart: bool| {
+        let mut layout = Layout::new(design_options());
+        if kept_apart {
+            layout.set_keep_inputs_separate(shared_id(), true);
+        }
+        lbm_layout::linux::populate_merged(
+            &mut layout,
+            &[dell("DP-1", 0.0), dell("DP-3", 2560.0)],
+            |layout| {
+                merge_remote(
+                    layout,
+                    LAPTOP,
+                    "laptop",
+                    &[
+                        remote("A", "HDMI-1", Some(shared_id()), 0, 1920, 1080),
+                        remote("B", "HDMI-2", Some(shared_id()), 1920, 1920, 1080),
+                    ],
+                )
+            },
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        let mut monitors: Vec<(String, Vec<String>, String)> = layout
+            .monitors()
+            .iter()
+            .map(|m| (m.id.clone(), m.sources.clone(), m.model.clone()))
+            .collect();
+        monitors.sort();
+        monitors
+    };
+    let merged = build(false);
+    assert!(
+        merged.iter().any(|(_, sources, _)| sources.len() == 2),
+        "{merged:?}"
+    );
+    assert_eq!(build(true), merged);
+}
+
+/// A panel learnt through three inputs, two of them shown when its inputs are kept
+/// apart: the third is kept apart with them, so that its half, when it comes back, is
+/// one whose choice can be cleared rather than one merged again with no choice of its
+/// own (#849 review).
+#[test]
+fn keeping_a_panel_apart_takes_the_inputs_learnt_for_it_that_are_away() {
+    let mut layout = with_laptop();
+    let id = shared_id().to_owned();
+    for key in [shared_id(), "DEL4066_ABC123"] {
+        layout.panels.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some(id.clone()),
+                model: Some("DEL4065".to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    // Learnt for another panel: not this one's.
+    layout.panels.insert(
+        "LEN40A1_8".to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("LEN40A1_8".to_owned()),
+            ..Default::default()
+        },
+    );
+    let monitor = layout.monitor(&id).unwrap().clone();
+    let memory = lbm_layout::model::with_inputs_separate(&layout.panels, &layout, &monitor, true);
+    let third = memory.get("DEL4066_ABC123").expect("kept");
+    assert!(third.keep_inputs_separate);
+    assert!(third.inputs.contains(&"DEL4066_ABC123".to_owned()));
+    assert!(third.inputs.contains(&id));
+    assert!(!memory["LEN40A1_8"].keep_inputs_separate);
+
+    // Merged again from either, all three are.
+    let merged = lbm_layout::model::with_inputs_separate(&memory, &layout, &monitor, false);
+    assert!(
+        merged.values().all(|s| !s.keep_inputs_separate),
+        "{merged:?}"
+    );
+}
+
+/// Two inputs learnt for one panel, both on the remote now and none here: the id they
+/// both remember is taken by neither, whichever the remote lists first, rather than by
+/// the first one (#849 review).
+#[test]
+fn a_remembered_id_two_inputs_would_take_goes_to_neither() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    for key in ["DEL4065_ABC123", "DEL4066_ABC123"] {
+        memory.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some("DEL4067_ABC123".to_owned()),
+                model: Some("DEL4067".to_owned()),
+                ..Default::default()
+            },
+        );
+    }
+    let a = remote("A", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080);
+    let b = remote("B", "HDMI-2", Some("DEL4066_ABC123"), 1920, 1920, 1080);
+    let mut seen = Vec::new();
+    for displays in [[a.clone(), b.clone()], [b, a]] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        let ids = monitor_ids(&layout);
+        assert!(!ids.contains(&"DEL4067_ABC123".to_owned()), "{ids:?}");
+        seen.push(ids);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// A display whose first remembered id it cannot have (another display's own id) goes on
+/// to its next, which another display remembers too: counted as contested all the same,
+/// whatever the remote's order (#849 review).
+#[test]
+fn a_remembered_id_a_display_would_reach_through_its_second_choice_is_contested_too() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    let mut remember = |key: &str, id: &str| {
+        memory.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some(id.to_owned()),
+                ..Default::default()
+            },
+        );
+    };
+    remember("DEL4065_A1", "DEL4066_B1");
+    remember("DEL/U2720Q/A1", "DEL4099_Z");
+    remember("DEL4066_B1", "DEL4099_Z");
+    let mut a = remote("A", "HDMI-1", Some("DEL4065_A1"), 0, 1920, 1080);
+    a.panel_identity = Some("DEL/U2720Q/A1".to_owned());
+    let b = remote("B", "HDMI-2", Some("DEL4066_B1"), 1920, 1920, 1080);
+    let mut seen = Vec::new();
+    for displays in [[a.clone(), b.clone()], [b, a]] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        let ids = monitor_ids(&layout);
+        // B's by its exact key, which goes before A's fallback, whatever the order.
+        assert!(ids.contains(&"DEL4099_Z".to_owned()), "{ids:?}");
+        seen.push(ids);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// Two displays, each with its own exact key remembering an id, and the first with an
+/// identity fallback learnt with the second's id: each takes its exact id, and the
+/// fallback it does not need takes nothing from the other (#849 review: it reserved the
+/// second's id, which then took another and lost its profile).
+#[test]
+fn an_exact_id_goes_before_another_displays_unused_fallback() {
+    let mut memory = lbm_layout::model::PanelMemory::new();
+    let mut remember = |key: &str, id: &str| {
+        memory.insert(
+            key.to_owned(),
+            lbm_layout::model::PanelSettings {
+                id: Some(id.to_owned()),
+                ..Default::default()
+            },
+        );
+    };
+    remember("DEL4065_A1", "DEL4065_41");
+    remember("DEL/U2720Q/A1", "DEL4066_42");
+    remember("DEL4066_B1", "DEL4066_42");
+    let mut a = remote("A", "HDMI-1", Some("DEL4065_A1"), 0, 1920, 1080);
+    a.panel_identity = Some("DEL/U2720Q/A1".to_owned());
+    let b = remote("B", "HDMI-2", Some("DEL4066_B1"), 1920, 1920, 1080);
+    for displays in [[a.clone(), b.clone()], [b, a]] {
+        let mut layout = Layout::new(design_options());
+        layout.panels = memory.clone();
+        merge_remote(&mut layout, LAPTOP, "laptop", &displays);
+        assert_eq!(
+            monitor_ids(&layout),
+            ["DEL4065_41".to_owned(), "DEL4066_42".to_owned()]
+        );
+    }
+}
+
+/// A panel kept apart, an unrelated machine merged first, then one showing two twins of
+/// the panel: the choice names no one panel any more, and the local monitor is the whole
+/// panel again — its model and the layout's id with it — as it is with the twins'
+/// machine merged first (#849 review).
+#[test]
+fn twins_merged_after_another_machine_leave_no_half_behind() {
+    let unrelated = [remote("P", "eDP-1", Some("LEN40A0_7"), 0, 1920, 1080)];
+    let twins = [
+        remote("A", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080),
+        remote("B", "HDMI-2", Some("DEL4065_ABC123"), 1920, 1920, 1080),
+    ];
+    let mut ids = Vec::new();
+    for twins_first in [false, true] {
+        let mut layout = local();
+        layout.set_keep_inputs_separate(shared_id(), true);
+        let mut merges = [(LAPTOP, &unrelated[..]), (DESKTOP, &twins[..])];
+        if twins_first {
+            merges.reverse();
+        }
+        for (machine, displays) in merges {
+            merge_remote(&mut layout, machine, machine, displays);
+        }
+        let monitor = layout.monitor(shared_id()).unwrap();
+        assert_eq!(monitor.model, "DEL4065", "twins_first: {twins_first}");
+        layout.id = layout.compute_id();
+        assert!(!layout.id.contains("~apart"), "{}", layout.id);
+        ids.push(layout.id.clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+}
+
+/// A panel kept apart, shown by one machine, and two twins of its key on another: the
+/// choice names no one panel, and the layout is the one made without it, whichever
+/// machine is merged first. Weighed per machine, the one merged before the twins' kept
+/// its display apart: one order changed a monitor's id, the other made four monitors
+/// (#849 review).
+#[test]
+fn twins_on_one_machine_undo_the_choice_for_every_machine_whatever_the_order() {
+    let alone = [remote("L", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080)];
+    let twins = [
+        remote("A", "HDMI-1", Some("DEL4065_ABC123"), 0, 1920, 1080),
+        remote("B", "HDMI-2", Some("DEL4065_ABC123"), 1920, 1920, 1080),
+    ];
+    let build = |kept_apart: bool, twins_first: bool| {
+        let mut layout = local();
+        if kept_apart {
+            layout.set_keep_inputs_separate(shared_id(), true);
+        }
+        let mut machines = [(LAPTOP, LAPTOP, &alone[..]), (DESKTOP, DESKTOP, &twins[..])];
+        if twins_first {
+            machines.reverse();
+        }
+        merge_remotes(&mut layout, &machines);
+        layout.id = layout.compute_id();
+        let mut monitors: Vec<(String, Vec<String>, String)> = layout
+            .monitors()
+            .iter()
+            .map(|m| {
+                let mut sources = m.sources.clone();
+                sources.sort();
+                (m.id.clone(), sources, m.model.clone())
+            })
+            .collect();
+        monitors.sort();
+        (layout.id.clone(), monitors)
+    };
+    let without = build(false, false);
+    assert_eq!(
+        build(false, true),
+        without,
+        "without the choice, the order is no matter"
+    );
+    for twins_first in [false, true] {
+        assert_eq!(
+            build(true, twins_first),
+            without,
+            "twins_first: {twins_first}"
+        );
+    }
+}
+
+/// An input seen with the panel's, on one monitor two machines showed (the laptop on
+/// the Dell's other input, which reports another product code): remembered so, and kept
+/// apart with the panel once the laptop is away, its half then has a choice to clear.
+/// Another model of the maker with the same serial string, remembered with an id of its
+/// own and never seen with the panel, is not taken for one of its inputs (#849 review).
+#[test]
+fn keeping_a_panel_apart_takes_an_input_seen_with_it_and_no_lookalike() {
+    let identity = lbm_layout::model::panel_identity(Some("DEL"), Some("DEL 4065"), Some("ABC123"));
+    let mut other_input = remote("D", "HDMI-1", Some("DEL4067_ABC123"), 0, 2560, 1440);
+    other_input.panel_identity = identity;
+    let mut layout = local();
+    merge_remote(&mut layout, LAPTOP, "laptop", &[other_input]);
+    let id = shared_id().to_owned();
+    assert_eq!(
+        layout.input_keys(layout.monitor(&id).unwrap()),
+        ["DEL4065_ABC123", "DEL4067_ABC123"],
+        "one monitor, by identity"
+    );
+    assert!(layout.remember_panel_ids());
+    assert_eq!(
+        layout.panels["DEL4067_ABC123"].seen_with,
+        ["DEL4065_ABC123"]
+    );
+    assert_eq!(
+        layout.panels["DEL4065_ABC123"].seen_with,
+        ["DEL4067_ABC123"]
+    );
+    assert!(!layout.remember_panel_ids(), "learnt once");
+
+    // The laptop away; another Dell model with the same serial string learnt meanwhile.
+    let mut alone = local();
+    alone.panels = layout.panels.clone();
+    alone.panels.insert(
+        "DEL4099_ABC123".to_owned(),
+        lbm_layout::model::PanelSettings {
+            id: Some("DEL4099_ABC123".to_owned()),
+            ..Default::default()
+        },
+    );
+    // The input away remembers an older model of its own product code.
+    alone.panels.get_mut("DEL4067_ABC123").unwrap().model = Some("DEL4067".to_owned());
+    let monitor = alone.monitor(&id).unwrap().clone();
+    let memory = lbm_layout::model::with_inputs_separate(&alone.panels, &alone, &monitor, true);
+    assert!(memory["DEL4067_ABC123"].keep_inputs_separate, "{memory:?}");
+    assert!(!memory["DEL4099_ABC123"].keep_inputs_separate, "{memory:?}");
+    // Every input of the group remembers the model the merged panel is calibrated
+    // under, which its half starts from when it comes back alone (#849 review).
+    assert_eq!(memory["DEL4067_ABC123"].model.as_deref(), Some("DEL4065"));
+    assert_eq!(memory["DEL4065_ABC123"].model.as_deref(), Some("DEL4065"));
+    assert_eq!(memory["DEL4099_ABC123"].model, None);
 }

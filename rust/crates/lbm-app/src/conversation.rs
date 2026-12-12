@@ -68,8 +68,23 @@ pub struct Conversation {
     /// The panels whose last input switch failed, as the agent keeps them: in its state,
     /// since the switch is carried out after the request was answered.
     pub switch_failures: Vec<crate::machines::SwitchFailure>,
+    /// The monitors whose inputs can be kept apart, and whether they are, as the agent
+    /// says in its state.
+    pub separable_panels: Vec<crate::machines::SeparablePanel>,
+    /// The panel memory the agent builds its layout with, as its state says: `None`
+    /// from an agent that does not say.
+    pub panels: Option<lbm_layout::model::PanelMemory>,
+    /// The directory the agent keeps the profiles in, as its state says: `None` from an
+    /// agent that does not say, which keeps them in the default one.
+    pub config_dir: Option<std::path::PathBuf>,
+    /// The excluded-processes file the agent keeps, as its state says: `None` from an
+    /// agent that does not say, which keeps it in the default place.
+    pub excluded_file: Option<std::path::PathBuf>,
     /// The other sharing tools the agent found running, as its state says.
     pub sharing: Vec<lbm_ipc::sharing::Running>,
+    /// The backend the hook routes with, as it said (Linux); `None` until it has, and
+    /// for one this version has no name for.
+    pub input_backend: Option<lbm_ipc::protocol::Backend>,
     /// Whether anything has been heard from the agent yet.
     pub heard: bool,
     /// What an `ApplyTopology` reported: the command lines, and whether they were only
@@ -152,6 +167,8 @@ impl Conversation {
             Message::Hook { name, payload } => {
                 if name == "ShortcutUnavailable" {
                     self.shortcut_unavailable = Some(payload);
+                } else if name == "InputBackend" {
+                    self.input_backend = lbm_ipc::protocol::Backend::named(&payload);
                 }
                 Vec::new()
             }
@@ -227,8 +244,22 @@ impl Conversation {
         // The agent keeps it: the hook may have said it before this window existed.
         self.shortcut_unavailable = snapshot["ShortcutUnavailable"].as_str().map(str::to_owned);
         self.switch_failures = crate::machines::switch_failures(snapshot);
+        self.separable_panels = crate::machines::separable_panels(snapshot);
+        self.panels = crate::machines::panel_memory(snapshot);
+        self.config_dir = snapshot["ConfigDir"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        self.excluded_file = snapshot["ExcludedFile"]
+            .as_str()
+            .filter(|file| !file.is_empty())
+            .map(std::path::PathBuf::from);
         // Absent from an older agent's state, and when there are none.
         self.sharing = serde_json::from_value(snapshot["InputSharing"].clone()).unwrap_or_default();
+        // The same; and gone from the state with the hook that said it.
+        self.input_backend = snapshot["InputBackend"]
+            .as_str()
+            .and_then(lbm_ipc::protocol::Backend::named);
         // Through `update`, not written straight onto the state: the rule that ends a
         // live preview when the engine goes down lives there, and it needs the transition.
         let said = lbm_ui::Action::AgentSaid {
@@ -286,6 +317,25 @@ mod tests {
         assert_eq!(state.engine, lbm_ui::Engine::Stopped);
         assert!(lbm_ui::can(&state, lbm_ui::Press::Start));
         assert!(lbm_ui::can(&state, lbm_ui::Press::Live));
+    }
+
+    /// The panel memory the agent builds its layout with is kept from its state: the
+    /// window builds the same layout with it.
+    #[test]
+    fn the_agents_panel_memory_is_kept_from_its_state() {
+        let mut agent = Conversation::after([(2, "Subscribe")]);
+        let mut state = lbm_ui::State::default();
+        let mut said = snapshot("Stopped", true);
+        said["Panels"] = json!({ "DEL4065_ABC123": { "KeepInputsSeparate": true } });
+        agent.said(
+            Message::Answer {
+                id: 2,
+                result: Ok(said),
+            },
+            &mut state,
+        );
+        let panels = agent.panels.expect("kept");
+        assert!(panels["DEL4065_ABC123"].keep_inputs_separate);
     }
 
     /// And an answer whose request nobody recorded must not be read as a state: that is
@@ -435,6 +485,33 @@ mod tests {
         // The agent no longer says it (switched since, or an older agent): gone.
         agent.said(Message::State(snapshot("Running", true)), &mut state);
         assert!(agent.switch_failures.is_empty());
+    }
+
+    #[test]
+    fn the_hooks_backend_is_known_while_the_state_says_it() {
+        use lbm_ipc::protocol::Backend;
+        let mut agent = Conversation::after([]);
+        let mut state = lbm_ui::State::default();
+        let mut found = snapshot("Running", true);
+        found["InputBackend"] = json!("Portal");
+        agent.said(Message::State(found.clone()), &mut state);
+        assert_eq!(agent.input_backend, Some(Backend::Portal));
+        // A backend a newer hook names: nothing is assumed of it.
+        found["InputBackend"] = json!("Libei");
+        agent.said(Message::State(found), &mut state);
+        assert_eq!(agent.input_backend, None);
+        // Said by the hook while this window is open.
+        agent.said(
+            Message::Hook {
+                name: "InputBackend".to_owned(),
+                payload: "X11".to_owned(),
+            },
+            &mut state,
+        );
+        assert_eq!(agent.input_backend, Some(Backend::X11));
+        // The hook is gone, or the agent is an older one that does not say: nothing.
+        agent.said(Message::State(snapshot("Dead", true)), &mut state);
+        assert_eq!(agent.input_backend, None);
     }
 
     #[test]

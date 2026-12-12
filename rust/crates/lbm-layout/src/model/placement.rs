@@ -97,7 +97,8 @@ impl Layout {
     /// `SetLocationsFromSystemConfiguration`: millimetre positions from the
     /// system's pixel arrangement, for every monitor (`place_all`) or only the
     /// ones not placed yet; then a compaction, then the published values.
-    /// Nothing happens without a primary, or with nothing to place.
+    /// Without a primary, only the remote monitors are placed; nothing happens with
+    /// nothing to place.
     ///
     /// Only the monitors showing a local source are placed from the system: a remote
     /// one's pixels are another desktop's. Those never placed go to the right of the
@@ -107,6 +108,14 @@ impl Layout {
             self.primary_source().map(|s| s.source.id.clone()),
             self.primary_monitor().map(|m| m.id.clone()),
         ) else {
+            // No desktop here to place anything from (a master whose every output is
+            // switched to a remote): the remotes' monitors are still placed side by
+            // side, or they would all sit at the origin, one over the other.
+            if self.has_remote_monitor_to_place(place_all) {
+                self.place_remote_monitors(place_all);
+                self.force_compact();
+                self.parse_physical_monitors();
+            }
             return;
         };
         // A monitor with no active source has no pixel rectangle to be placed from.
@@ -120,12 +129,7 @@ impl Layout {
             .filter(|m| place_all || !m.placed)
             .map(|m| m.id.clone())
             .collect();
-        let remote_to_place = self.monitors.iter().any(|m| {
-            (place_all || !m.placed)
-                && self
-                    .active_source_of(m)
-                    .is_some_and(|s| !s.source.is_local())
-        });
+        let remote_to_place = self.has_remote_monitor_to_place(place_all);
         if to_place.is_empty() && !remote_to_place {
             return;
         }

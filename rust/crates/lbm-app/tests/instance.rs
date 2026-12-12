@@ -305,3 +305,35 @@ fn a_refused_replacement_leaves_the_open_window_in_place() {
     );
     drop(owner);
 }
+
+/// A draft that cannot be kept on disk (here, a drafts directory open to others) is a
+/// refusal like any other: answered as such, so the replacement reports it rather than
+/// failing, and the open window stays (#859 review).
+#[test]
+fn a_draft_that_cannot_be_kept_refuses_the_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let open_to_all = dir.path().join("lbm-editor.drafts");
+    std::fs::create_dir(&open_to_all).unwrap();
+    std::fs::set_permissions(&open_to_all, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (owner, inbox) = open(dir.path());
+    let path = dir.path().to_owned();
+    let second = thread::spawn(move || instance::start(Address::in_directory(&path), true));
+    let Event::Replace(answer) = next(&inbox) else {
+        panic!("must replace")
+    };
+    answer
+        .send(Ok(
+            json!({"Store":"here","LayoutId":"test","Document":{"X":1}}),
+        ))
+        .unwrap();
+    let error = match second.join().unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("the replacement must give up"),
+    };
+    let why = instance::refused(&error).expect("a refusal, not a failure");
+    assert!(why.contains("could not keep its draft"), "{why}");
+    thread::sleep(Duration::from_millis(100));
+    assert!(inbox.pending().is_empty(), "not told to close");
+    drop(owner);
+}

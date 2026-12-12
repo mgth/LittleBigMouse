@@ -480,7 +480,16 @@ async fn serve(
             let draft = if replace {
                 let (answer, response) = oneshot::channel();
                 emit(events, wake, Event::Replace(answer))?;
-                match response.await.map_err(io::Error::other)? {
+                // On disk before it leaves: this editor closes once it is handed over,
+                // and the successor may never open a window. Without a copy, no
+                // handover: refused like any other, so the successor gives up and a
+                // launcher leaves this window its agent (#859 review).
+                let kept = response.await.map_err(io::Error::other)?.and_then(|draft| {
+                    drafts.keep(&draft).map(|()| draft).map_err(|error| {
+                        format!("could not keep its draft for the handover: {error}")
+                    })
+                });
+                match kept {
                     Ok(draft) => draft,
                     Err(why) => {
                         write_frame(
@@ -496,16 +505,6 @@ async fn serve(
                 emit(events, wake, Event::Activate(answer))?;
                 response.await.map_err(io::Error::other)?
             };
-            // On disk before it leaves: this editor closes once it is handed over, and
-            // the successor may never open a window. Without a copy, no handover — the
-            // successor gives up and this window stays with its edits.
-            if replace {
-                drafts.keep(&draft).map_err(|error| {
-                    io::Error::other(format!(
-                        "could not keep the draft for the handover: {error}"
-                    ))
-                })?;
-            }
             write_frame(
                 &mut stream,
                 &json!({"Protocol":1, "Ok":true, "Draft":draft}).to_string(),

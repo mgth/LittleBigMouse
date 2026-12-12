@@ -346,6 +346,8 @@ struct GappingWorld {
     gapped: bool,
     rebuilds: Arc<Mutex<u32>>,
     restores: Arc<Mutex<u32>>,
+    /// How long reading the outputs before a topology change takes; `None`: no read.
+    probe: Option<std::time::Duration>,
 }
 
 impl World for GappingWorld {
@@ -413,6 +415,14 @@ impl AgentWorld for GappingWorld {
         moved.then(|| Box::new(|| true) as lbm_agent::world::GapJob)
     }
 
+    fn fresh_probe(&self) -> Option<lbm_agent::discovery::FreshProbe> {
+        let delay = self.probe?;
+        Some(Box::new(move || {
+            std::thread::sleep(delay);
+            None
+        }))
+    }
+
     /// Counted when the job runs, not when it is made: a job made and dropped puts
     /// nothing back.
     fn restore_after_engine(&mut self) -> Option<lbm_agent::world::GapJob> {
@@ -439,6 +449,7 @@ async fn a_start_that_moves_the_outputs_waits_for_the_new_geometry() {
         gapped: false,
         rebuilds: rebuilds.clone(),
         restores: restores.clone(),
+        probe: None,
     };
 
     let (hook, signals) = HookClient::spawn(endpoint);
@@ -512,6 +523,7 @@ async fn a_termination_signal_quits_the_hook_and_closes_the_gaps() {
         gapped: false,
         rebuilds: Arc::new(Mutex::new(0)),
         restores: restores.clone(),
+        probe: None,
     };
 
     let (hook, signals) = HookClient::spawn(endpoint);
@@ -554,6 +566,7 @@ async fn the_trays_quit_quits_the_hook_and_closes_the_gaps() {
         gapped: false,
         rebuilds: Arc::new(Mutex::new(0)),
         restores: restores.clone(),
+        probe: None,
     };
 
     let (hook, signals) = HookClient::spawn(endpoint);
@@ -584,6 +597,63 @@ async fn the_trays_quit_quits_the_hook_and_closes_the_gaps() {
         fake.received().last() == Some(&Command::Quit)
     })
     .await;
+}
+
+/// A Quit while a topology change is reading the outputs: the read comes back holding
+/// the displays, and the way out must not wait on it for ever — the outputs still go
+/// back, at once.
+#[tokio::test]
+async fn a_quit_during_a_topology_read_still_closes_the_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = endpoint(&dir);
+    let fake = FakeHook::bind(&endpoint).unwrap();
+    let restores = Arc::new(Mutex::new(0));
+    let world = GappingWorld {
+        layout: None,
+        gapped: false,
+        rebuilds: Arc::new(Mutex::new(0)),
+        restores: restores.clone(),
+        probe: Some(std::time::Duration::from_millis(100)),
+    };
+
+    let (hook, signals) = HookClient::spawn(endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, calls_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = tokio::spawn(async move {
+        let mut agent = Agent::new(world, quick(), hook, inputs).with_api(calls_rx);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+
+    until("running in the gapped geometry", || fake.hooked()).await;
+    let (window, _answers) = lbm_agent::api::in_process();
+    let apply: lbm_agent::api::RequestFrame = serde_json::from_value(serde_json::json!({
+        "Id": 1,
+        "Method": "ApplyTopology",
+        "LayoutId": "TESTMON1",
+        "Document": { "Layout": { "Options": {}, "Monitors": {} } },
+        "AdjustScale": false
+    }))
+    .unwrap();
+    calls
+        .send(lbm_agent::api::Call::Asked {
+            id: 1,
+            request: apply.request,
+            client: window,
+        })
+        .unwrap();
+    let (tray, _frames) = lbm_agent::api::in_process();
+    calls
+        .send(lbm_agent::api::Call::Asked {
+            id: 2,
+            request: lbm_agent::api::Request::Quit,
+            client: tray,
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), agent)
+        .await
+        .expect("the agent leaves without waiting out its bound")
+        .unwrap();
+    assert_eq!(*restores.lock().unwrap(), 1, "the gaps closed");
 }
 
 /// The option reaches the hook, and reaches it again on a fresh connection.

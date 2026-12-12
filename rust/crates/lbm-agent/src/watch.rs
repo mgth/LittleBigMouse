@@ -330,7 +330,9 @@ pub(crate) mod events {
         live: &Arc<Live>,
     ) {
         let (nudge, live) = (nudge.clone(), live.clone());
-        let fd = match AsyncFd::new(fd) {
+        // SAFETY: the AsyncFd owns this OwnedFd: it stays open, and `as_raw_fd` returns
+        // the same descriptor, until the AsyncFd drops.
+        let fd = match unsafe { AsyncFd::register(fd) }.map_err(io::Error::from) {
             Ok(fd) => fd,
             // The descriptor exists but the reactor would not take it. Said like any
             // other failure to raise it, and tried again with the rest.

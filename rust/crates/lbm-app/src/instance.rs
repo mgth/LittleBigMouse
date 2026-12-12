@@ -279,6 +279,25 @@ impl Drafts {
     }
 }
 
+/// The open editor refused to be replaced, and said why: it stays open, and so must
+/// what it needs (the agent).
+#[derive(Debug)]
+pub struct Refused(pub String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the existing editor refused the request: {}", self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
+/// Why the open editor refused, when that is what `error` says.
+pub fn refused(error: &io::Error) -> Option<&str> {
+    error
+        .get_ref()?
+        .downcast_ref::<Refused>()
+        .map(|r| r.0.as_str())
+}
+
 /// Keeps the first draft handed over: later editors only had time to load the profile.
 fn adopt(draft: &mut Option<Value>, handed: Option<&Value>) {
     if draft.is_none() {
@@ -324,9 +343,7 @@ pub fn start(address: Address, replace: bool) -> io::Result<Launch> {
                         .map_err(io::Error::other)?;
                     if response["Protocol"] != 1 || response["Ok"] != true {
                         let why = response["Error"].as_str().unwrap_or("no reason given");
-                        return Err(io::Error::other(format!(
-                            "the existing editor refused the request: {why}"
-                        )));
+                        return Err(io::Error::other(Refused(why.to_owned())));
                     }
                     Ok::<_, io::Error>(response)
                 })

@@ -335,8 +335,9 @@ else
     step "Launching LittleBigMouse  ($APP)"
 fi
 # The window says when it is up: LBM_STARTUP_ACK names a file it writes "opened" to
-# once its native window exists, or "activated" once the session's open editor
-# answered. Exiting without writing is a failed start, whatever the timing.
+# once its native window exists, "activated" once the session's open editor answered,
+# or "refused" when that editor would not be replaced (it holds edits it cannot hand
+# over) and stays open. Exiting without writing is a failed start, whatever the timing.
 ACK="$(mktemp "${TMPDIR:-/tmp}/lbm-app-ack.XXXXXX")" || die "could not create the startup acknowledgement file"
 LBM_STARTUP_ACK="$ACK" nohup "${LAUNCH[@]}" >"$LOG" 2>&1 &
 WINDOW_PID=$!
@@ -357,6 +358,14 @@ case "$ACKED" in
     activated)
         wait "$WINDOW_PID" 2>/dev/null
         note "the open window took the request (pid $(echo $(pids_of rust-window)))" ;;
+    refused)
+        # The open window stays, with edits it would have lost: it keeps the agent and
+        # the hook it needs to save them.
+        wait "$WINDOW_PID" 2>/dev/null
+        warn "the open window refused to be replaced — the new window's log ($LOG) ends with:"
+        tail -n 3 "$LOG" | sed 's/^/      /'
+        echo -e "${R}Save or discard the edits in the open window, then run again${N}" >&2
+        exit 1 ;;
     *)
         wait "$WINDOW_PID"; STATUS=$?
         warn "the window did not open (exit status $STATUS) — its log ($LOG) ends with:"

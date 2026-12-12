@@ -290,7 +290,11 @@ fn a_refused_replacement_leaves_the_open_window_in_place() {
         Err(error) => error,
         Ok(_) => panic!("the replacement must give up"),
     };
-    assert!(error.to_string().contains("edits on both sides"), "{error}");
+    assert_eq!(
+        instance::refused(&error),
+        Some("edits on both sides"),
+        "{error}"
+    );
     thread::sleep(Duration::from_millis(100));
     assert!(inbox.pending().is_empty(), "not told to close");
     assert!(

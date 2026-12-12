@@ -4477,7 +4477,14 @@ fn main() -> eframe::Result<()> {
     }
     let launch = lbm_app::instance::Address::session()
         .and_then(|address| lbm_app::instance::start(address, replace))
-        .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+        .map_err(|e| {
+            // Not a failed start: the open editor stays, and a launcher must leave it
+            // the agent it started (#859 review).
+            if lbm_app::instance::refused(&e).is_some() {
+                ack.send("refused");
+            }
+            eframe::Error::AppCreation(Box::new(e))
+        })?;
     let lbm_app::instance::Launch::Open {
         owner: _owner,
         inbox,
@@ -4515,7 +4522,8 @@ fn main() -> eframe::Result<()> {
 
 /// `LBM_STARTUP_ACK=<file>`: a launcher's way to learn that this editor really
 /// opened its window ("opened") or handed the request to the session's open editor,
-/// which answered ("activated"). Without it a launcher can only guess from timing; an
+/// which answered ("activated"), or that the open editor refused to be replaced and
+/// stays ("refused", the editor exits with an error). Without it a launcher can only guess from timing; an
 /// editor that fails exits without writing.
 struct StartupAck(Option<std::path::PathBuf>);
 

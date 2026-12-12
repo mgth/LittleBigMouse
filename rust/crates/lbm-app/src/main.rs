@@ -151,6 +151,12 @@ struct App {
     _session: Option<lbm_app::session::Session>,
     instance: Option<lbm_app::instance::Inbox>,
     replacement_draft: Option<serde_json::Value>,
+    /// Drafts kept on disk, read at start: a replacement that never opened left them
+    /// there, or they were made over another configuration (#859 review).
+    kept_drafts: Vec<serde_json::Value>,
+    drafts: Option<lbm_app::instance::Drafts>,
+    /// What became of the drafts kept on disk, when it is worth saying.
+    draft_note: Option<String>,
     /// The agent configuration the layout and the options shown were read from
     /// ([`lbm_app::refresh::store_key`]): what an edit of them is made over, and what a
     /// queued write and a draft handed to a replacement window carry (#849 review).
@@ -768,6 +774,9 @@ impl App {
             drag: None,
             instance: None,
             replacement_draft: None,
+            kept_drafts: Vec::new(),
+            drafts: None,
+            draft_note: None,
             read_from: None,
             agent: lbm_app::conversation::Conversation::default(),
             probe: lbm_app::probe::Probe::default(),
@@ -1617,7 +1626,7 @@ impl App {
 
     /// The draft the window this one replaces handed over, applied to `layout`, read
     /// from `store`: only when both are the ones it was made over. The same layout id
-    /// in another agent configuration is another profile (#849 review). A draft from a
+    /// in another agent configuration is another profile (#849 review). A draft
     /// without `Store` is not restored: windows that read other configurations already
     /// sent none, so its absence does not say the default one (#849 review).
     ///
@@ -1626,28 +1635,60 @@ impl App {
     /// before any agent answered, or with an agent that does not say where it reads,
     /// is the default configuration's, and may not be the one the draft was made over
     /// (#849 review: the draft was dropped at the first, provisional read).
+    ///
+    /// Drafts kept on disk count too, after the handed one: a replacement that never
+    /// opened left them, or they wait for another configuration (#859 review). The one
+    /// restored is forgotten there; the others stay, and the window says so.
     fn restore_replacement_draft(&mut self, layout: &mut Layout, store: &str, established: bool) {
         if !established {
             return;
         }
-        let Some(draft) = self.replacement_draft.take() else {
-            return;
+        let handed = self.replacement_draft.take();
+        let kept = std::mem::take(&mut self.kept_drafts);
+        let made_over_this = |draft: &serde_json::Value| {
+            draft["LayoutId"].as_str() == Some(layout.id.as_str())
+                && draft["Store"].as_str() == Some(store)
         };
-        if draft["LayoutId"].as_str() != Some(layout.id.as_str()) {
-            return;
+        let from_handover = handed.as_ref().is_some_and(made_over_this);
+        let chosen = handed
+            .iter()
+            .chain(&kept)
+            .find(|d| made_over_this(d))
+            .cloned();
+        // Left on disk for a window that reads them: the handed one was kept there
+        // before it left the editor that made it.
+        let elsewhere: std::collections::HashSet<_> = handed
+            .iter()
+            .chain(&kept)
+            .filter(|d| !made_over_this(d))
+            .filter_map(|d| Some((d["Store"].as_str()?, d["LayoutId"].as_str()?)))
+            .collect();
+        let mut notes = Vec::new();
+        if let Some(draft) = chosen {
+            if let Ok(document) =
+                serde_json::from_value::<lbm_store::LayoutDocument>(draft["Document"].clone())
+            {
+                document.apply(layout);
+                self.selected = draft["Selected"].as_str().map(str::to_owned);
+                self.mode = lbm_ui::mode::Mode::ALL
+                    .into_iter()
+                    .find(|m| Some(m.id()) == draft["Mode"].as_str())
+                    .unwrap_or_default();
+                if !from_handover {
+                    notes.push("Restored unsaved layout edits from a window replaced by one that never opened.".to_owned());
+                }
+            }
+            if let Some(drafts) = &self.drafts {
+                drafts.forget(store, &layout.id);
+            }
         }
-        if draft["Store"].as_str() != Some(store) {
-            return;
+        match elsewhere.len() {
+            0 => {}
+            1 => notes.push("Unsaved layout edits made over another agent configuration or other displays are kept: they come back when LittleBigMouse opens over those.".to_owned()),
+            n => notes.push(format!("{n} unsaved layout drafts made over other agent configurations or other displays are kept: each comes back when LittleBigMouse opens over its own.")),
         }
-        if let Ok(document) =
-            serde_json::from_value::<lbm_store::LayoutDocument>(draft["Document"].clone())
-        {
-            document.apply(layout);
-            self.selected = draft["Selected"].as_str().map(str::to_owned);
-            self.mode = lbm_ui::mode::Mode::ALL
-                .into_iter()
-                .find(|m| Some(m.id()) == draft["Mode"].as_str())
-                .unwrap_or_default();
+        if !notes.is_empty() {
+            self.draft_note = Some(notes.join(" "));
         }
     }
 
@@ -3887,6 +3928,17 @@ impl eframe::App for App {
             });
         }
 
+        if let Some(note) = self.draft_note.clone() {
+            egui::Panel::top("kept-drafts").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(note);
+                    if ui.button("Dismiss").clicked() {
+                        self.draft_note = None;
+                    }
+                });
+            });
+        }
+
         // Only what a hook this agent is driving said: with no agent there is nobody's
         // word to repeat.
         let fallback = self
@@ -4379,6 +4431,7 @@ fn main() -> eframe::Result<()> {
         owner: _owner,
         inbox,
         draft,
+        drafts,
     } = launch
     else {
         ack.send("activated");
@@ -4402,6 +4455,8 @@ fn main() -> eframe::Result<()> {
             let mut app = App::new(cc.egui_ctx.clone());
             app.instance = Some(inbox);
             app.replacement_draft = draft;
+            app.kept_drafts = drafts.kept();
+            app.drafts = Some(drafts);
             Ok(Box::new(app))
         }),
     )
@@ -4685,6 +4740,51 @@ mod lifecycle_tests {
         app.restore_replacement_draft(&mut fresh, "here", true);
         assert_ne!(lbm_app::settings::document(&fresh), before);
         assert!(app.replacement_draft.is_none());
+    }
+
+    /// A replacement that never opened left the draft on disk: the next window
+    /// restores it, forgets that copy, and keeps the one made over another
+    /// configuration (#859 review).
+    #[test]
+    fn a_kept_draft_comes_back_in_the_next_window_over_its_own_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let drafts = lbm_app::instance::Drafts::in_directory(dir.path());
+        let mut loaded = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(&mut loaded, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
+        let mut edited = loaded.clone();
+        let monitor = edited.monitors()[0].id.clone();
+        edited.set_location(&monitor, lbm_layout::geo::Point::new(321., 54.));
+        let here = serde_json::json!({
+            "Store": "here",
+            "LayoutId": edited.id,
+            "Document": lbm_app::settings::document(&edited),
+            "Selected": monitor,
+            "Mode": "size",
+        });
+        let mut elsewhere = here.clone();
+        elsewhere["Store"] = "elsewhere".into();
+        drafts.keep(&here).unwrap();
+        drafts.keep(&elsewhere).unwrap();
+
+        let mut app = App::with_config(egui::Context::default(), None);
+        app.kept_drafts = drafts.kept();
+        app.drafts = Some(drafts.clone());
+        app.restore_replacement_draft(&mut loaded, "here", true);
+        assert_eq!(
+            lbm_app::settings::document(&loaded),
+            lbm_app::settings::document(&edited)
+        );
+        assert_eq!(app.selected.as_deref(), Some(monitor.as_str()));
+        assert_eq!(
+            drafts.kept(),
+            vec![elsewhere],
+            "adopted, so forgotten; not the other"
+        );
+        let note = app.draft_note.clone().expect("the window says so");
+        assert!(
+            note.contains("Restored") && note.contains("another agent configuration"),
+            "{note}"
+        );
     }
 
     #[test]

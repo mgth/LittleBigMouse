@@ -324,8 +324,9 @@ else
 fi
 
 # --replace only when asked: the open window hands its layout draft to the new one
-# and closes. Without it, a window opened in the last instant is activated rather than
-# replaced, and the new one exits, so nothing is lost.
+# and closes. The draft is kept on disk until a window adopts it, so a new build that
+# fails to open loses nothing: the next window restores it. Without --replace, a window
+# opened in the last instant is activated rather than replaced, and the new one exits.
 LAUNCH=("$APP")
 if [[ "$REPLACE_WINDOW" -ne 0 ]]; then
     LAUNCH+=(--replace)

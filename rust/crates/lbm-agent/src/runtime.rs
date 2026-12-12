@@ -104,6 +104,8 @@ pub struct Agent<W> {
     hook_connected: bool,
     /// A frontend asked the agent to leave.
     quitting: bool,
+    /// How long the way out (`leave`) may take, whatever is left undone then.
+    quit_deadline: std::time::Duration,
     seen: api::SeenProcesses,
     /// System sleep, where the platform reports it to the agent (Linux: logind).
     sleep: Option<UnboundedReceiver<SleepSignal>>,
@@ -257,6 +259,23 @@ pub struct Agent<W> {
     peers_seen: Option<crate::peers::PeersState>,
 }
 
+/// How long an agent that quits may take to leave (`Agent::with_quit_deadline`): less
+/// than a launcher waits after its SIGTERM.
+pub const QUIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How long the runtime may wait, once the agent has returned, for the blocking work
+/// still running (a probe of the displays): not the deadline over again.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Runs `main` on `runtime` to its end, then drops the runtime without waiting past
+/// [`SHUTDOWN_GRACE`] for blocking tasks: dropped plainly, it would wait for every one
+/// of them, however long the agent's deadline (#859 review).
+pub fn run_to_end<T>(runtime: tokio::runtime::Runtime, main: impl Future<Output = T>) -> T {
+    let ended = runtime.block_on(main);
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    ended
+}
+
 impl<W: AgentWorld> Agent<W> {
     /// `inputs` is where timers (and any other source) send their inputs back; its
     /// receiving end is what [`run`](Self::run) reads.
@@ -285,6 +304,7 @@ impl<W: AgentWorld> Agent<W> {
             published: None,
             hook_connected: false,
             quitting: false,
+            quit_deadline: QUIT_DEADLINE,
             seen: api::SeenProcesses::default(),
             sleep: None,
             on_the_wire: None,
@@ -448,6 +468,12 @@ impl<W: AgentWorld> Agent<W> {
         self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::remote::Service::new(path),
         )));
+        self
+    }
+
+    /// Bounds the way out to `deadline` rather than [`QUIT_DEADLINE`].
+    pub fn with_quit_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.quit_deadline = deadline;
         self
     }
 
@@ -2052,16 +2078,31 @@ impl<W: AgentWorld> Agent<W> {
     /// told. Bounded as a whole, so that a KScreen that no longer answers cannot hold
     /// the exit past what a launcher waits for a SIGTERM.
     async fn leave(&mut self) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + self.quit_deadline;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.hook.flush()).await;
         let lock = self.display_lock.clone();
         match tokio::time::timeout_at(deadline, lock.lock_owned()).await {
             Ok(_reserved) => {
                 if let Some(job) = self.world.restore_after_engine() {
-                    let restored =
-                        tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(job)).await;
-                    if restored.is_err() {
-                        eprintln!("[lbm-agent] the outputs could not be put back in time");
+                    // On a thread of its own, not `spawn_blocking`: the runtime waits for
+                    // its blocking tasks when it goes, and a restoration retrying against
+                    // a KScreen that no longer answers would hold the exit past the
+                    // deadline (#859 review). Past it, the process ends under it.
+                    let (done, finished) = tokio::sync::oneshot::channel();
+                    let spawned = std::thread::Builder::new()
+                        .name("lbm-restore-outputs".into())
+                        .spawn(move || {
+                            let _ = done.send(job());
+                        });
+                    match spawned {
+                        Ok(_) => {
+                            if tokio::time::timeout_at(deadline, finished).await.is_err() {
+                                eprintln!("[lbm-agent] the outputs could not be put back in time");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("[lbm-agent] the outputs could not be put back: {error}")
+                        }
                     }
                 }
             }

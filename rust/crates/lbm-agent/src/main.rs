@@ -211,7 +211,7 @@ fn run(options: Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async move {
+    lbm_agent::runtime::run_to_end(runtime, async move {
         // Every save aligns the session autostart on the options: a run on a scratch
         // configuration keeps its entry there too.
         #[cfg(not(windows))]

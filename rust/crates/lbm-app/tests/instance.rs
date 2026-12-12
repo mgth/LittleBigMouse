@@ -24,6 +24,7 @@ fn open(dir: &std::path::Path) -> (instance::Owner, Inbox) {
             owner,
             inbox,
             draft,
+            ..
         } => {
             assert!(draft.is_none());
             (owner, inbox)
@@ -77,6 +78,7 @@ fn replacement_carries_the_draft_and_waits_for_the_old_window_to_release_its_loc
         owner,
         inbox: _,
         draft: restored,
+        ..
     } = result.recv_timeout(Duration::from_secs(2)).unwrap()
     else {
         panic!("replacement must open")
@@ -185,6 +187,7 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
             owner,
             inbox,
             draft: none,
+            ..
         }) = c_result.recv_timeout(Duration::from_millis(50))
         {
             // The plain launch won: the replacement asks it to hand over in turn. It
@@ -210,6 +213,7 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
             owner,
             inbox,
             draft,
+            ..
         }) = b_result.recv_timeout(Duration::from_millis(50))
         {
             // The replacement won: the plain launch only activates it.
@@ -228,4 +232,42 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
     assert_eq!(restored, Some(draft));
     replacing.join().unwrap();
     plain.join().unwrap();
+}
+
+/// The old editor closes once it has handed over; the replacement may then fail to
+/// open its window (#859 review). The draft is on disk before it leaves, and stays
+/// there for the next window until one adopts it.
+#[test]
+fn a_handed_draft_outlives_a_replacement_that_never_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, inbox) = open(dir.path());
+    let path = dir.path().to_owned();
+    let second = thread::spawn(move || instance::start(Address::in_directory(&path), true));
+    let Event::Replace(answer) = next(&inbox) else {
+        panic!("must replace")
+    };
+    let draft = json!({"Store":"here","LayoutId":"test","Document":{"X":1}});
+    answer.send(draft.clone()).unwrap();
+    assert!(matches!(next(&inbox), Event::Close));
+    drop(owner);
+    // The replacement got the lock, then died before any window: nothing adopted.
+    let Launch::Open { owner, drafts, .. } = second.join().unwrap().unwrap() else {
+        panic!("replacement must get the lock")
+    };
+    assert_eq!(drafts.kept(), vec![draft.clone()]);
+    drop(owner);
+    let Launch::Open {
+        owner,
+        drafts,
+        draft: handed,
+        ..
+    } = instance::start(Address::in_directory(dir.path()), false).unwrap()
+    else {
+        panic!("the next launch must open")
+    };
+    assert_eq!(handed, None, "nobody handed anything over");
+    assert_eq!(drafts.kept(), vec![draft], "the next window finds it");
+    drafts.forget("here", "test");
+    assert!(drafts.kept().is_empty());
+    drop(owner);
 }

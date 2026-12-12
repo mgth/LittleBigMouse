@@ -348,6 +348,8 @@ struct GappingWorld {
     restores: Arc<Mutex<u32>>,
     /// How long reading the outputs before a topology change takes; `None`: no read.
     probe: Option<std::time::Duration>,
+    /// How long putting the outputs back takes.
+    restoring: std::time::Duration,
 }
 
 impl World for GappingWorld {
@@ -428,8 +430,10 @@ impl AgentWorld for GappingWorld {
     fn restore_after_engine(&mut self) -> Option<lbm_agent::world::GapJob> {
         let moved = std::mem::replace(&mut self.gapped, false);
         let restores = self.restores.clone();
+        let restoring = self.restoring;
         moved.then(|| {
             Box::new(move || {
+                std::thread::sleep(restoring);
                 *restores.lock().unwrap() += 1;
                 true
             }) as lbm_agent::world::GapJob
@@ -450,6 +454,7 @@ async fn a_start_that_moves_the_outputs_waits_for_the_new_geometry() {
         rebuilds: rebuilds.clone(),
         restores: restores.clone(),
         probe: None,
+        restoring: std::time::Duration::ZERO,
     };
 
     let (hook, signals) = HookClient::spawn(endpoint);
@@ -524,6 +529,7 @@ async fn a_termination_signal_quits_the_hook_and_closes_the_gaps() {
         rebuilds: Arc::new(Mutex::new(0)),
         restores: restores.clone(),
         probe: None,
+        restoring: std::time::Duration::ZERO,
     };
 
     let (hook, signals) = HookClient::spawn(endpoint);
@@ -567,6 +573,7 @@ async fn the_trays_quit_quits_the_hook_and_closes_the_gaps() {
         rebuilds: Arc::new(Mutex::new(0)),
         restores: restores.clone(),
         probe: None,
+        restoring: std::time::Duration::ZERO,
     };
 
     let (hook, signals) = HookClient::spawn(endpoint);
@@ -613,6 +620,7 @@ async fn a_quit_during_a_topology_read_still_closes_the_gaps() {
         gapped: false,
         rebuilds: Arc::new(Mutex::new(0)),
         restores: restores.clone(),
+        restoring: std::time::Duration::ZERO,
         probe: Some(std::time::Duration::from_millis(100)),
     };
 
@@ -761,4 +769,49 @@ async fn a_stopped_engine_still_tells_the_hook_its_desktop() {
 
     stop.send(()).unwrap();
     agent.await.unwrap();
+}
+
+/// A restoration that hangs — a KScreen that no longer answers, retried for 30 s —
+/// does not hold the exit, runtime destruction included (#859 review: the runtime
+/// waited for it when dropped, and the agent outlived its SIGTERMs).
+#[test]
+fn a_restoration_that_hangs_does_not_hold_the_exit() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let began = std::time::Instant::now();
+    lbm_agent::runtime::run_to_end(runtime, async {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = endpoint(&dir);
+        let fake = FakeHook::bind(&endpoint).unwrap();
+        let world = GappingWorld {
+            layout: None,
+            gapped: false,
+            rebuilds: Arc::new(Mutex::new(0)),
+            restores: Arc::new(Mutex::new(0)),
+            probe: None,
+            restoring: std::time::Duration::from_secs(30),
+        };
+        let (hook, signals) = HookClient::spawn(endpoint);
+        let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let agent = tokio::spawn(async move {
+            let mut agent = Agent::new(world, quick(), hook, inputs)
+                .with_quit_deadline(std::time::Duration::from_millis(300));
+            agent
+                .run(signals, inputs_rx, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        until("running in the gapped geometry", || fake.hooked()).await;
+        stop.send(()).unwrap();
+        agent.await.unwrap();
+    });
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(10),
+        "the exit waited {:?} for the restoration",
+        began.elapsed()
+    );
 }

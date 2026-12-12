@@ -2031,8 +2031,6 @@ impl<W: AgentWorld> Agent<W> {
         &self.world
     }
 
-    /// Boots (the first layout), then handles inputs until `shutdown` completes or the
-    /// hook connection and every input source are gone.
     /// The agent's way out (C#: QuitAsync), for the tray's Quit and for a termination
     /// signal alike: the hook is told to leave — it releases what it holds — and the
     /// outputs the engine gapped go back where they were. The run loop then flushes the
@@ -2045,6 +2043,10 @@ impl<W: AgentWorld> Agent<W> {
         self.quitting = true;
     }
 
+    /// Boots (the first layout), then handles inputs until the hook connection and
+    /// every input source are gone, or until it quits. A completed `shutdown` takes the
+    /// same way out as the tray's Quit (`quit`): the Quit is flushed to the
+    /// hook and the peers are stopped before it returns.
     pub async fn run(
         &mut self,
         mut signals: crate::hook::HookSignals,

@@ -65,7 +65,6 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST="$ROOT/rust/Cargo.toml"
-LOG="${TMPDIR:-/tmp}/lbm-app.log"
 
 # Colours (skipped when not a TTY).
 if [[ -t 1 ]]; then C='\033[36m'; D='\033[90m'; Y='\033[33m'; G='\033[32m'; R='\033[31m'; N='\033[0m'
@@ -289,6 +288,13 @@ if [[ "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
     exit 1
 fi
 
+# The window's log: a file of this run's own (mktemp, 0600), not a fixed path. On a
+# shared machine a fixed name may be another account's file, which this one cannot
+# truncate; within one account, the next launch would truncate the log of the window
+# it leaves open. Created before anything is stopped, so a failure costs nothing.
+LOG="$(mktemp "${TMPDIR:-/tmp}/lbm-app-log.XXXXXX")" || die "could not create the window's log file"
+note "window log: $LOG"
+
 if [[ "$CONNECT_ONLY" -ne 0 ]]; then
     # The window connects to the given socket and never starts an agent: neither does
     # this launcher, and nothing running is stopped.
@@ -364,7 +370,20 @@ case "$ACKED" in
         wait "$WINDOW_PID" 2>/dev/null
         warn "the open window refused to be replaced — the new window's log ($LOG) ends with:"
         tail -n 3 "$LOG" | sed 's/^/      /'
-        echo -e "${R}Save or discard the edits in the open window, then run again${N}" >&2
+        # The reason is instance::Refused's, as the new window logged it. A draft the
+        # open window could not write refuses it edited or not: saving or discarding
+        # changes nothing there, the drafts directory (or the disk) is what to fix.
+        if grep -qF 'could not keep its draft for the handover' "$LOG"; then
+            DRAFTS_DIR="${XDG_RUNTIME_DIR:-}"
+            [[ -n "$DRAFTS_DIR" && -d "$DRAFTS_DIR" ]] || DRAFTS_DIR="${TMPDIR:-/tmp}"
+            warn "the open window could not write the layout draft it would hand over"
+            note "its drafts directory must be a real directory (not a symlink) owned by you, mode 0700:"
+            ls -ld "$DRAFTS_DIR"/lbm-editor*.drafts 2>/dev/null | sed 's/^/      /' \
+                || note "  (none found under $DRAFTS_DIR)"
+            echo -e "${R}Fix that directory (or free the disk), or save and close the open window, then run again${N}" >&2
+        else
+            echo -e "${R}Save or discard the edits in the open window, then run again${N}" >&2
+        fi
         exit 1 ;;
     *)
         wait "$WINDOW_PID"; STATUS=$?

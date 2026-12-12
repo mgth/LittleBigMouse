@@ -32,6 +32,9 @@ depends=(
   'libxrandr'
 )
 makedepends=('cargo' 'git')
+# check(): lbm-ui's tests render through wgpu. A clean chroot has no GPU driver, so
+# they get Mesa's software Vulkan device (lavapipe), as in CI.
+checkdepends=('vulkan-icd-loader' 'vulkan-swrast')
 optdepends=(
   'kscreen: display layout detection and "apply layout to system" on KDE Plasma'
   'xorg-xrandr: display layout fallback outside Plasma'
@@ -75,6 +78,9 @@ check() {
   # Same as build(): lbm-app's build script reruns when LBM_VERSION changes, and the
   # tests rebuild the lbm-app binary package() installs.
   export LBM_VERSION="$pkgver"
+  # One test at a time, as in CI: test binaries rendering through lavapipe crash at
+  # random when they run in parallel.
+  export RUST_TEST_THREADS=1
   cargo test --frozen --release
 }
 

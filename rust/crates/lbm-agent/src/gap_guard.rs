@@ -91,8 +91,9 @@ pub fn compute_shifts(monitors: &[LinuxMonitor]) -> IndexMap<String, (i32, i32)>
 
 /// The prologue's plan over the enabled outputs and the journal as it stands: the
 /// journal to write, and the `kscreen-doctor` arguments; `None` when nothing moves.
-/// Entries already journaled keep their original positions (the engine restarted while
-/// gapped, or an output was plugged mid-run: the live geometry is the gapped one).
+/// Entries already journaled keep their original positions while their output is still
+/// where the gap put it (the engine restarted while gapped, or an output was plugged
+/// mid-run: the live geometry is the gapped one); one the output left is dropped.
 pub fn plan_apply(
     enabled: &[LinuxMonitor],
     journal: &[GapEntry],
@@ -101,8 +102,20 @@ pub fn plan_apply(
     if shifts.is_empty() {
         return None;
     }
+    // An entry is the original of an output still where the gap put it. One the output
+    // left — the user, or a topology Apply after a restore that was not confirmed, moved
+    // it — no longer says where it belongs: kept, the next epilogue would undo the new
+    // position (#867 review). Its live position is the original now, journaled below if
+    // it moves again. An output not enabled now keeps its entry, for when it is back.
     let mut entries: IndexMap<String, GapEntry> = journal
         .iter()
+        .filter(|e| {
+            enabled
+                .iter()
+                .rev()
+                .find(|m| m.connector_name == e.name)
+                .is_none_or(|m| (r(m.logical_x), r(m.logical_y)) == (e.applied_x, e.applied_y))
+        })
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
     let mut args = Vec::new();

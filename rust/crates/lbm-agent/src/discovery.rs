@@ -168,18 +168,13 @@ impl Discovery {
     pub fn kscreen_reader(&self) -> Option<KScreenReader> {
         match *self {
             Discovery::LinuxNow => Some(Box::new(|| {
-                match lbm_display::linux::report_fresh(COMMAND_BUDGET) {
-                    Some((Some(Backend::KScreen), Some(outputs))) => Some(outputs),
-                    _ => None,
-                }
+                kscreen_positions(lbm_display::linux::report_fresh(COMMAND_BUDGET))
             })),
-            // A document with no output at all is no read either: no live Plasma session
-            // has none, and the gaps' journal must not be judged on it.
             Discovery::Linux(Backend::KScreen) => Some(Box::new(|| {
-                Backend::KScreen
-                    .query()
-                    .ok()
-                    .filter(|outputs| !outputs.is_empty())
+                kscreen_positions(Some((
+                    Some(Backend::KScreen),
+                    Backend::KScreen.query().ok(),
+                )))
             })),
             Discovery::Given(outputs) => Some(Box::new(move || Some(outputs.to_vec()))),
             _ => None,
@@ -368,6 +363,17 @@ impl Discovery {
     }
 }
 
+/// The outputs' positions a KScreen reader gives from `report`: `None` unless KScreen
+/// answered with at least one output. A document with no output at all is no read: no
+/// live Plasma session has none, and the gaps' journal must not be judged on it — nor
+/// the epilogue stop retrying, as it does on `None` (#867 review).
+fn kscreen_positions(report: Option<lbm_display::linux::Report>) -> Option<Vec<LinuxMonitor>> {
+    match report {
+        Some((Some(Backend::KScreen), Some(outputs))) if !outputs.is_empty() => Some(outputs),
+        _ => None,
+    }
+}
+
 /// What says which panel an output shows: its key, or, for a panel whose EDID has no
 /// serial, its manufacturer and product code (`~` marks it) — two serial-less models
 /// have no key, and one replaced by the other on an output is a change of the displays
@@ -413,6 +419,47 @@ mod tests {
     use lbm_layout::model::LayoutOptions;
 
     use super::*;
+
+    /// The production reader's choice (`LinuxNow` and `Linux(KScreen)` alike): an empty
+    /// KScreen report is no read, so the gaps' epilogue retries until a real one comes.
+    #[test]
+    fn a_kscreen_reader_gives_no_read_for_an_empty_report() {
+        let one = LinuxMonitor {
+            connector_name: "DP-1".into(),
+            logical_x: 0.0,
+            logical_y: 0.0,
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            scale: 1.0,
+            width_mm: 0.0,
+            height_mm: 0.0,
+            primary: false,
+            enabled: true,
+            orientation: 0,
+            frequency: 0,
+            edid: None,
+        };
+        assert_eq!(
+            kscreen_positions(Some((Some(Backend::KScreen), Some(Vec::new())))),
+            None
+        );
+        assert_eq!(
+            kscreen_positions(Some((Some(Backend::KScreen), Some(vec![one.clone()])))),
+            Some(vec![one.clone()])
+        );
+        assert_eq!(
+            kscreen_positions(Some((Some(Backend::XRandR), Some(vec![one])))),
+            None,
+            "not KScreen's positions"
+        );
+        assert_eq!(
+            kscreen_positions(Some((Some(Backend::KScreen), None))),
+            None
+        );
+        assert_eq!(kscreen_positions(None), None);
+    }
 
     /// This machine's displays are read through the backend that answers at each read,
     /// never one chosen once at start, which a resident agent would keep after it stopped

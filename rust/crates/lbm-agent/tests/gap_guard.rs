@@ -280,6 +280,43 @@ fn applying_journals_the_original_positions_and_keeps_those_already_journaled() 
     assert!(plan_apply(&[m("A", 0.0, 0.0, 1920.0, 1080.0)], &[]).is_none());
 }
 
+/// A journal kept by a restore that was not confirmed, then a new layout: the next
+/// prologue journals where the output is now, not the stale original — or the stop
+/// after it would undo the new layout (#867 review).
+#[test]
+fn a_prologue_after_a_new_layout_journals_the_new_position() {
+    let stale = [entry("B", (1920, 0), (1921, 0))];
+    // B moved 150 px down by a topology Apply; still touching A, so gapped again.
+    let moved = [
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1920.0, 150.0, 1920.0, 1080.0),
+    ];
+    let (journal, args) = plan_apply(&moved, &stale).unwrap();
+    assert_eq!(journal, [entry("B", (1920, 150), (1921, 150))]);
+    assert_eq!(args, ["output.B.position.1921,150"]);
+
+    // An output the gap no longer moves, and that left its gapped position, loses its
+    // entry too; one not there now keeps it.
+    let stale = [
+        entry("B", (1920, 0), (1921, 0)),
+        entry("C", (0, 1080), (0, 1081)),
+        entry("D", (3840, 0), (3841, 0)),
+    ];
+    let now = [
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1920.0, 0.0, 1920.0, 1080.0),
+        m("C", 0.0, 5000.0, 1920.0, 1080.0), // far below A: moved by no cut
+    ];
+    let (journal, _) = plan_apply(&now, &stale).unwrap();
+    assert_eq!(
+        journal,
+        [
+            entry("D", (3840, 0), (3841, 0)),
+            entry("B", (1920, 0), (1921, 0)),
+        ]
+    );
+}
+
 #[test]
 fn restoring_leaves_alone_what_the_user_moved_or_unplugged() {
     let journal = [
@@ -552,6 +589,35 @@ fn a_restore_that_cannot_be_checked_keeps_the_journal() {
     let now = kscreen.query().unwrap();
     assert!(!guard.recover_stale(&now, |args| kscreen.run(args), || kscreen.query()));
     assert_eq!(kscreen.runs.get(), 1);
+    assert!(!file.exists());
+}
+
+/// The whole sequence of the #867 review: a restore ignored, a new layout, another
+/// start and stop. The stop puts the new layout back, not the old one.
+#[test]
+fn a_journal_kept_unconfirmed_does_not_undo_a_new_layout() {
+    let (_dir, file, guard, live) = gapped();
+    let ignored = FakeKScreen {
+        ignores_moves: true,
+        ..FakeKScreen::new(&live)
+    };
+    guard.restore(&live, |args| ignored.run(args), || ignored.query());
+    assert!(file.exists(), "unconfirmed: kept");
+
+    // A topology Apply places B 150 px down; the engine starts and stops again.
+    let kscreen = FakeKScreen::new(&[
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1920.0, 150.0, 1920.0, 1080.0),
+    ]);
+    assert!(guard.apply(&kscreen.query().unwrap(), |args| kscreen.run(args)));
+    assert_eq!(kscreen.position("B"), (1921.0, 150.0));
+    let gapped_now = kscreen.query().unwrap();
+    assert!(guard.restore(&gapped_now, |args| kscreen.run(args), || kscreen.query()));
+    assert_eq!(
+        kscreen.position("B"),
+        (1920.0, 150.0),
+        "the new layout, kept"
+    );
     assert!(!file.exists());
 }
 

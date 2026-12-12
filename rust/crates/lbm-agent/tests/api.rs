@@ -5165,13 +5165,15 @@ async fn a_read_of_unchanged_displays_leaves_a_preview_running() {
     let state = frontend.ask(json!({ "Method": "Snapshot" })).await["Result"].clone();
     let layout_id = state["LayoutId"].as_str().unwrap().to_owned();
     let revision = state["LayoutRevision"].clone();
-    // No backend answered this world: the agent says so, rather than nothing, which is
-    // an older agent's silence (#849 review).
-    assert_eq!(
-        state["OutputsSignature"],
-        lbm_display::linux::UNANSWERED_OUTPUTS,
-        "{state}"
-    );
+    // No backend answered this world: on Linux the agent says so, rather than nothing,
+    // which is an older agent's silence (#849 review). Elsewhere there is no Linux
+    // backend to have not answered, and nothing is said.
+    let said = if cfg!(target_os = "linux") {
+        json!(lbm_display::linux::UNANSWERED_OUTPUTS)
+    } else {
+        Value::Null
+    };
+    assert_eq!(state["OutputsSignature"], said, "{state}");
 
     let edited = frontend_layout(dir.path());
     let document = serde_json::to_value(lbm_store::LayoutDocument::of(&edited)).unwrap();

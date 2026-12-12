@@ -173,7 +173,14 @@ impl Discovery {
                     _ => None,
                 }
             })),
-            Discovery::Linux(Backend::KScreen) => Some(Box::new(|| Backend::KScreen.query().ok())),
+            // A document with no output at all is no read either: no live Plasma session
+            // has none, and the gaps' journal must not be judged on it.
+            Discovery::Linux(Backend::KScreen) => Some(Box::new(|| {
+                Backend::KScreen
+                    .query()
+                    .ok()
+                    .filter(|outputs| !outputs.is_empty())
+            })),
             Discovery::Given(outputs) => Some(Box::new(move || Some(outputs.to_vec()))),
             _ => None,
         }

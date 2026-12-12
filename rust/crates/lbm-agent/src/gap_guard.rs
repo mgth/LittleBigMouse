@@ -251,11 +251,24 @@ impl GapGuard {
         plan_restore(&load(&self.journal), monitors)
     }
 
-    /// C# `Restore`: put the journaled outputs back. Returns whether the topology
-    /// changed; the journal goes once nothing is left to restore.
-    pub fn restore(&self, monitors: &[LinuxMonitor], run: impl FnOnce(&[String]) -> bool) -> bool {
+    /// C# `Restore`: put the journaled outputs back. Returns whether `kscreen-doctor`
+    /// ran and accepted the move (the topology may have changed).
+    ///
+    /// The journal is the only record of the gaps, so it goes only on evidence: a read
+    /// of the outputs showing nothing left to restore, before any move, or after it —
+    /// `reread`, called once the move ran. A read with no output at all (what
+    /// `Backend::query` answers when `kscreen-doctor` printed nothing: the session going
+    /// away at logout), a move that fails, a move that exits 0 but is not seen to have
+    /// taken effect, and a read after it that fails all keep it, for the next stop or
+    /// the next start. Unlike C#, which trusted the exit code and an empty read alike.
+    pub fn restore(
+        &self,
+        monitors: &[LinuxMonitor],
+        run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
+    ) -> bool {
         let _held = self.lock();
-        self.restore_held(monitors, run)
+        self.restore_held(monitors, run, reread)
     }
 
     /// [`Self::restore`], unless a prologue ran since the one numbered `since`
@@ -266,17 +279,28 @@ impl GapGuard {
         since: u64,
         monitors: &[LinuxMonitor],
         run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
     ) -> bool {
         let held = self.lock();
         if *held != since {
             return false;
         }
-        self.restore_held(monitors, run)
+        self.restore_held(monitors, run, reread)
     }
 
-    fn restore_held(&self, monitors: &[LinuxMonitor], run: impl FnOnce(&[String]) -> bool) -> bool {
+    fn restore_held(
+        &self,
+        monitors: &[LinuxMonitor],
+        run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
+    ) -> bool {
         let journal = load(&self.journal);
         if journal.is_empty() {
+            return false;
+        }
+        if monitors.is_empty() {
+            // Not "every journaled output unplugged": no live Plasma session has none.
+            eprintln!("[lbm-agent] gap guard: no output reported; the journal is kept");
             return false;
         }
         let moves = plan_restore(&journal, monitors);
@@ -288,7 +312,19 @@ impl GapGuard {
             // Kept: a later restore, or the next start, retries.
             return false;
         }
-        let _ = std::fs::remove_file(&self.journal);
+        match reread() {
+            Some(after) if !after.is_empty() && is_restored(&journal, &moves, &after) => {
+                let _ = std::fs::remove_file(&self.journal);
+            }
+            Some(after) if !after.is_empty() => eprintln!(
+                "[lbm-agent] gap guard: kscreen-doctor accepted the restore but the outputs \
+                 did not move back; the journal is kept"
+            ),
+            _ => eprintln!(
+                "[lbm-agent] gap guard: the outputs could not be read after the restore; \
+                 the journal is kept"
+            ),
+        }
         true
     }
 
@@ -298,9 +334,33 @@ impl GapGuard {
         &self,
         monitors: &[LinuxMonitor],
         run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
     ) -> bool {
-        self.journal.exists() && self.restore(monitors, run)
+        self.journal.exists() && self.restore(monitors, run, reread)
     }
+}
+
+/// Whether a read taken after running `moves` shows the restore done: every output
+/// moved is back at its original position, and nothing journaled is left to restore.
+/// Stricter than [`plan_restore`] alone, which would take an output the compositor put
+/// somewhere else for one the user moved.
+fn is_restored(journal: &[GapEntry], moves: &[String], after: &[LinuxMonitor]) -> bool {
+    let back = journal
+        .iter()
+        .filter(|entry| {
+            let prefix = format!("output.{}.position.", entry.name);
+            moves.iter().any(|arg| arg.starts_with(&prefix))
+        })
+        .all(|entry| {
+            after
+                .iter()
+                .rev()
+                .find(|m| m.connector_name == entry.name)
+                .is_some_and(|m| {
+                    (r(m.logical_x), r(m.logical_y)) == (entry.original_x, entry.original_y)
+                })
+        });
+    back && plan_restore(journal, after).is_empty()
 }
 
 fn load(path: &Path) -> Vec<GapEntry> {

@@ -350,7 +350,8 @@ fn asking_what_a_restore_would_do_leaves_the_journal_where_it_is() {
     );
 
     // And the real thing does consume it, which is what makes the difference matter.
-    assert!(guard.restore(&live, |_| true));
+    let kscreen = FakeKScreen::new(&live);
+    assert!(guard.restore(&live, |args| kscreen.run(args), || kscreen.query()));
     assert!(!file.exists(), "a restore that ran keeps no journal");
 }
 
@@ -380,14 +381,190 @@ fn an_epilogue_overtaken_by_a_prologue_leaves_the_journal_to_it() {
         "already gapped: nothing to move"
     );
     let mut ran = false;
-    assert!(!guard.restore_since(stopped, &gapped, |_| {
-        ran = true;
-        true
-    }));
+    assert!(!guard.restore_since(
+        stopped,
+        &gapped,
+        |_| {
+            ran = true;
+            true
+        },
+        || None
+    ));
     assert!(!ran, "the running engine's gaps were taken away");
     assert!(file.exists(), "the journal is the new run's");
 
     // That run's own epilogue puts them back.
-    assert!(guard.restore_since(guard.prologues(), &gapped, |_| true));
+    let kscreen = FakeKScreen::new(&gapped);
+    assert!(guard.restore_since(
+        guard.prologues(),
+        &gapped,
+        |args| kscreen.run(args),
+        || kscreen.query()
+    ));
+    assert!(!file.exists());
+}
+
+//==========================================================================//
+// The journal goes only once the restore is seen to have worked           //
+//==========================================================================//
+
+/// `kscreen-doctor` as the guard meets it: the outputs it reports, whether a read
+/// answers, and whether a position change it accepts (exit 0) really moves anything.
+struct FakeKScreen {
+    outputs: std::cell::RefCell<Vec<LinuxMonitor>>,
+    /// A read gives nothing (the session going away).
+    unreadable: std::cell::Cell<bool>,
+    /// A position change exits 0 but the compositor ignores it.
+    ignores_moves: bool,
+    runs: std::cell::Cell<usize>,
+}
+
+impl FakeKScreen {
+    fn new(outputs: &[LinuxMonitor]) -> Self {
+        FakeKScreen {
+            outputs: std::cell::RefCell::new(outputs.to_vec()),
+            unreadable: std::cell::Cell::new(false),
+            ignores_moves: false,
+            runs: std::cell::Cell::new(0),
+        }
+    }
+
+    fn query(&self) -> Option<Vec<LinuxMonitor>> {
+        match self.unreadable.get() {
+            true => None,
+            false => Some(self.outputs.borrow().clone()),
+        }
+    }
+
+    /// `output.<name>.position.<x>,<y>`, as `plan_restore` writes them. Exits 0.
+    fn run(&self, args: &[String]) -> bool {
+        self.runs.set(self.runs.get() + 1);
+        if self.ignores_moves {
+            return true;
+        }
+        for arg in args {
+            let rest = arg.strip_prefix("output.").unwrap();
+            let (name, position) = rest.split_once(".position.").unwrap();
+            let (x, y) = position.split_once(',').unwrap();
+            let mut outputs = self.outputs.borrow_mut();
+            let output = outputs
+                .iter_mut()
+                .find(|m| m.connector_name == name)
+                .unwrap();
+            output.logical_x = x.parse().unwrap();
+            output.logical_y = y.parse().unwrap();
+        }
+        true
+    }
+
+    fn position(&self, name: &str) -> (f64, f64) {
+        let outputs = self.outputs.borrow();
+        let m = outputs.iter().find(|m| m.connector_name == name).unwrap();
+        (m.logical_x, m.logical_y)
+    }
+}
+
+/// A journal of one output, B, gapped from 1920 to 1921, the guard over it, and the
+/// outputs as they are: B still gapped.
+fn gapped() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    lbm_agent::gap_guard::GapGuard,
+    [LinuxMonitor; 2],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kscreen-restore.json");
+    let journal = [entry("B", (1920, 0), (1921, 0))];
+    std::fs::write(&file, serde_json::to_string(&journal).unwrap()).unwrap();
+    let guard = lbm_agent::gap_guard::GapGuard::new(file.clone(), true);
+    let live = [
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1921.0, 0.0, 1920.0, 1080.0),
+    ];
+    (dir, file, guard, live)
+}
+
+#[test]
+fn a_restore_seen_to_work_consumes_the_journal() {
+    let (_dir, file, guard, live) = gapped();
+    let kscreen = FakeKScreen::new(&live);
+
+    assert!(guard.restore(&live, |args| kscreen.run(args), || kscreen.query()));
+    assert_eq!(kscreen.position("B"), (1920.0, 0.0));
+    assert!(
+        !file.exists(),
+        "the outputs are back: nothing left to journal"
+    );
+}
+
+/// The logout case: `kscreen-doctor` printed a document with no output. That is not
+/// "every journaled output was unplugged".
+#[test]
+fn a_read_that_reports_no_output_keeps_the_journal() {
+    let (_dir, file, guard, live) = gapped();
+    let kscreen = FakeKScreen::new(&live);
+
+    assert!(!guard.restore(&[], |args| kscreen.run(args), || kscreen.query()));
+    assert_eq!(kscreen.runs.get(), 0, "nothing known, nothing moved");
+    assert!(file.exists(), "the journal went with B still gapped");
+
+    // The next start finds it and puts B back.
+    assert!(guard.recover_stale(&live, |args| kscreen.run(args), || kscreen.query()));
+    assert_eq!(kscreen.position("B"), (1920.0, 0.0));
+    assert!(!file.exists());
+}
+
+/// `kscreen-doctor` exits 0, says nothing of a failure, and the compositor moves
+/// nothing.
+#[test]
+fn a_restore_that_exits_cleanly_without_effect_keeps_the_journal() {
+    let (_dir, file, guard, live) = gapped();
+    let kscreen = FakeKScreen {
+        ignores_moves: true,
+        ..FakeKScreen::new(&live)
+    };
+
+    guard.restore(&live, |args| kscreen.run(args), || kscreen.query());
+    assert_eq!(kscreen.runs.get(), 1);
+    assert_eq!(kscreen.position("B"), (1921.0, 0.0), "still gapped");
+    assert!(file.exists(), "the journal went with B still gapped");
+}
+
+/// The move went out, but the session ended before it could be checked.
+#[test]
+fn a_restore_that_cannot_be_checked_keeps_the_journal() {
+    let (_dir, file, guard, live) = gapped();
+    let kscreen = FakeKScreen::new(&live);
+
+    let ran = guard.restore(
+        &live,
+        |args| kscreen.run(args),
+        || {
+            kscreen.unreadable.set(true);
+            kscreen.query()
+        },
+    );
+    assert!(ran, "the move ran: the topology may have changed");
+    assert!(file.exists(), "unconfirmed: the next start checks again");
+
+    // And that check, finding B back, has nothing to do but drop the journal.
+    kscreen.unreadable.set(false);
+    let now = kscreen.query().unwrap();
+    assert!(!guard.recover_stale(&now, |args| kscreen.run(args), || kscreen.query()));
+    assert_eq!(kscreen.runs.get(), 1);
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_journal_with_nothing_left_to_restore_goes() {
+    let (_dir, file, guard, _) = gapped();
+    let back = [
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1920.0, 0.0, 1920.0, 1080.0),
+    ];
+    let kscreen = FakeKScreen::new(&back);
+
+    assert!(!guard.restore(&back, |args| kscreen.run(args), || kscreen.query()));
+    assert_eq!(kscreen.runs.get(), 0);
     assert!(!file.exists());
 }

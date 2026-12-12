@@ -369,6 +369,7 @@ fn size_and_info_properties_stay_readable_beside_or_below_the_map() {
         locked: true,
         per_monitor_borders: true,
         model: "SAM1234".into(),
+        kept_apart: false,
     };
     let rows = vec![
         ("Discovery".into(), "kscreen".into()),

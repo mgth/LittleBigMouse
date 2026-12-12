@@ -12,6 +12,7 @@ pub mod endpoint;
 pub mod framing;
 pub mod input;
 pub mod instance;
+pub mod options;
 pub mod peer;
 pub mod probe;
 pub mod protocol;

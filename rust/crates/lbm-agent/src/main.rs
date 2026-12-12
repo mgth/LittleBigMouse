@@ -306,6 +306,18 @@ fn run(options: Options) -> ExitCode {
         let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(target_os = "linux")]
         tokio::spawn(lbm_agent::watch::watch_displays(inputs.clone()));
+        // A report of the outputs that differs from the one before, whoever read it
+        // first (KScreen answering again, a tool slower than the reads, the window's
+        // read): the layout may be made of the older one, and the displays are read
+        // again, as after any change (#849 review). Before the first read: the boot's
+        // report, the outputs not yet known, is followed by the first real one.
+        #[cfg(target_os = "linux")]
+        {
+            let changed = inputs.clone();
+            lbm_display::linux::on_report_changed(move |_| {
+                let _ = changed.send(lbm_agent::reconcile::Input::DisplayChanged);
+            });
+        }
         #[cfg(windows)]
         let _ = lbm_agent::winwatch::spawn(inputs.clone());
         #[cfg(target_os = "linux")]

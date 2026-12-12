@@ -68,6 +68,32 @@ fn reference_shifts(monitors: &[LinuxMonitor]) -> BTreeMap<String, (i32, i32)> {
         .collect()
 }
 
+/// The number of the last prologue is read without waiting for the one running: the
+/// event loop asks it while a worker holds the gaps for a whole `kscreen-doctor`
+/// (#849 review).
+#[test]
+fn the_prologue_count_is_read_while_a_prologue_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = lbm_agent::gap_guard::GapGuard::new(dir.path().join("journal.json"), true);
+    let reader = guard.clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    guard.apply(
+        &[
+            m("A", 0.0, 0.0, 1920.0, 1080.0),
+            m("B", 1920.0, 0.0, 1920.0, 1080.0),
+        ],
+        |_| {
+            // From another thread, as the event loop would, with the lock held here.
+            let reader = reader.clone();
+            let seen_tx = seen_tx.clone();
+            std::thread::spawn(move || seen_tx.send(reader.prologues()).unwrap());
+            let seen = seen_rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert_eq!(seen, Ok(1), "read at once, and already counted");
+            true
+        },
+    );
+}
+
 fn shifts(monitors: &[LinuxMonitor]) -> BTreeMap<String, (i32, i32)> {
     let shifts: BTreeMap<_, _> = compute_shifts(monitors).into_iter().collect();
     assert_eq!(shifts, reference_shifts(monitors), "matches the reference");
@@ -326,4 +352,42 @@ fn asking_what_a_restore_would_do_leaves_the_journal_where_it_is() {
     // And the real thing does consume it, which is what makes the difference matter.
     assert!(guard.restore(&live, |_| true));
     assert!(!file.exists(), "a restore that ran keeps no journal");
+}
+
+/// An epilogue that waited for the outputs' positions while the engine started again
+/// leaves the journal to the new run: putting the outputs back then would take its
+/// gaps away under it (#849 review: the epilogue now reads positions off the event
+/// loop, and can be overtaken). One not overtaken restores as before.
+#[test]
+fn an_epilogue_overtaken_by_a_prologue_leaves_the_journal_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kscreen-restore.json");
+    let guard = lbm_agent::gap_guard::GapGuard::new(file.clone(), true);
+    let touching = [
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1920.0, 0.0, 1920.0, 1080.0),
+    ];
+    let gapped = [
+        m("A", 0.0, 0.0, 1920.0, 1080.0),
+        m("B", 1921.0, 0.0, 1920.0, 1080.0),
+    ];
+    assert!(guard.apply(&touching, |_| true), "the gap opened");
+    let stopped = guard.prologues();
+
+    // The engine starts again before the epilogue read the positions.
+    assert!(
+        !guard.apply(&gapped, |_| true),
+        "already gapped: nothing to move"
+    );
+    let mut ran = false;
+    assert!(!guard.restore_since(stopped, &gapped, |_| {
+        ran = true;
+        true
+    }));
+    assert!(!ran, "the running engine's gaps were taken away");
+    assert!(file.exists(), "the journal is the new run's");
+
+    // That run's own epilogue puts them back.
+    assert!(guard.restore_since(guard.prologues(), &gapped, |_| true));
+    assert!(!file.exists());
 }

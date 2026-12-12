@@ -74,6 +74,15 @@ pub trait World {
     /// Builds a fresh layout from the displays and the store (C# `UpdateLayout`).
     fn rebuild_layout(&mut self);
 
+    /// [`Self::display_signature`] of the displays the layout was made of, which a
+    /// change of the displays is compared with: not a second read after the rebuild,
+    /// which may see a report newer than the one the layout adopted, and take the
+    /// change for one already built (#849 review). `None` from a world that does not
+    /// know: the signature read before the rebuild stands for it.
+    fn built_signature(&mut self) -> Option<String> {
+        None
+    }
+
     /// The current layout; `None` before the first build.
     fn layout(&self) -> Option<LayoutState>;
 
@@ -241,6 +250,10 @@ pub struct Reconciler {
     resume_after: Vec<u64>,
     last_built_signature: String,
     rebuild_count: u64,
+    /// The user stopped or started before there was a layout to record it in — the
+    /// displays not read yet: recorded in the first one made, so that its profile does
+    /// not undo what the user asked (#849 review). The last one asked.
+    unrecorded: Option<bool>,
     watchdog_generation: u64,
     watchdog: Watchdog,
     /// A frontend's edit is what the hook runs.
@@ -260,6 +273,7 @@ impl Reconciler {
             resume_after: Vec::new(),
             last_built_signature: String::new(),
             rebuild_count: 0,
+            unrecorded: None,
             watchdog_generation: 0,
             watchdog: Watchdog::default(),
             previewing: false,
@@ -489,7 +503,8 @@ impl Reconciler {
                 // The edit was of the desktop that just went away.
                 self.stop_previewing(world);
                 self.rebuild(world, out);
-                self.last_built_signature = settled;
+                // What the layout was made of, which may be newer than what settled.
+                self.last_built_signature = world.built_signature().unwrap_or(settled);
                 self.reconcile_fresh_layout(world, out);
             }
         }
@@ -522,6 +537,12 @@ impl Reconciler {
     fn rebuild(&mut self, world: &mut impl World, out: &mut Vec<Effect>) {
         world.rebuild_layout();
         self.rebuild_count += 1;
+        if world.layout().is_some_and(|l| !l.is_virtual) {
+            if let Some(enabled) = self.unrecorded.take() {
+                world.set_enabled(enabled);
+                out.push(Effect::SaveEnabled);
+            }
+        }
         out.push(Effect::Wallpaper);
     }
 
@@ -534,7 +555,10 @@ impl Reconciler {
         }
         self.stop_previewing(world);
         self.rebuild(world, out);
-        self.last_built_signature = world.display_signature();
+        self.last_built_signature = match world.built_signature() {
+            Some(built) => built,
+            None => world.display_signature(),
+        };
         self.reconcile_fresh_layout(world, out);
     }
 
@@ -587,7 +611,10 @@ impl Reconciler {
     fn user_start(&mut self, keep_layout: bool, world: &mut impl World, out: &mut Vec<Effect>) {
         // What is started is the current layout (an editor's edit is applied to it first).
         self.stop_previewing(world);
-        let Some(layout) = world.layout() else { return };
+        let Some(layout) = world.layout() else {
+            self.unrecorded = Some(true);
+            return;
+        };
         if layout.is_virtual {
             out.push(Effect::Start);
             return;
@@ -610,6 +637,8 @@ impl Reconciler {
         if world.layout().is_some() {
             world.set_enabled(false);
             out.push(Effect::SaveEnabled);
+        } else {
+            self.unrecorded = Some(false);
         }
         out.push(Effect::Stop);
     }

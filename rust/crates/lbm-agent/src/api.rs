@@ -78,6 +78,10 @@
 //! <- {"Id": 16, "Result": null}       // the answers come as `Discovered` in the state:
 //!                                     // [{"MachineId": "…", "Name": "tower",
 //!                                     //   "Address": "192.168.1.30:24817", "Paired": false}]
+//! -> {"Id": 17, "Method": "SetInputsSeparate", "LayoutId": "…",  // capability SeparateInputs
+//!     "Monitor": "SAME035_H1AK500000", "Separate": true}
+//! <- {"Id": 17, "Result": true}       // changed: the layout is rebuilt, one monitor per
+//!                                     // input; the state lists it in `SeparablePanels`
 //! ```
 //!
 //! The rulers on a remote are the frontend's that wrote them last: only its empty
@@ -119,6 +123,13 @@ pub const PROTOCOL: u32 = 3;
 /// - `PeerDiscovery`: `Discovered` and `DiscoveryError` in the `Peers` state — the
 ///   machines of the local network that said who they are — and the `PeerDiscover`
 ///   request.
+/// - `SeparateInputs`: the `SetInputsSeparate` request and `SeparablePanels` in the
+///   state: a panel two machines show through two inputs side by side
+///   (picture-by-picture) kept as a monitor per input.
+/// - `ReadDisplays`: the request of that name — the displays read again, as a display
+///   event would, the layout made again only if they differ from those it was made of.
+///   Unlike `Refresh`, which rebuilds whatever they are (ending a preview and stopping
+///   an engine a disabled profile does not run).
 pub const CAPABILITIES: &[&str] = &[
     "IntrinsicSize",
     "MultiPc",
@@ -126,6 +137,8 @@ pub const CAPABILITIES: &[&str] = &[
     "PeerOverlay",
     "PeerOverlayInput",
     "PeerDiscovery",
+    "SeparateInputs",
+    "ReadDisplays",
 ];
 
 //==================//
@@ -140,6 +153,11 @@ pub enum Request {
     Hello {
         #[serde(rename = "Client", default)]
         client: String,
+        /// What the frontend does that an older one of the same [`PROTOCOL`] does not,
+        /// as [`CAPABILITIES`] says of the agent: `SeparateInputs`, the window builds a
+        /// layout with other machines by this agent's rules. Absent from an older one.
+        #[serde(rename = "Capabilities", default)]
+        capabilities: Vec<String>,
     },
     /// The agent's state now.
     Snapshot,
@@ -283,6 +301,9 @@ pub enum Request {
     Stop,
     /// Rebuild the layout the automatic detection missed (#443).
     Refresh,
+    /// Read the displays again, as a display event: the layout is made again only if
+    /// they differ from those it was made of (capability `ReadDisplays`).
+    ReadDisplays,
     /// Leave: the hook, then the agent.
     Quit,
     /// Probe the agent's current/previewed zones (an XML `Probed` event).
@@ -396,6 +417,18 @@ pub enum Request {
         #[serde(rename = "Source")]
         source: String,
     },
+    /// Keeps the inputs of the panel `Monitor` shows apart, each machine's a monitor of
+    /// its own, or lets them merge again (`MultiPc`, picture-by-picture). Remembered for
+    /// the panel; the layout is rebuilt, under another id. Refused for another layout than
+    /// the current one, as an edit is. Answers whether it changed anything.
+    SetInputsSeparate {
+        #[serde(rename = "LayoutId")]
+        layout_id: String,
+        #[serde(rename = "Monitor")]
+        monitor: String,
+        #[serde(rename = "Separate")]
+        separate: bool,
+    },
     /// What the screens of a remote of this machine show (`PeerWallpapers`): the pictures
     /// it last sent, asked for when its `WallpaperRevision` in the `Peers` state changes.
     PeerWallpapers {
@@ -415,6 +448,16 @@ pub enum Request {
         #[serde(rename = "Interactive", default)]
         interactive: bool,
     },
+}
+
+/// A monitor of the current layout whose inputs can be kept apart: a panel two machines
+/// show, or one whose inputs are kept apart already (`Snapshot::separable_panels`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SeparablePanel {
+    pub monitor: String,
+    /// Each machine's input is a monitor of its own.
+    pub separate: bool,
 }
 
 /// A request with the id its answer carries back.
@@ -447,6 +490,12 @@ pub struct Snapshot {
     /// desktop from a revision counter restarting on different display geometry.
     #[serde(default)]
     pub display_signature: String,
+    /// The outputs the layout was made of, as this machine's display report says them
+    /// (`lbm_display::linux::backend_signature`): what a window's own read is checked
+    /// against before it takes it for the agent's (#849 review: a window kept XRandR's
+    /// report once KScreen was back, the agent KScreen's). Additive; Linux only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_signature: Option<String>,
     /// Whether the user wants the engine on this layout.
     pub enabled: Option<bool>,
     /// Nothing edited since the layout was last saved.
@@ -467,6 +516,28 @@ pub struct Snapshot {
     /// a window opened later must still see it. Additive; absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_switch_failures: Vec<crate::input_switch::Failure>,
+    /// The monitors of the current layout whose inputs can be kept apart
+    /// (`SetInputsSeparate`), and whether they are. Additive; absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub separable_panels: Vec<SeparablePanel>,
+    /// The panel memory the agent builds its layout with (`panels.json` of its own
+    /// configuration, docs/multi-pc.md, "Panel memory"), as the store writes it. The
+    /// window builds the same layout to edit it, and must read the same memory: the
+    /// agent's configuration may not be the window's (`--config-dir`). `None` until the
+    /// agent read it, and from an agent that does not send it. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panels: Option<indexmap::IndexMap<String, lbm_store::PanelDto>>,
+    /// The directory the agent reads and writes the profiles in (`--config-dir`, else
+    /// the platform's): the window reads the profile, the models and the panel memory
+    /// it edits from there, or it would show the values of another configuration and
+    /// send them back. `None` from an agent whose store keeps no files. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+    /// The excluded-processes file the agent reads and writes (`--data-dir` moves it):
+    /// the window reads the list it edits from there, or an edit would send another
+    /// list over the agent's. Absolute, as [`Self::config_dir`] is. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_file: Option<String>,
     /// The other machine that receives the mouse and the keyboard now, by the name it
     /// goes by here (multi-PC mode, this machine its master); `None` when this machine
     /// does. Follows the pointer across the border. Additive.

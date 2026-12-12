@@ -79,6 +79,11 @@ enum VcpEvent {
     },
 }
 
+/// Why a window older than this agent is refused while the multi-PC mode is on.
+pub const OLDER_WINDOW: &str = "This LittleBigMouse window is older than the agent running \
+     and builds the layout with the other machines differently: close it and open \
+     LittleBigMouse again.";
+
 /// The agent: the reconciler, the world it acts on, the hook it drives.
 pub struct Agent<W> {
     reconciler: Reconciler,
@@ -137,6 +142,29 @@ pub struct Agent<W> {
     wallpaper_changes: crate::wallpaper_watch::Changes,
     wallpaper_changes_rx: Option<UnboundedReceiver<()>>,
     wallpaper_watch: Option<crate::wallpaper_watch::Watching>,
+    /// Topology changes back from their fresh read of the outputs, off the event loop
+    /// ([`AgentWorld::fresh_probe`]), to be handled with it.
+    freshened: UnboundedSender<(Call, Option<lbm_display::linux::Report>, Reserved)>,
+    freshened_rx: Option<UnboundedReceiver<(Call, Option<lbm_display::linux::Report>, Reserved)>>,
+    /// Held by whatever changes the displays — a monitor action, a topology change, the
+    /// gaps opened or closed, the engine's start — from its checks to its last write:
+    /// one at a time, so that two cannot pass the same checks and both act (#849
+    /// review: two Detach left no output on).
+    display_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// A Start once the displays are free and its prologue done, with its generation
+    /// ([`Self::start_generation`]) and the display change kept off until it is sent.
+    started: UnboundedSender<Started>,
+    started_rx: Option<UnboundedReceiver<Started>>,
+    /// Counts the Starts and Stops: a Start that comes back from waiting after a later
+    /// Start or Stop is not sent, and its prologue moves nothing.
+    start_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Says a display change made by a job, and counts them: a Start that waited
+    /// through one is not sent on the layout of before (#849 review).
+    moved: DisplaysMoved,
+    /// Topology changes checked off the event loop, back to be saved and adopted
+    /// ([`crate::world::Applied::SaveThen`]), or put back.
+    commits: UnboundedSender<Committing>,
+    commits_rx: Option<UnboundedReceiver<Committing>>,
     /// The property panel's monitor control, when this agent offers it
     /// (`with_monitor_control`); the lock is also the one DDC/CI bus of this machine, so
     /// the input switching holds it too, with or without a panel to serve.
@@ -216,6 +244,17 @@ pub struct Agent<W> {
     multi_pc_on: bool,
     /// The machines linked in the last `Peers` state: a new one is a moment to look.
     linked: Vec<String>,
+    /// The windows that greeted the agent without [`api::CAPABILITIES`]'
+    /// `SeparateInputs`: older than its rules for the layout with other machines. Let in
+    /// while the multi-PC mode is off, and refused from the moment it is on, the mode
+    /// turned on after they greeted included (#849 review).
+    older_windows: Vec<api::Client>,
+    /// Older windows subscribed while the layout followed rules they do not know: their
+    /// subscription held, and given back, with the state then, once it no longer does.
+    older_held: Vec<api::Client>,
+    /// The multi-PC state last heard ([`Self::peers_changed`]): what an older window
+    /// given back its subscription is told, whatever gave it back (#849 review).
+    peers_seen: Option<crate::peers::PeersState>,
 }
 
 impl<W: AgentWorld> Agent<W> {
@@ -229,6 +268,10 @@ impl<W: AgentWorld> Agent<W> {
     ) -> Self {
         let (vcp_events, vcp_events_rx) = tokio::sync::mpsc::unbounded_channel();
         let (wallpaper_changes, wallpaper_changes_rx) = crate::wallpaper_watch::channel();
+        let (freshened, freshened_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (commits, commits_rx) = tokio::sync::mpsc::unbounded_channel();
+        let hook_inputs = inputs.clone();
         Agent {
             reconciler: Reconciler::new(timings),
             world,
@@ -259,6 +302,18 @@ impl<W: AgentWorld> Agent<W> {
             wallpaper_changes,
             wallpaper_changes_rx: Some(wallpaper_changes_rx),
             wallpaper_watch: None,
+            freshened,
+            freshened_rx: Some(freshened_rx),
+            display_lock: Default::default(),
+            started,
+            started_rx: Some(started_rx),
+            start_generation: Default::default(),
+            moved: DisplaysMoved {
+                inputs: hook_inputs,
+                count: Default::default(),
+            },
+            commits,
+            commits_rx: Some(commits_rx),
             vcp: Default::default(),
             remote: None,
             peers: None,
@@ -290,6 +345,9 @@ impl<W: AgentWorld> Agent<W> {
             sharing_exits: None,
             multi_pc_on: false,
             linked: Vec::new(),
+            older_windows: Vec::new(),
+            older_held: Vec::new(),
+            peers_seen: None,
         }
     }
 
@@ -416,6 +474,7 @@ impl<W: AgentWorld> Agent<W> {
             layout_id: self.world.layout_id(),
             layout_revision: self.reconciler.rebuild_count(),
             display_signature: self.reconciler.last_built_signature().to_owned(),
+            outputs_signature: self.world.outputs_signature(),
             enabled: layout.map(|l| l.enabled),
             saved: layout.map(|l| l.saved),
             load_at_startup: self.world.app_options().map(|(startup, _)| startup),
@@ -428,6 +487,19 @@ impl<W: AgentWorld> Agent<W> {
                 self.world.rescue_shortcut().as_deref(),
             ),
             input_switch_failures: self.input_failures.current(),
+            separable_panels: self.world.separable_panels(),
+            panels: self
+                .world
+                .known_panels()
+                .map(|memory| lbm_store::panel_memory::to_dtos(&memory, Default::default())),
+            config_dir: self
+                .world
+                .config_dir()
+                .map(|dir| dir.to_string_lossy().into_owned()),
+            excluded_file: self
+                .world
+                .excluded_file()
+                .map(|file| file.to_string_lossy().into_owned()),
             driven_machine: self.driven_machine.clone(),
             injection_blocked: self.injection_blocked.clone(),
             driven_by: self.driven_by.clone(),
@@ -453,16 +525,124 @@ impl<W: AgentWorld> Agent<W> {
         self.input_failures
             .retain(|monitor| world.has_monitor(monitor));
         let snapshot = self.snapshot();
-        if self.published.as_ref() == Some(&snapshot) {
+        // Held before the state goes out, given back after: once each.
+        self.hold_older_windows();
+        if self.published.as_ref() != Some(&snapshot) {
+            let event = api::state_event(&snapshot);
+            self.subscribers.retain(|s| s.send(event.clone()));
+        }
+        self.restore_older_windows(&snapshot);
+        self.published = Some(snapshot);
+    }
+
+    /// Whether the layout follows rules a window older than this agent does not know:
+    /// the multi-PC mode on, or a panel kept apart even with no other machine there (its
+    /// half is `~apart`, `Layout::compute_id`) — such a window builds another layout,
+    /// whose id never matches (#849 review).
+    fn older_windows_refused(&self) -> bool {
+        self.multi_pc_on
+            || self
+                .world
+                .layout_id()
+                .is_some_and(|id| id.contains("~apart"))
+    }
+
+    /// Holds the older windows' subscriptions while [`Self::older_windows_refused`], and
+    /// gives them back once it no longer is, with `state` at once: what changed while
+    /// they were held would otherwise reach them at the next change only (#849 review).
+    fn serve_older_windows(&mut self, state: &Snapshot) {
+        self.hold_older_windows();
+        self.restore_older_windows(state);
+    }
+
+    /// The holding half of [`Self::serve_older_windows`].
+    fn hold_older_windows(&mut self) {
+        if self.older_windows.is_empty() {
             return;
         }
-        let event = api::state_event(&snapshot);
-        self.subscribers.retain(|s| s.send(event.clone()));
-        self.published = Some(snapshot);
+        if self.older_windows_refused() {
+            let older = &self.older_windows;
+            let (held, served): (Vec<api::Client>, Vec<api::Client>) =
+                std::mem::take(&mut self.subscribers)
+                    .into_iter()
+                    .partition(|s| older.iter().any(|w| w.is(s)));
+            if !held.is_empty() {
+                eprintln!("[lbm-agent] an older window connected is no longer served");
+            }
+            self.subscribers = served;
+            self.older_held.extend(held);
+        }
+    }
+
+    /// The giving back half of [`Self::serve_older_windows`]: the state, and the
+    /// multi-PC state as it is now — whichever change gave them back, a rebuild that
+    /// removed a half kept apart as much as the mode turned off, or they show the mode
+    /// as they last heard it (#849 review: `Enabled=false` never reached a window given
+    /// back by the rebuild that followed).
+    fn restore_older_windows(&mut self, state: &Snapshot) {
+        if !self.older_held.is_empty() && !self.older_windows_refused() {
+            let event = api::state_event(state);
+            let peers = self.peers_seen.as_ref().map(api::peers_event);
+            let held = std::mem::take(&mut self.older_held);
+            self.subscribers.extend(held.into_iter().filter(|s| {
+                s.send(event.clone()) && peers.as_ref().is_none_or(|p| s.send(p.clone()))
+            }));
+        }
     }
 
     /// One frontend request, or one frontend leaving.
     fn call(&mut self, call: Call) {
+        self.serve(call, None);
+    }
+
+    /// A topology change back with the outputs as a fresh read gave them, the displays
+    /// still reserved for it.
+    fn freshened(
+        &mut self,
+        call: Call,
+        report: Option<lbm_display::linux::Report>,
+        reserved: Reserved,
+    ) {
+        self.world.fresh_report(report);
+        self.serve(call, Some(reserved));
+    }
+
+    /// The displays for one change, if no other is under way ([`Self::display_lock`]).
+    fn reserve_display(&self) -> Option<Reserved> {
+        self.display_lock.clone().try_lock_owned().ok()
+    }
+
+    /// `call`, `fresh` once a topology change has the outputs as they are now. One that
+    /// has not is sent off to read them first, off the event loop, and comes back
+    /// ([`Self::freshened`]): deciding it on the last report there is could place
+    /// outputs gone since (#849 review).
+    ///
+    /// The displays are reserved for it before anything is checked, and stay so through
+    /// the read, the checks and the writes ([`Self::display_lock`]); a change asked
+    /// meanwhile is refused, every other request still served.
+    fn serve(&mut self, call: Call, mut reserved: Option<Reserved>) {
+        if reserved.is_none() {
+            if let Call::Asked {
+                id,
+                request: Request::ApplyTopology { .. },
+                client,
+            } = &call
+            {
+                let Some(reservation) = self.reserve_display() else {
+                    client.send(api::answer(*id, Err(DISPLAYS_BUSY.to_owned())));
+                    return;
+                };
+                if let Some(probe) = self.world.fresh_probe() {
+                    let back = self.freshened.clone();
+                    tokio::spawn(async move {
+                        let report = tokio::task::spawn_blocking(probe).await.ok().flatten();
+                        let _ = back.send((call, report, reservation));
+                    });
+                    return;
+                }
+                reserved = Some(reservation);
+            }
+        }
         let (id, request, client) = match call {
             Call::Asked {
                 id,
@@ -474,13 +654,37 @@ impl<W: AgentWorld> Agent<W> {
         // Held until the answer has gone out: a frontend that asks and then listens
         // must not have the report arrive before the acknowledgement it is waiting on.
         let mut report = None;
+        let older = self.older_windows.iter().any(|w| w.is(&client));
         let result = match request {
-            Request::Hello { .. } => Ok(serde_json::json!({
-                "Agent": "lbm-agent",
-                "Version": env!("CARGO_PKG_VERSION"),
-                "Protocol": api::PROTOCOL,
-                "Capabilities": api::CAPABILITIES,
-            })),
+            Request::Hello {
+                client: name,
+                capabilities,
+            } => {
+                let older_now =
+                    name == "lbm-app" && !capabilities.iter().any(|c| c == "SeparateInputs");
+                if older_now && !older {
+                    self.older_windows.push(client.clone());
+                } else if !older_now {
+                    self.older_windows.retain(|w| !w.is(&client));
+                }
+                if older_now && self.older_windows_refused() {
+                    // A window predating this agent's rules for the layout with other
+                    // machines builds another one, whose id never matches: it would wait
+                    // for it for ever. Told why instead (#849 review).
+                    Err(OLDER_WINDOW.to_owned())
+                } else {
+                    Ok(serde_json::json!({
+                        "Agent": "lbm-agent",
+                        "Version": env!("CARGO_PKG_VERSION"),
+                        "Protocol": api::PROTOCOL,
+                        "Capabilities": api::CAPABILITIES,
+                    }))
+                }
+            }
+            // Whatever an older window asks while the mode is on, the mode turned on
+            // after it greeted the agent included: it would act on a layout it cannot
+            // make (#849 review).
+            _ if older && self.older_windows_refused() => Err(OLDER_WINDOW.to_owned()),
             Request::Snapshot => serde_json::to_value(self.snapshot()).map_err(|e| e.to_string()),
             Request::WallpaperSettings {
                 layout_id,
@@ -643,10 +847,20 @@ impl<W: AgentWorld> Agent<W> {
                     }
                 }
             }
-            Request::DisplayOutputs => self
-                .world
-                .display_outputs()
-                .and_then(|outputs| serde_json::to_value(outputs).map_err(|e| e.to_string())),
+            // Asked of the tools off the event loop (#849 review: a stalled xrandr held
+            // the agent for its deadline).
+            Request::DisplayOutputs => match self.world.display_outputs() {
+                Err(error) => Err(error),
+                Ok(job) => {
+                    tokio::spawn(async move {
+                        let result = run_job(job).await.and_then(|outputs| {
+                            serde_json::to_value(outputs).map_err(|e| e.to_string())
+                        });
+                        client.send(api::answer(id, result));
+                    });
+                    return;
+                }
+            },
             Request::ChangeOutput {
                 layout_id,
                 layout_revision,
@@ -655,7 +869,10 @@ impl<W: AgentWorld> Agent<W> {
                 change,
             } => {
                 let state = self.snapshot();
-                if state.layout_id.as_deref() != Some(&layout_id)
+                let reservation = self.reserve_display();
+                if reservation.is_none() {
+                    Err(DISPLAYS_BUSY.into())
+                } else if state.layout_id.as_deref() != Some(&layout_id)
                     || state.layout_revision != layout_revision
                 {
                     Err("the displays changed; reload the layout before changing an output".into())
@@ -671,12 +888,25 @@ impl<W: AgentWorld> Agent<W> {
                 } else if self.world.layout().is_none_or(|l| l.is_virtual) {
                     Err("a foreign layout cannot change system outputs".into())
                 } else {
-                    let result = self.world.change_output(&connector, change, &signature);
-                    // Even a failed tool may have partially changed the desktop.
-                    let _ = self.inputs.send(Input::DisplayChanged);
-                    result.and_then(|outputs| {
-                        serde_json::to_value(outputs).map_err(|e| e.to_string())
-                    })
+                    match self.world.change_output(&connector, change, &signature) {
+                        Err(error) => Err(error),
+                        Ok(job) => {
+                            let moved = self.moved.clone();
+                            tokio::spawn(async move {
+                                let _reserved = reservation;
+                                let result = run_job(job).await;
+                                // Even a failed tool may have partially changed the desktop.
+                                moved.say();
+                                client.send(api::answer(
+                                    id,
+                                    result.and_then(|outputs| {
+                                        serde_json::to_value(outputs).map_err(|e| e.to_string())
+                                    }),
+                                ));
+                            });
+                            return;
+                        }
+                    }
                 }
             }
             Request::Subscribe => {
@@ -726,7 +956,14 @@ impl<W: AgentWorld> Agent<W> {
                 use lbm_display::linux::topology::How;
                 let how = if dry_run { How::DryRun } else { How::ForReal };
                 let state = self.snapshot();
-                if self.world.topology_requires_stopped_engine()
+                let reservation = reserved.take();
+                if reservation.is_none() {
+                    Err(DISPLAYS_BUSY.into())
+                } else if layout_revision.is_some_and(|r| r != state.layout_revision) {
+                    // Asked of a layout made again since: its outputs may have moved
+                    // (#849 review).
+                    Err("the displays changed; reload the layout before applying".into())
+                } else if self.world.topology_requires_stopped_engine()
                     && (state.layout_id.as_deref() != Some(&layout_id)
                         || layout_revision != Some(state.layout_revision))
                 {
@@ -742,27 +979,58 @@ impl<W: AgentWorld> Agent<W> {
                 {
                     Err("stop the engine and end the preview before applying Windows display positions".into())
                 } else {
-                    let result = self
-                        .world
-                        .apply_topology(&layout_id, &document, adjust_scale, how)
-                        .map(|commands| {
-                            for line in &commands {
-                                eprintln!(
-                                    "[lbm-agent] {} {line}",
-                                    if dry_run { "would run:" } else { "ran:" }
-                                );
-                            }
-                            // Self-describing: the answer says which it was, so a frontend
-                            // does not have to remember what it asked for to label it.
-                            serde_json::json!({ "Commands": commands, "DryRun": dry_run })
-                        });
+                    // Decided (and saved) here; carried out off the event loop.
+                    let decided =
+                        self.world
+                            .apply_topology(&layout_id, &document, adjust_scale, how);
                     // A driver may partially apply before reporting failure. Dry runs must
-                    // never rebuild: that would discard an edit for a change not performed.
-                    if !dry_run {
-                        let _ = self.inputs.send(Input::DisplayChanged);
-                    }
-                    result
+                    // never rebuild: that would discard an edit for a change not performed —
+                    // unless the outputs the edit names are no longer the ones reported,
+                    // when the layout itself is out of date (#849 review).
+                    let stale = self.world.take_stale_displays();
+                    let changed = (!dry_run || stale).then(|| self.moved.clone());
+                    let revision = state.layout_revision;
+                    let job = match decided {
+                        Ok(job) => job,
+                        Err(error) => Box::new(move || Err(error)) as crate::world::Job<_>,
+                    };
+                    let commits = self.commits.clone();
+                    tokio::spawn(async move {
+                        let reserved = reservation;
+                        match run_job(job).await {
+                            Ok(crate::world::Applied::SaveThen {
+                                layout_id,
+                                document,
+                                apply,
+                            }) => {
+                                // Saved and adopted on the loop, then carried out.
+                                let _ = commits.send(Committing::Commit(Commit {
+                                    layout_id,
+                                    document,
+                                    revision,
+                                    apply,
+                                    reserved,
+                                    id,
+                                    client,
+                                    changed,
+                                }));
+                            }
+                            done => {
+                                let result = done.map(|applied| match applied {
+                                    crate::world::Applied::Done(commands) => commands,
+                                    crate::world::Applied::SaveThen { .. } => Vec::new(),
+                                });
+                                topology_answered(id, &client, result, dry_run, changed);
+                            }
+                        }
+                    });
+                    return;
                 }
+            }
+            // The preview starts the hook: not between a display change's checks and its
+            // writes (#849 review).
+            Request::Preview { .. } if self.display_lock.try_lock().is_err() => {
+                Err(DISPLAYS_BUSY.to_owned())
             }
             Request::Preview {
                 layout_id,
@@ -814,6 +1082,13 @@ impl<W: AgentWorld> Agent<W> {
             }
             Request::Refresh => {
                 self.handle(Input::Refresh);
+                Ok(serde_json::Value::Null)
+            }
+            // A display event of the frontend's: a fresh report is asked for, and the
+            // signatures decide (#849 review: a Refresh here rebuilt an unchanged
+            // desktop, ending the preview, every few seconds).
+            Request::ReadDisplays => {
+                self.handle(Input::DisplayChanged);
                 Ok(serde_json::Value::Null)
             }
             Request::Quit => {
@@ -902,6 +1177,21 @@ impl<W: AgentWorld> Agent<W> {
                 bands,
                 interactive,
             } => self.peer_overlay(&client, machine_id, bands, interactive),
+            Request::SetInputsSeparate {
+                layout_id,
+                monitor,
+                separate,
+            } => self
+                .world
+                .set_inputs_separate(&layout_id, &monitor, separate)
+                .map(|changed| {
+                    if changed {
+                        // Which monitors the merge makes has changed: a display change,
+                        // which the settle loop turns into a rebuild.
+                        self.handle(Input::DisplayChanged);
+                    }
+                    serde_json::Value::Bool(changed)
+                }),
             Request::SetActiveSource {
                 layout_id,
                 monitor,
@@ -1008,6 +1298,11 @@ impl<W: AgentWorld> Agent<W> {
     /// so that an agent with the mode off pays nothing for it.
     fn tell_peers_the_displays(&mut self) {
         if !self.peers.as_ref().is_some_and(|p| p.enabled()) {
+            return;
+        }
+        // Nothing published before the first report: none would say "no screen" to a
+        // master (#849 review).
+        if !self.world.displays_read() {
             return;
         }
         let mut displays = self.world.peer_displays();
@@ -1270,8 +1565,6 @@ impl<W: AgentWorld> Agent<W> {
     /// The same path as a local change, so that a link flapping is absorbed as a
     /// compositor's burst of notifications is.
     fn peers_changed(&mut self, state: crate::peers::PeersState) {
-        let event = api::peers_event(&state);
-        self.subscribers.retain(|s| s.send(event.clone()));
         let has_master = state.enabled
             && state.peers.iter().any(|p| {
                 p.state == PeerState::Paired
@@ -1285,6 +1578,16 @@ impl<W: AgentWorld> Agent<W> {
             (state.enabled, &linked),
         );
         self.multi_pc_on = state.enabled;
+        self.peers_seen = Some(state.clone());
+        // Their layout is no longer the agent's, or is again: no state they would build
+        // another one from while it is not, and their requests refused with why
+        // ([`OLDER_WINDOW`]).
+        let now = self.snapshot();
+        self.serve_older_windows(&now);
+        // To every subscriber, those just given back included, which were told it with
+        // their state ([`Self::restore_older_windows`]): twice is harmless.
+        let event = api::peers_event(&state);
+        self.subscribers.retain(|s| s.send(event.clone()));
         self.linked = linked;
         if let Some(why) = moment {
             self.look_for_input_sharing(why);
@@ -1463,6 +1766,8 @@ impl<W: AgentWorld> Agent<W> {
     /// tray reconnecting, must not end somebody else's preview.
     fn left(&mut self, client: &api::Client) {
         self.subscribers.retain(|s| !s.is(client));
+        self.older_windows.retain(|w| !w.is(client));
+        self.older_held.retain(|w| !w.is(client));
         let machines: Vec<String> = self
             .overlay_owners
             .iter()
@@ -1739,9 +2044,17 @@ impl<W: AgentWorld> Agent<W> {
     ) {
         // A previous run died with the outputs gapped: put them back before anything is
         // built on top (C#: LinuxDisplayController's constructor).
-        if self.world.recover_stale() {
-            eprintln!("[lbm-agent] restored the outputs a previous run left gapped");
-            let _ = self.inputs.send(Input::DisplayChanged);
+        // Off the event loop, on the positions as they are then (#849 review).
+        if let Some(job) = self.world.recover_stale() {
+            let moved = self.moved.clone();
+            let lock = self.display_lock.clone();
+            tokio::spawn(async move {
+                let _reserved = lock.lock_owned().await;
+                if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
+                    eprintln!("[lbm-agent] restored the outputs a previous run left gapped");
+                    moved.say();
+                }
+            });
         }
         self.handle(Input::Boot);
         tokio::pin!(shutdown);
@@ -1752,6 +2065,9 @@ impl<W: AgentWorld> Agent<W> {
         let mut wallpaper_changes = self.wallpaper_changes_rx.take();
         let mut sharing_ended = self.sharing_exits.as_mut().and_then(|e| e.take_events());
         let mut service_offers = self.service_offers.take();
+        let mut freshened = self.freshened_rx.take();
+        let mut started = self.started_rx.take();
+        let mut commits = self.commits_rx.take();
         // The events of one wallpaper change, read once. No event, no deadline.
         let mut wallpaper_burst = crate::wallpaper_watch::Burst::default();
         loop {
@@ -1778,6 +2094,42 @@ impl<W: AgentWorld> Agent<W> {
                         Some(call) => self.call(call),
                         // The endpoint is gone: serve no more, but keep running.
                         None => calls = None,
+                    }
+                    continue;
+                },
+                back = async {
+                    match &mut freshened {
+                        Some(back) => back.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match back {
+                        Some((call, report, reserved)) => self.freshened(call, report, reserved),
+                        None => freshened = None,
+                    }
+                    continue;
+                },
+                back = async {
+                    match &mut started {
+                        Some(back) => back.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match back {
+                        Some(started) => self.started(started),
+                        None => started = None,
+                    }
+                    continue;
+                },
+                back = async {
+                    match &mut commits {
+                        Some(back) => back.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match back {
+                        Some(commit) => self.commit(commit),
+                        None => commits = None,
                     }
                     continue;
                 },
@@ -2104,45 +2456,159 @@ impl<W: AgentWorld> Agent<W> {
         Some(id)
     }
 
+    /// The current layout's zones to the hook: loaded, and run unless foreign (simulated:
+    /// loaded, never run). The zones of now, never those of the moment the Start was
+    /// decided.
+    fn load_and_run(&mut self) {
+        let Some((zones, foreign)) = self.world.zones() else {
+            return;
+        };
+        let Some(id) = self.loading(&zones) else {
+            return;
+        };
+        let load = Command::Load {
+            zones: zones.clone(),
+            desktop: self.world.desktop(),
+            id: Some(id),
+        };
+        if let Command::Load { desktop, .. } = &load {
+            self.desktop_told = *desktop;
+        }
+        let frame = if foreign {
+            protocol::frame(&[load])
+        } else {
+            protocol::frame(&[load, Command::Run])
+        };
+        eprintln!(
+            "[lbm-agent] -> {} ({} zones)",
+            if foreign { "Load" } else { "Load+Run" },
+            zones.matches("<Zone ").count()
+        );
+        self.hook.send(frame);
+        self.on_the_wire = Some(zones);
+    }
+
+    /// A Start back from waiting for the displays: sent unless a Start or a Stop came
+    /// since, the display went off, or a display change was made meanwhile — then the
+    /// zones are of a desktop that is going away, and the rebuild that change brings
+    /// starts the engine again (#849 review). The displays are kept for it until then.
+    fn started(&mut self, started: Started) {
+        let Started {
+            generation,
+            moves,
+            reserved,
+        } = started;
+        use std::sync::atomic::Ordering::SeqCst;
+        if generation == self.start_generation.load(SeqCst)
+            && moves == self.moved.count.load(SeqCst)
+            && !self.reconciler.suspended()
+        {
+            self.load_and_run();
+        }
+        drop(reserved);
+    }
+
+    /// A topology change checked off the event loop: saved and adopted here, then
+    /// carried out off it.
+    ///
+    /// Refused when the layout was made again since it was asked for; made again on the
+    /// layout as it is, so what was saved meanwhile stays; put back when the placements
+    /// are refused in the end (#849 review).
+    fn commit(&mut self, committing: Committing) {
+        let commit = match committing {
+            Committing::Commit(commit) => commit,
+            Committing::RollBack(previous) => return self.world.roll_back_topology(previous),
+        };
+        let Commit {
+            layout_id,
+            document,
+            revision,
+            apply,
+            reserved,
+            id,
+            client,
+            changed,
+        } = commit;
+        if revision != self.reconciler.rebuild_count() {
+            client.send(api::answer(
+                id,
+                Err("the displays changed; reload the layout before applying".into()),
+            ));
+            return;
+        }
+        let previous = match self.world.commit_topology(&layout_id, &document) {
+            Ok(previous) => previous,
+            Err(error) => {
+                client.send(api::answer(id, Err(error)));
+                return;
+            }
+        };
+        let back = self.commits.clone();
+        tokio::spawn(async move {
+            let _reserved = reserved;
+            let result = run_job(apply).await;
+            if result.is_err() {
+                let _ = back.send(Committing::RollBack(previous));
+            }
+            topology_answered(id, &client, result, false, changed);
+        });
+    }
+
     fn apply(&mut self, effect: Effect) {
         match effect {
             Effect::Start => {
                 self.look_for_input_sharing("the engine starts");
-                // The zones of now: never those of the moment the Start was decided.
-                if let Some((zones, foreign)) = self.world.zones() {
-                    // The topology prologue — never for a foreign layout, which must not
-                    // move local outputs. When it moved them, these zones describe a
-                    // desktop that is going away: drop the send, the display change
-                    // rebuilds and starts again in the new geometry (C#: StartAsync).
-                    if !foreign && self.world.prepare_for_engine() {
-                        eprintln!("[lbm-agent] outputs moved for the engine: waiting for them");
-                        let _ = self.inputs.send(Input::DisplayChanged);
-                        return;
+                use std::sync::atomic::Ordering::SeqCst;
+                let generation = self.start_generation.fetch_add(1, SeqCst) + 1;
+                let moves = self.moved.count.load(SeqCst);
+                let Some((_, foreign)) = self.world.zones() else {
+                    return;
+                };
+                // The topology prologue — never for a foreign layout, which must not move
+                // local outputs — off the event loop, and after any display change under
+                // way: a Start must not slip in between a monitor action's checks and its
+                // write (#849 review).
+                let prologue = if foreign {
+                    None
+                } else {
+                    let current = self.start_generation.clone();
+                    self.world
+                        .engine_prologue(Box::new(move || current.load(SeqCst) == generation))
+                };
+                match (prologue, self.reserve_display()) {
+                    (None, Some(_free)) => self.load_and_run(),
+                    (prologue, reserved) => {
+                        let lock = self.display_lock.clone();
+                        let started = self.started.clone();
+                        let said = self.moved.clone();
+                        tokio::spawn(async move {
+                            let reserved = match reserved {
+                                Some(reserved) => reserved,
+                                None => lock.lock_owned().await,
+                            };
+                            let moved = match prologue {
+                                Some(job) => {
+                                    tokio::task::spawn_blocking(job).await.unwrap_or(false)
+                                }
+                                None => false,
+                            };
+                            // When it moved outputs, the zones describe a desktop that
+                            // is going away: the display change rebuilds and starts
+                            // again in the new geometry (C#: StartAsync).
+                            if moved {
+                                eprintln!(
+                                    "[lbm-agent] outputs moved for the engine: waiting for them"
+                                );
+                                said.say();
+                            } else {
+                                let _ = started.send(Started {
+                                    generation,
+                                    moves,
+                                    reserved,
+                                });
+                            }
+                        });
                     }
-                    let Some(id) = self.loading(&zones) else {
-                        return;
-                    };
-                    let load = Command::Load {
-                        zones: zones.clone(),
-                        desktop: self.world.desktop(),
-                        id: Some(id),
-                    };
-                    if let Command::Load { desktop, .. } = &load {
-                        self.desktop_told = *desktop;
-                    }
-                    // A foreign layout is simulated: loaded, never run.
-                    let frame = if foreign {
-                        protocol::frame(&[load])
-                    } else {
-                        protocol::frame(&[load, Command::Run])
-                    };
-                    eprintln!(
-                        "[lbm-agent] -> {} ({} zones)",
-                        if foreign { "Load" } else { "Load+Run" },
-                        zones.matches("<Zone ").count()
-                    );
-                    self.hook.send(frame);
-                    self.on_the_wire = Some(zones);
                 }
             }
             Effect::Preview => {
@@ -2176,6 +2642,9 @@ impl<W: AgentWorld> Agent<W> {
             }
             Effect::Stop => {
                 eprintln!("[lbm-agent] -> Stop");
+                // A Start still waiting is not sent after it.
+                self.start_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.hook.send(protocol::frame(&[Command::Stop]));
                 // Nobody to deliver it to: end the hook this agent launched instead (C#:
                 // a lost IPC Stop falls back to stopping the process).
@@ -2187,8 +2656,16 @@ impl<W: AgentWorld> Agent<W> {
                     }
                 }
                 // The epilogue: the outputs go back where they were (C#: StopAsync).
-                if self.world.restore_after_engine() {
-                    let _ = self.inputs.send(Input::DisplayChanged);
+                // Off the event loop, on the positions as they are then (#849 review).
+                if let Some(job) = self.world.restore_after_engine() {
+                    let moved = self.moved.clone();
+                    let lock = self.display_lock.clone();
+                    tokio::spawn(async move {
+                        let _reserved = lock.lock_owned().await;
+                        if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
+                            moved.say();
+                        }
+                    });
                 }
             }
             Effect::SaveEnabled => {
@@ -2249,6 +2726,89 @@ fn unavailable_now(said: Option<&str>, current: Option<&str>) -> Option<String> 
     current
         .is_none_or(|current| current == said)
         .then(|| said.to_owned())
+}
+
+/// The displays reserved for one change ([`Agent::display_lock`]).
+type Reserved = tokio::sync::OwnedMutexGuard<()>;
+
+/// Why a display change is refused while another is under way.
+use lbm_ipc::displays::DISPLAYS_BUSY;
+
+/// A topology change checked off the event loop, to be saved and adopted on it before
+/// `apply` carries it out ([`crate::world::Applied::SaveThen`]).
+struct Commit {
+    layout_id: String,
+    document: Box<lbm_store::LayoutDocument>,
+    /// The layout revision it was asked of.
+    revision: u64,
+    apply: crate::world::Job<Vec<String>>,
+    reserved: Option<Reserved>,
+    id: u64,
+    client: api::Client,
+    changed: Option<DisplaysMoved>,
+}
+
+/// Back to the event loop from a topology change's jobs.
+enum Committing {
+    /// Checked: to be saved and adopted, then carried out.
+    Commit(Commit),
+    /// Refused in the end: the layout as it was before the commit.
+    RollBack(Box<lbm_layout::model::Layout>),
+}
+
+/// A Start back from waiting for the displays ([`Agent::started`]).
+struct Started {
+    generation: u64,
+    /// Display changes said when it was decided ([`DisplaysMoved::count`]).
+    moves: u64,
+    reserved: Reserved,
+}
+
+/// Says a display change a job made, and counts it.
+#[derive(Clone)]
+struct DisplaysMoved {
+    inputs: UnboundedSender<Input>,
+    count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl DisplaysMoved {
+    fn say(&self) {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.inputs.send(Input::DisplayChanged);
+    }
+}
+
+/// A topology change's answer: the commands, run or not, logged and sent; and the
+/// display change it may have made, said to the loop.
+fn topology_answered(
+    id: u64,
+    client: &api::Client,
+    result: Result<Vec<String>, String>,
+    dry_run: bool,
+    changed: Option<DisplaysMoved>,
+) {
+    let result = result.map(|commands| {
+        for line in &commands {
+            eprintln!(
+                "[lbm-agent] {} {line}",
+                if dry_run { "would run:" } else { "ran:" }
+            );
+        }
+        // Self-describing: the answer says which it was, so a frontend does not have to
+        // remember what it asked for to label it.
+        serde_json::json!({ "Commands": commands, "DryRun": dry_run })
+    });
+    if let Some(moved) = changed {
+        moved.say();
+    }
+    client.send(api::answer(id, result));
+}
+
+/// A [`crate::world::Job`] run off the event loop.
+async fn run_job<T: Send + 'static>(job: crate::world::Job<T>) -> Result<T, String> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

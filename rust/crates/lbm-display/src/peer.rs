@@ -124,6 +124,28 @@ pub fn merge_peer(
     merge_peer_as(layout, machine_id, machine_name, displays, IdForm::HERE);
 }
 
+/// Several machines' screens merged into `layout`, in the order given, their twins
+/// weighed together ([`remote::merge_remotes`]): what the agent and the window merge
+/// the machines in play with, so that which is merged first decides nothing (#849
+/// review). Each is `(machine_id, machine_name, displays)`.
+pub fn merge_peers(layout: &mut Layout, machines: &[(&str, &str, &[PeerDisplay])]) {
+    let remotes: Vec<Vec<RemoteMonitor>> = machines
+        .iter()
+        .map(|(_, _, displays)| {
+            displays
+                .iter()
+                .map(|display| remote_monitor_as(display, IdForm::HERE))
+                .collect()
+        })
+        .collect();
+    let batches: Vec<(&str, &str, &[RemoteMonitor])> = machines
+        .iter()
+        .zip(&remotes)
+        .map(|(&(id, name, _), remotes)| (id, name, &remotes[..]))
+        .collect();
+    remote::merge_remotes(layout, &batches);
+}
+
 /// [`merge_peer`] on a machine whose monitor ids have the form `form`.
 pub fn merge_peer_as(
     layout: &mut Layout,

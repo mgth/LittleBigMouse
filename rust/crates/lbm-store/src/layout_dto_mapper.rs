@@ -133,20 +133,31 @@ pub fn apply_layout(
     let layout_options = stored.and_then(|l| l.options.as_ref());
     layout.edit_options(|o| apply_layout_options(o, layout_options));
 
-    let monitors: Vec<(String, String)> = layout
+    let monitors: Vec<(String, String, Vec<String>)> = layout
         .monitors()
         .iter()
-        .map(|m| (m.id.clone(), m.model.clone()))
+        .map(|m| (m.id.clone(), m.model.clone(), layout.whole_panel_models(m)))
         .collect();
-    for (_, model) in &monitors {
+    for (_, model, _) in &monitors {
         // The first load captures what the platform detected, before any store is
         // applied over it; a reload keeps it (see `MonitorModel::detected_size`).
         layout.capture_detected_size(model);
         // What a previous load found undecided is re-derived from this one's store.
         layout.set_unresolved_stored_size(model, None);
+        // Not what is still unchecked: that is decided again by the model applied
+        // below, and a document that brings no model (an edit of the placement only)
+        // leaves the size as unchecked as it was (#849 review).
     }
-    for (id, model) in &monitors {
-        if let Some(dto) = models.get(model) {
+    for (id, model, whole) in &monitors {
+        // A half of a panel kept apart that has no model of its own stored yet (it was
+        // just split) starts from the whole panel's calibration, not from the detection,
+        // found by this input's product code or the one remembered for the panel
+        // (`Layout::whole_panel_models`): its own edits are stored under its own code
+        // from then on (#849 review).
+        let dto = models
+            .get(model)
+            .or_else(|| whole.iter().find_map(|code| models.get(code)));
+        if let Some(dto) = dto {
             apply_model(layout, model, dto);
         }
         if let Some(dto) = stored.and_then(|l| l.monitors.get(id)) {
@@ -162,11 +173,15 @@ pub fn apply_layout(
 /// C# `Apply(PhysicalMonitorModel, ModelDto)`: a model's stored size, borders and name.
 pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     let marked = dto.intrinsic_size == Some(true);
-    // A stored size that is the EDID timing this detection rejects is an earlier
-    // version's detection saved with the model, not a size the user set: it gives way
-    // to the current detection, as no stored size would (`MonitorModel::obsolete_size`).
-    // Any other stored size is applied, a calibrated one first among them.
+    // A stored size that is the EDID timing this detection rejects, saved by a version
+    // that did not check for it, is that version's detection saved with the model, not a
+    // size the user set: it gives way to the current detection, as no stored size would
+    // (`MonitorModel::obsolete_size`). Any other stored size is applied, a calibrated
+    // one first among them, and so is any size a version that checks saved: the user
+    // may set that very size (#849 review).
+    let checked = dto.edid_timing_checked == Some(true);
     let obsolete = match (dto.width, dto.height) {
+        _ if checked => false,
         (Some(w), Some(h)) => layout
             .model(pnp_code)
             .is_some_and(|m| m.is_obsolete_size(w, h)),
@@ -177,6 +192,11 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
     } else {
         (dto.width, dto.height)
     };
+    // Unchecked it stays, whatever this detection rejects: a detection checks it
+    // against its own rejected timing only, and another input of the panel may reject
+    // that very size (#849 review). Saved again unchanged, it must still give way
+    // through such an input; only an edit makes it the user's.
+    let unchecked = !checked && stored_width.is_some() && stored_height.is_some();
     // Against what the platform detected, not the current size: a reload of the same
     // model, an agent applying a document over the profile it loaded, or a model shared
     // by several monitors applied once per monitor, would otherwise compare the stored
@@ -240,6 +260,17 @@ pub fn apply_model(layout: &mut Layout, pnp_code: &str, dto: &ModelDto) {
             *name = Some(pnp_name.clone());
         }
     });
+    // The size as the store gave it, its orientation migration applied: what a save
+    // that changed nothing writes back.
+    let applied = layout
+        .model(pnp_code)
+        .map(|m| (m.physical_size.width(), m.physical_size.height()));
+    // A model that brings no size — a name, borders — says nothing of it: the size
+    // stays as unchecked as it was, or a document renaming the model would certify a
+    // timing another input rejects (#849 review).
+    if dto.width.is_some() || dto.height.is_some() {
+        layout.set_unchecked_stored_size(pnp_code, applied.filter(|_| unchecked));
+    }
 }
 
 /// C# `Apply(PhysicalMonitor, MonitorDto)`: a monitor's stored placement, sources,
@@ -634,8 +665,24 @@ pub fn to_model_dto(model: &MonitorModel) -> ModelDto {
         // migration is still undecided and that the user has not changed: it stays
         // unmarked, so the next detection that can decide still migrates it.
         intrinsic_size: (!is_unresolved(model)).then_some(true),
+        // This size is not an unchecked EDID timing's: the user set it, or a detection
+        // gave it, or one that rejects a timing let it through. Said of every model, not
+        // only of one whose detection rejects a timing now: a panel's model is loaded
+        // through each of its inputs (docs/multi-pc.md, "Panel memory"), and another
+        // input may reject the very size saved through this one (#849 review). Except an
+        // old size no detection has checked yet, saved again unchanged: it stays
+        // unmarked, so an input that rejects it still takes it for that timing.
+        edid_timing_checked: (!is_unchecked(model)).then_some(true),
         ..Default::default()
     }
+}
+
+/// The size is still the stored one no detection has checked against an EDID timing
+/// ([`MonitorModel::unchecked_stored_size`]).
+fn is_unchecked(model: &MonitorModel) -> bool {
+    model
+        .unchecked_stored_size
+        .is_some_and(|(w, h)| w == model.physical_size.width() && h == model.physical_size.height())
 }
 
 /// C# `IsUnresolved`: the size is still the stored one its migration could not decide.

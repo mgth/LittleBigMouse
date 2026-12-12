@@ -121,13 +121,24 @@ pub struct Size {
     pub physical: DisplaySize,
     pub locked: bool,
     pub per_monitor_borders: bool,
+    /// The panel's own model code, as the hardware reports it.
     pub model: String,
+    /// The monitor is one input of a panel whose inputs are kept apart: its size and
+    /// bezels are this input's own, not the model's.
+    pub kept_apart: bool,
 }
 
 pub fn size(ui: &mut egui::Ui, monitor: &str, value: &Size) -> Vec<Edit> {
     let mut edits = Vec::new();
     ui.label("Dimensions in mm, in the screen's current orientation.");
-    ui.label(format!("Panel size is shared by model {}.", value.model));
+    ui.label(if value.kept_apart {
+        format!(
+            "This input of the {} panel has a size of its own: its inputs are kept apart.",
+            value.model
+        )
+    } else {
+        format!("Panel size is shared by model {}.", value.model)
+    });
     let mut locked = value.locked;
     let lock = ui
         .horizontal(|ui| {
@@ -159,6 +170,8 @@ pub fn size(ui: &mut egui::Ui, monitor: &str, value: &Size) -> Vec<Edit> {
         });
     ui.label(if value.per_monitor_borders {
         "Bezels belong to this monitor."
+    } else if value.kept_apart {
+        "Bezels belong to this input of the panel."
     } else {
         "Bezels are shared by monitors of this model."
     });

@@ -37,6 +37,9 @@ struct FakeWorld {
     preview: bool,
     /// The fingerprint of the zones this agent would send, if it has a layout.
     wanted: Option<String>,
+    /// What each rebuild adopts, when the world says ([`World::built_signature`]).
+    adopts: Option<Box<dyn FnMut() -> String>>,
+    adopted: Option<String>,
 }
 
 impl World for FakeWorld {
@@ -47,6 +50,11 @@ impl World for FakeWorld {
 
     fn rebuild_layout(&mut self) {
         self.rebuilds += 1;
+        self.adopted = self.adopts.as_mut().map(|adopts| adopts());
+    }
+
+    fn built_signature(&mut self) -> Option<String> {
+        self.adopted.clone()
     }
 
     fn layout(&self) -> Option<LayoutState> {
@@ -94,6 +102,8 @@ impl Harness {
                 layout,
                 preview: false,
                 wanted: None,
+                adopts: None,
+                adopted: None,
             },
             now: Duration::ZERO,
             timers: Vec::new(),
@@ -361,6 +371,44 @@ fn refresh_does_nothing_while_the_display_is_off() {
     h.send(Input::Refresh);
 
     assert_eq!(h.world.rebuilds, 0);
+}
+
+/// The layout made of one report, the signature read after it of a newer one: the
+/// guard keeps what the layout was made of, and the change the newer report is gets
+/// its rebuild (#849 review: during a Refresh the signature read took the new
+/// connector, the layout kept the old one, and the settle that followed skipped it).
+#[test]
+fn the_guard_keeps_what_the_layout_was_made_of_not_a_newer_read() {
+    for refresh in [false, true] {
+        let mut h = Harness::enabled();
+        h.set_signature("old");
+        h.world.adopts = Some(Box::new(|| "old".to_owned()));
+        h.send(Input::DisplayChanged);
+        h.settle();
+        assert_eq!(h.world.rebuilds, 1);
+
+        // The next rebuild adopts the old report; a newer one is what is read after.
+        h.set_signature("new");
+        if refresh {
+            h.send(Input::Refresh);
+        } else {
+            h.send(Input::DisplayChanged);
+            h.settle();
+        }
+        assert_eq!(h.world.rebuilds, 2);
+        assert_eq!(
+            h.reconciler.last_built_signature(),
+            "old",
+            "refresh: {refresh}"
+        );
+
+        // The newer report's own notice: rebuilt, not taken for done.
+        h.world.adopts = Some(Box::new(|| "new".to_owned()));
+        h.send(Input::DisplayChanged);
+        h.settle();
+        assert_eq!(h.world.rebuilds, 3, "refresh: {refresh}");
+        assert_eq!(h.reconciler.last_built_signature(), "new");
+    }
 }
 
 /// C#: `AFlappingConfigurationDoesNotHangTheSettleLoop` — it builds what it last saw.
@@ -769,6 +817,8 @@ fn focused_processes_are_reported() {
         layout: None,
         preview: false,
         wanted: None,
+        adopts: None,
+        adopted: None,
     };
     let effects = r.handle(
         Input::Hook(HookEvent::FocusChanged("/usr/bin/game".into())),
@@ -1030,4 +1080,43 @@ fn no_preview_while_the_display_is_off_or_of_a_foreign_layout() {
     foreign.preview();
     assert!(foreign.commands.is_empty());
     assert!(!foreign.reconciler.previewing());
+}
+
+/// Stopped before the displays were read — no layout yet to record it in: the first
+/// layout made records it, and its profile, enabled as it was saved, does not start
+/// again what the user stopped (#849 review: the Stop went to the fallback output's
+/// profile, and the real one started the hook).
+#[test]
+fn a_start_before_the_first_layout_is_recorded_in_it() {
+    let mut h = Harness::new(fast(), None);
+    h.send(Input::UserStart { keep_layout: false });
+    assert!(h.enabled_writes.is_empty(), "no profile to write it to yet");
+
+    // The first report makes the layout of a profile saved disabled: the user's Start
+    // stands.
+    h.world.layout = Some(layout(false));
+    h.set_signature("first-report");
+    h.send(Input::DisplayChanged);
+    h.settle();
+
+    assert_eq!(h.enabled_writes, vec![true]);
+    assert_eq!(h.starts(), 1, "{:?}", h.commands);
+}
+
+#[test]
+fn a_stop_before_the_first_layout_is_recorded_in_it() {
+    let mut h = Harness::new(fast(), None);
+    h.send(Input::UserStop);
+    assert!(h.enabled_writes.is_empty(), "no profile to write it to yet");
+
+    // The first report: a display change, which makes the layout of a profile saved
+    // enabled.
+    h.world.layout = Some(layout(true));
+    h.set_signature("first-report");
+    h.send(Input::DisplayChanged);
+    h.settle();
+
+    assert_eq!(h.world.rebuilds, 1);
+    assert_eq!(h.enabled_writes, vec![false]);
+    assert_eq!(h.starts(), 0, "{:?}", h.commands);
 }

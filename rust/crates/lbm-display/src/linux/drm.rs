@@ -99,6 +99,10 @@ pub fn read_all() -> EdidMap {
 /// physically plugged — every connector's name, status and EDID length, in ordinal
 /// order. Pure sysfs reads, pollable at will: catches plugging, unplugging and monitor
 /// swaps; moves made in the compositor only show in the display signature.
+///
+/// Beyond C#, a hash of each EDID's bytes after its length: a KVM switching a connector
+/// to another monitor keeps it connected, and two monitors' EDIDs are mostly the same
+/// length — the swap was missed (#849 review).
 pub fn plug_signature_in(drm_class: &Path) -> String {
     let Some(mut dirs) = connectors(drm_class) else {
         return String::new();
@@ -108,17 +112,34 @@ pub fn plug_signature_in(drm_class: &Path) -> String {
         .map(|dir| {
             let status = status(dir).unwrap_or_else(|| "?".to_owned());
             let edid = if status == "connected" {
-                fs::read(dir.join("edid")).map_or(0, |b| b.len())
+                fs::read(dir.join("edid")).unwrap_or_default()
             } else {
-                0
+                Vec::new()
             };
             let name = dir
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            format!("{name}:{status}:{edid}")
+            match edid.is_empty() {
+                true => format!("{name}:{status}:0"),
+                false => format!("{name}:{status}:{}:{:016x}", edid.len(), fnv1a(&edid)),
+            }
         })
         .collect::<Vec<_>>()
         .join("|")
+}
+
+/// FNV-1a over `bytes`: which EDID a connector has, for change detection only.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
+        (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// What tells one EDID from another, as text: [`fnv1a`] of its bytes, for change
+/// detection only. Two units of one model without a serial differ by their manufacture
+/// week and checksum, which a master on Windows tells apart (#849 review).
+pub fn edid_fingerprint(raw: &[u8]) -> String {
+    format!("{:016x}", fnv1a(raw))
 }
 
 /// [`plug_signature_in`] the system's [`DRM_CLASS`].

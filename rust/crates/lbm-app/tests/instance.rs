@@ -24,6 +24,7 @@ fn open(dir: &std::path::Path) -> (instance::Owner, Inbox) {
             owner,
             inbox,
             draft,
+            ..
         } => {
             assert!(draft.is_none());
             (owner, inbox)
@@ -66,7 +67,7 @@ fn replacement_carries_the_draft_and_waits_for_the_old_window_to_release_its_loc
         panic!("must replace")
     };
     let draft = json!({"LayoutId":"test","Document":{"Layout":{"Options":{"LoopX":true}}}});
-    answer.send(draft.clone()).unwrap();
+    answer.send(Ok(draft.clone())).unwrap();
     assert!(matches!(next(&inbox), Event::Close));
     assert!(
         result.recv_timeout(Duration::from_millis(100)).is_err(),
@@ -77,6 +78,7 @@ fn replacement_carries_the_draft_and_waits_for_the_old_window_to_release_its_loc
         owner,
         inbox: _,
         draft: restored,
+        ..
     } = result.recv_timeout(Duration::from_secs(2)).unwrap()
     else {
         panic!("replacement must open")
@@ -166,7 +168,7 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
     let Event::Replace(answer) = next(&inbox) else {
         panic!("must replace")
     };
-    answer.send(draft.clone()).unwrap();
+    answer.send(Ok(draft.clone())).unwrap();
     assert!(matches!(next(&inbox), Event::Close));
     // A plain launch waits on the lock too: whichever opens first, the other one meets it.
     let (c_done, c_result) = std::sync::mpsc::channel();
@@ -185,6 +187,7 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
             owner,
             inbox,
             draft: none,
+            ..
         }) = c_result.recv_timeout(Duration::from_millis(50))
         {
             // The plain launch won: the replacement asks it to hand over in turn. It
@@ -194,7 +197,9 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
                 panic!("the replacement must ask the new owner too")
             };
             answer
-                .send(json!({"LayoutId":"test","Document":{"Layout":{"Options":{"LoopX":false}}}}))
+                .send(Ok(
+                    json!({"LayoutId":"test","Document":{"Layout":{"Options":{"LoopX":false}}}}),
+                ))
                 .unwrap();
             assert!(matches!(next(&inbox), Event::Close));
             drop(owner);
@@ -210,6 +215,7 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
             owner,
             inbox,
             draft,
+            ..
         }) = b_result.recv_timeout(Duration::from_millis(50))
         {
             // The replacement won: the plain launch only activates it.
@@ -228,4 +234,106 @@ fn a_replacement_keeps_its_draft_when_another_launch_takes_the_lock_first() {
     assert_eq!(restored, Some(draft));
     replacing.join().unwrap();
     plain.join().unwrap();
+}
+
+/// The old editor closes once it has handed over; the replacement may then fail to
+/// open its window (#859 review). The draft is on disk before it leaves, and stays
+/// there for the next window until one adopts it.
+#[test]
+fn a_handed_draft_outlives_a_replacement_that_never_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, inbox) = open(dir.path());
+    let path = dir.path().to_owned();
+    let second = thread::spawn(move || instance::start(Address::in_directory(&path), true));
+    let Event::Replace(answer) = next(&inbox) else {
+        panic!("must replace")
+    };
+    let draft = json!({"Store":"here","LayoutId":"test","Document":{"X":1}});
+    answer.send(Ok(draft.clone())).unwrap();
+    assert!(matches!(next(&inbox), Event::Close));
+    drop(owner);
+    // The replacement got the lock, then died before any window: nothing adopted.
+    let Launch::Open { owner, drafts, .. } = second.join().unwrap().unwrap() else {
+        panic!("replacement must get the lock")
+    };
+    assert_eq!(drafts.kept(), vec![draft.clone()]);
+    drop(owner);
+    let Launch::Open {
+        owner,
+        drafts,
+        draft: handed,
+        ..
+    } = instance::start(Address::in_directory(dir.path()), false).unwrap()
+    else {
+        panic!("the next launch must open")
+    };
+    assert_eq!(handed, None, "nobody handed anything over");
+    assert_eq!(drafts.kept(), vec![draft], "the next window finds it");
+    drafts.forget("here", "test");
+    assert!(drafts.kept().is_empty());
+    drop(owner);
+}
+
+/// A window that cannot hand over without losing edits refuses: it stays the owner,
+/// it is not told to close, and the replacement gives up with the reason.
+#[test]
+fn a_refused_replacement_leaves_the_open_window_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, inbox) = open(dir.path());
+    let path = dir.path().to_owned();
+    let second = thread::spawn(move || instance::start(Address::in_directory(&path), true));
+    let Event::Replace(answer) = next(&inbox) else {
+        panic!("must replace")
+    };
+    answer.send(Err("edits on both sides".into())).unwrap();
+    let error = match second.join().unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("the replacement must give up"),
+    };
+    assert_eq!(
+        instance::refused(&error),
+        Some("edits on both sides"),
+        "{error}"
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert!(inbox.pending().is_empty(), "not told to close");
+    assert!(
+        lbm_ipc::instance::InstanceLock::acquire(&dir.path().join("lbm-editor.lock"))
+            .unwrap()
+            .is_none(),
+        "still the owner"
+    );
+    drop(owner);
+}
+
+/// A draft that cannot be kept on disk (here, a drafts directory open to others) is a
+/// refusal like any other: answered as such, so the replacement reports it rather than
+/// failing, and the open window stays (#859 review).
+#[test]
+fn a_draft_that_cannot_be_kept_refuses_the_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let open_to_all = dir.path().join("lbm-editor.drafts");
+    std::fs::create_dir(&open_to_all).unwrap();
+    std::fs::set_permissions(&open_to_all, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (owner, inbox) = open(dir.path());
+    let path = dir.path().to_owned();
+    let second = thread::spawn(move || instance::start(Address::in_directory(&path), true));
+    let Event::Replace(answer) = next(&inbox) else {
+        panic!("must replace")
+    };
+    answer
+        .send(Ok(
+            json!({"Store":"here","LayoutId":"test","Document":{"X":1}}),
+        ))
+        .unwrap();
+    let error = match second.join().unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("the replacement must give up"),
+    };
+    let why = instance::refused(&error).expect("a refusal, not a failure");
+    assert!(why.contains("could not keep its draft"), "{why}");
+    thread::sleep(Duration::from_millis(100));
+    assert!(inbox.pending().is_empty(), "not told to close");
+    drop(owner);
 }

@@ -581,7 +581,7 @@ moindre test neuf.
 
 > **Poste de développement** : le frontend se développe contre `lbm-agent --fake-hook`, qui ne
 > capture aucune souris. Tout essai réel du hook se fait avec `LBM_EVDEV_AUTORELEASE_SECS` et
-> `LBM_HOOK_DEBUG`, et se termine par un arrêt ordonné (`run-lbm.sh --no-build --no-launch`)
+> `LBM_HOOK_DEBUG`, et se termine par un arrêt ordonné (`run-lbm.sh --stop`)
 > suivi d'une vérification que plus aucun périphérique n'est capturé.
 
 ## Branche et CI

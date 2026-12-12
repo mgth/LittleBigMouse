@@ -211,7 +211,7 @@ fn run(options: Options) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async move {
+    lbm_agent::runtime::run_to_end(runtime, async move {
         // Every save aligns the session autostart on the options: a run on a scratch
         // configuration keeps its entry there too.
         #[cfg(not(windows))]
@@ -415,11 +415,7 @@ fn run(options: Options) -> ExitCode {
                 None => eprintln!("[lbm-agent] no hook beside the agent: waiting for one"),
             }
         }
-        agent
-            .run(signals, inputs_rx, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await;
+        agent.run(signals, inputs_rx, termination()).await;
         ExitCode::SUCCESS
     })
 }
@@ -708,4 +704,21 @@ fn attach_parent_console() {
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     // SAFETY: no handle is passed; failing (no parent console) leaves things as they are.
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// What ends the agent from outside: Ctrl+C, and on Unix SIGTERM too (kill, systemd,
+/// a session logging out, run-lbm.sh). Both take the ordered way out (`Agent::quit`).
+async fn termination() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

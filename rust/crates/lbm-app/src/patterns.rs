@@ -101,6 +101,12 @@ impl Controller {
             let with_editor = self.editor.is_some();
             #[cfg(not(target_os = "linux"))]
             let with_editor = false;
+            // Linux: the running image through /proc/self/exe, not current_exe(): once a
+            // rebuild has replaced the file, current_exe() names "lbm-app (deleted)" and
+            // spawning it fails while this window is still up.
+            #[cfg(target_os = "linux")]
+            let exe = std::path::PathBuf::from("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let config = serde_json::to_string(settings).map_err(|e| e.to_string())?;
             for target in targets {

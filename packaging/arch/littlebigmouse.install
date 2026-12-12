@@ -17,3 +17,19 @@ KWin — the pointer will still jump natively at shared borders.
 
 EOF
 }
+
+post_upgrade() {
+  # From 5.x: the old tray UI and its hook outlive the upgrade. They are still
+  # running from deleted files, the new window does not recognise the old one, and
+  # the new agent would talk to the old hook. They have to go before 6.x is opened.
+  if [ "$(vercmp "$2" 6.0.0)" -lt 0 ]; then
+    cat <<'EOF'
+
+Little Big Mouse 6 replaces the whole application: the window, a resident agent
+(it owns the tray icon) and the hook. A 5.x session still running keeps the old
+tray and hook alive until it ends. Quit it from its tray icon (Exit), or log out
+and back in, before opening Little Big Mouse again.
+
+EOF
+  fi
+}

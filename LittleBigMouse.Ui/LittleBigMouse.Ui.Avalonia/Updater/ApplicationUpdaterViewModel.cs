@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reactive.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,27 +26,32 @@ namespace LittleBigMouse.Ui.Avalonia.Updater;
 public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
 {
     IMvvmService _mvvm;
-    public ApplicationUpdaterViewModel(IMvvmService mvvm)
+    readonly IMajorAnnouncementStore _announcements;
+
+    public ApplicationUpdaterViewModel(IMvvmService mvvm) : this(mvvm, new MajorAnnouncementStore())
+    {
+    }
+
+    internal ApplicationUpdaterViewModel(IMvvmService mvvm, IMajorAnnouncementStore announcements)
     {
         _mvvm = mvvm;
+        _announcements = announcements;
         _newVersionFound = this.WhenAnyValue(
             e => e.CurrentVersion,
             e => e.NewVersion,
-            (o, n) => NewVersion > CurrentVersion)
+            (o, n) => ReleaseCatalog.IsNewer(n, o))
             .ToProperty(this, e => e.NewVersionFound);
 
+        _nextMajorFound = this.WhenAnyValue(e => e.NextMajor)
+            .Select(next => next is not null)
+            .ToProperty(this, e => e.NextMajorFound);
+
         UpdateCommand = ReactiveCommand.Create(Update, this.WhenAnyValue(e => e.NewVersionFound));
+        OpenNextMajorCommand = ReactiveCommand.Create(OpenNextMajor, this.WhenAnyValue(e => e.NextMajorFound));
     }
     public object MainIcon { get; } = new WindowIcon(AssetLoader.Open(new Uri("avares://LittleBigMouse.Ui.Avalonia/Assets/lbm-logo.ico")));
 
-    public void Show()
-    {
-        var view = new ApplicationUpdaterView
-        {
-            DataContext = this
-        };
-        view.ShowDialog(null);
-    }
+    public void Show() => Open();
 
     public double Progress
     {
@@ -100,14 +107,98 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     public string Message
     {
         get => _message;
-        set => this.RaiseAndSetIfChanged(ref _message, value);
+        set
+        {
+            // Anything set from outside (release notes) is not a text of ours to translate.
+            _status = null;
+            SetMessage(value);
+        }
     }
     string _message;
 
+    void SetMessage(string value) => this.RaiseAndSetIfChanged(ref _message, value, nameof(Message));
+
+    /// <summary>
+    /// The application's own text in <see cref="Message"/>, as a key and its arguments, so
+    /// that it is translated again when the display language changes.
+    /// </summary>
+    (string Key, object?[] Args)? _status;
+
+    void Say(string key, params object?[] args)
+    {
+        _status = (key, args);
+        SetMessage(LbmLocalizer.Current.Format(key, args));
+    }
+
     public ICommand UpdateCommand { get; }
+
+    /// <summary>
+    /// The last check could not read the list (no network, GitHub refusing, an answer
+    /// that is not a list): the window says so instead of an online version of 0.0.
+    /// </summary>
+    public bool CheckFailed
+    {
+        get => _checkFailed;
+        set => this.RaiseAndSetIfChanged(ref _checkFailed, value);
+    }
+    bool _checkFailed;
 
     public bool NewVersionFound => _newVersionFound.Value;
     readonly ObservableAsPropertyHelper<bool> _newVersionFound;
+
+    /// <summary>
+    /// The newest release of a later major, if there is one. It is announced with a link
+    /// to its page and never becomes <see cref="NewVersion"/>: the Update button stays
+    /// within the installed version's own major (<see cref="ReleaseCatalog"/>).
+    /// </summary>
+    public ReleaseOffer? NextMajor
+    {
+        get => _nextMajor;
+        set
+        {
+            this.RaiseAndSetIfChanged(ref _nextMajor, value);
+            NextMajorText = Announcement(value);
+        }
+    }
+    ReleaseOffer? _nextMajor;
+
+    static string Announcement(ReleaseOffer? next) => next is null
+        ? ""
+        : LbmLocalizer.Current.Format("Updater.NextMajor.Text", next.Version);
+
+    public bool NextMajorFound => _nextMajorFound.Value;
+    readonly ObservableAsPropertyHelper<bool> _nextMajorFound;
+
+    public string NextMajorText
+    {
+        get => _nextMajorText;
+        private set => this.RaiseAndSetIfChanged(ref _nextMajorText, value);
+    }
+    string _nextMajorText = "";
+
+    /// <summary>The texts this view-model writes itself, in the language now displayed.</summary>
+    void Translate()
+    {
+        NextMajorText = Announcement(NextMajor);
+        if (_status is { } status) SetMessage(LbmLocalizer.Current.Format(status.Key, status.Args));
+    }
+
+    public ICommand OpenNextMajorCommand { get; }
+
+    void OpenNextMajor()
+    {
+        if (NextMajor is not { PageUrl.Length: > 0 } next) return;
+        try
+        {
+            // UseShellExecute routes to the OS opener. The address was checked to be one
+            // of this project's release pages when the list was read.
+            Process.Start(new ProcessStartInfo(next.PageUrl) { UseShellExecute = true });
+        }
+        catch (Win32Exception error)
+        {
+            Console.Error.WriteLine($"Updater: could not open {next.PageUrl}: {error.Message}");
+        }
+    }
 
     void Update()
     {
@@ -150,56 +241,90 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
         }
         catch (Win32Exception)
         {
-            Message = LbmLocalizer.Current.Get("Updater.UpdateFailed");
+            Say("Updater.UpdateFailed");
         }
         catch (WebException)
         {
-            Message = LbmLocalizer.Current.Get("Updater.DownloadFailed");
+            Say("Updater.DownloadFailed");
         }
     }
 
-    public async Task CheckVersion()
+    /// <summary>
+    /// Reads every page of the list and chooses from all of it. <c>false</c> when the list
+    /// could not be read: <see cref="CheckFailed"/> is then set and <see cref="Message"/>
+    /// says why, for a window that shows it.
+    /// </summary>
+    public async Task<bool> CheckVersion()
+    {
+        JsonArray releases;
+        try
+        {
+            releases = await ReadReleases();
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException
+                                          or JsonException or ReleaseListException)
+        {
+            // Nothing is known, which is not an error worth failing the startup this check
+            // is part of; a window opened by the user says it.
+            Console.Error.WriteLine($"Updater: the list of releases could not be read: {error.Message}");
+            CheckFailed = true;
+            Say("Updater.CheckFailed", error.Message);
+            return false;
+        }
+
+        CheckFailed = false;
+        var choice = ReleaseCatalog.Choose(releases, CurrentVersion);
+
+        if (choice.SameMajor is { } update)
+        {
+            NewVersion = update.Version;
+            Message = update.Notes;
+            Url = update.InstallerUrl;
+        }
+        else if (_status is not null)
+        {
+            // A failure an earlier check reported is not true any more.
+            Message = "";
+        }
+
+        NextMajor = choice.NextMajor;
+        return true;
+    }
+
+    sealed class ReleaseListException(string message) : Exception(message);
+
+    /// <summary>
+    /// Every page GitHub links from <see cref="ReleaseCatalog.ReleasesUrl"/>, as one list.
+    /// A page refused or not a list fails the whole check: never "up to date" on part of
+    /// the list.
+    /// </summary>
+    static async Task<JsonArray> ReadReleases()
     {
         using var client = new HttpClient();
-
         client.DefaultRequestHeaders.Add("User-Agent", "LittleBigMouse");
-        var r = await client.GetAsync("https://api.github.com/repos/Mgth/LittleBigMouse/releases");
-        var json = JsonNode.Parse(await r.Content.ReadAsStringAsync());
 
-        if (json is not JsonArray releases) return;
-
-        // Pick the newest published, non-prerelease release that has a downloadable asset
-        // and a parseable version. Read the version from the release name (historically a
-        // bare "5.2.3.0") but fall back to the tag ("v5.3.0"), and tolerate a "v" prefix,
-        // so a non-numeric release title can no longer break updates (was showing "0.0").
-        foreach (var release in releases)
+        var all = new JsonArray();
+        string? url = ReleaseCatalog.ReleasesUrl;
+        for (var page = 0; url is not null; page++)
         {
-            if (release is null) continue;
-            if (release["draft"]?.GetValue<bool>() == true) continue;
-            if (release["prerelease"]?.GetValue<bool>() == true) continue;
+            if (page == ReleaseCatalog.MaxPages)
+                throw new ReleaseListException($"GitHub lists more than {ReleaseCatalog.MaxPages} pages of releases");
 
-            if (release["assets"] is not JsonArray assets || assets.Count == 0) continue;
+            using var response = await client.GetAsync(url);
+            if (!response.IsSuccessStatusCode)
+                throw new ReleaseListException($"GitHub answered {(int)response.StatusCode} {response.ReasonPhrase}");
 
-            if (!TryParseVersion(release["name"]?.GetValue<string>(), out var onlineVersion)
-                && !TryParseVersion(release["tag_name"]?.GetValue<string>(), out onlineVersion))
-                continue;
+            if (JsonNode.Parse(await response.Content.ReadAsStringAsync()) is not JsonArray list)
+                throw new ReleaseListException("GitHub's answer is not a list of releases");
+            foreach (var release in list)
+                all.Add(release?.DeepClone());
 
-            NewVersion = onlineVersion;
-            Message = release["body"]?.ToString() ?? "";
-            Url = assets[0]?["browser_download_url"]?.ToString() ?? "";
-            return;
+            url = ReleaseCatalog.NextPage(
+                response.Headers.TryGetValues("Link", out var links) ? string.Join(",", links) : null);
         }
+        return all;
     }
 
-    static bool TryParseVersion(string? text, out Version version)
-    {
-        version = new Version();
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        text = text.Trim();
-        if (text[0] is 'v' or 'V') text = text[1..];
-        return Version.TryParse(text, out version!);
-    }
-    
     /// <summary>
     /// The GitHub releases only carry the Windows installer, and <see cref="RunUpdate"/>
     /// downloads that asset and executes it. Everywhere else the app is installed by a
@@ -212,34 +337,75 @@ public class ApplicationUpdaterViewModel : ViewModel, IApplicationUpdater
     {
         if (!IsSupported) return;
 
-        if(show)
-        {
-            var updaterView = new ApplicationUpdaterView
-            {
-                DataContext = this
-            };
-            updaterView.Show();
-        }
+        // Asked, the window opens at once and fills in when the answer comes.
+        var view = show ? Open() : null;
 
-        await CheckVersion();
+        if (!await CheckVersion()) return;
 
-        if (NewVersionFound)
-        {
-            if(!show)
-            {
-                var updaterView = new ApplicationUpdaterView
-                {
-                    DataContext = this
-                };
-                updaterView.Show();
-            }
+        // Unasked, the window opens for an update, and once for each later major the
+        // first time it is seen. After that the announcement is only read by someone who
+        // opens the window themselves.
+        if (view is null && ReleaseCatalog.OpensUnasked(NewVersionFound, NextMajor, _announcements.LastAnnouncedMajor))
+            view = Open();
 
-            if (Updated)
-            {
-                //Application.Current.Shutdown();
-                return;
-            }
-        }
+        if (view is not null) RememberWhenSeen(view);
     }
-    
+
+    /// <summary>
+    /// Opens a window on this view-model, in front. It belongs to no other window: closing
+    /// the configuration window leaves it open, and a download it started in view. It is
+    /// not kept above everything either, so the browser its links open comes in front of
+    /// it. At startup it opens after the configuration window, hence above it. Each window
+    /// follows the display language while it is open, and no longer once closed: nothing
+    /// outlives it.
+    /// </summary>
+    ApplicationUpdaterView Open()
+    {
+        var view = new ApplicationUpdaterView { DataContext = this };
+
+        void OnLanguageChanged(object? sender, EventArgs e) => Dispatcher.UIThread.Post(Translate);
+        LbmLocalizer.Current.LanguageChanged += OnLanguageChanged;
+        view.Closed += (_, _) => LbmLocalizer.Current.LanguageChanged -= OnLanguageChanged;
+        Translate();
+
+        view.Show();
+        view.Activate();
+        return view;
+    }
+
+    /// <summary>
+    /// The later major is remembered as announced once the window shows it to the user:
+    /// open, not minimized, and in front (active), now or the next time it is brought
+    /// back. A window closed before that, or left minimized or behind another, has told
+    /// nothing.
+    /// </summary>
+    void RememberWhenSeen(Window view)
+    {
+        if (!Announcing()) return;
+        if (Presented(view))
+        {
+            Acknowledge();
+            return;
+        }
+
+        void OnActivated(object? sender, EventArgs e)
+        {
+            if (!Presented(view)) return;
+            view.Activated -= OnActivated;
+            Acknowledge();
+        }
+        view.Activated += OnActivated;
+        view.Closed += (_, _) => view.Activated -= OnActivated;
+    }
+
+    static bool Presented(Window view)
+        => view.IsVisible && view.IsActive && view.WindowState != WindowState.Minimized;
+
+    bool Announcing()
+        => NextMajor is { } next && next.Version.Major > _announcements.LastAnnouncedMajor;
+
+    void Acknowledge()
+    {
+        if (Announcing()) _announcements.Remember(NextMajor!.Version.Major);
+    }
 }

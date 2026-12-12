@@ -120,6 +120,9 @@
   "Updater.NewVersionFallback": "发现新版本",
   "Updater.UpdateFailed": "更新失败",
   "Updater.DownloadFailed": "下载失败",
+  "Updater.NextMajor.Text": "Little Big Mouse {0} 已发布。这是一个新的主要版本：它不会作为更新自动安装，只有在您选择时才会安装。",
+  "Updater.NextMajor.Open": "了解详情",
+  "Updater.CheckFailed": "无法检查更新：{0}",
 
   "MonitorFrame.ContextMenu.PlaceFromSystem": "从系统配置导入位置",
   "MonitorFrame.ContextMenu.ApplyToSystem": "将布局应用到系统配置",

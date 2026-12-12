@@ -70,16 +70,29 @@ jobs:
       with:
         dotnet-version: 10.0.x
 
+    # On every build, not only on tags: a rule that breaks is found before the day a
+    # release depends on it.
+    - name: Test the release tag rules
+      run: ./LittleBigMouse.Setup/Resolve-ReleaseTag-5x.ps1 -SelfTest
+
+    # This workflow releases the 5.x line and nothing else. Its releases are named so
+    # that every installed version reads them as an update ("5.7.0"); a 6.x named that
+    # way would be handed to all of them as an ordinary update, which
+    # docs/release-naming.md exists to prevent (6.x is tagged lbm-*, from its own
+    # branch's workflow). The script refuses any other tag, and any 5.x tag the
+    # installed updaters could not read (v5.7.1+build.2). The ref is read from the
+    # environment, never spliced into the script.
     - name: Derive version from tag
       id: ver
       run: |
-        if ("${{ github.ref }}" -like "refs/tags/v*") {
-          $v = "${{ github.ref_name }}" -replace '^v',''
+        if ($env:GITHUB_REF -like 'refs/tags/v*') {
+          ./LittleBigMouse.Setup/Resolve-ReleaseTag-5x.ps1 -Tag $env:GITHUB_REF_NAME
         } else {
-          $v = ""
+          "version=" >> $env:GITHUB_OUTPUT
+          "name=" >> $env:GITHUB_OUTPUT
+          "prerelease=false" >> $env:GITHUB_OUTPUT
+          Write-Host "Not a release tag: no version"
         }
-        "version=$v" >> $env:GITHUB_OUTPUT
-        Write-Host "Release version: '$v'"
 
     # Before anything is built for shipping: a red suite should cost seconds, not
     # a full installer run.
@@ -208,7 +221,10 @@ jobs:
         # Name the release with the bare numeric version (not the "v5.3.0" tag): the
         # in-app updater parses the release name as a Version, and a "v" prefix or a
         # word breaks it (shows "online version 0.0" and blocks the upgrade).
-        name: ${{ steps.ver.outputs.version }}
+        name: ${{ steps.ver.outputs.name }}
+        # A pre-release tag (v5.7.0-beta.1) drafts a pre-release, which the installed
+        # 5.4 and later skip.
+        prerelease: ${{ steps.ver.outputs.prerelease == 'true' }}
         files: LittleBigMouse.Setup\LittleBigMouse_*.exe
         generate_release_notes: true
         # Default sponsor footer for the draft (shows above the generated notes;
@@ -243,8 +259,7 @@ jobs:
     - name: Derive version from tag
       id: ver
       run: |
-        $v = "${{ github.ref_name }}" -replace '^v',''
-        "version=$v" >> $env:GITHUB_OUTPUT
+        ./LittleBigMouse.Setup/Resolve-ReleaseTag-5x.ps1 -Tag $env:GITHUB_REF_NAME
 
     - name: Download unsigned application
       uses: actions/download-artifact@v4
@@ -344,7 +359,10 @@ jobs:
       with:
         draft: true
         # Bare numeric version, as in the unsigned path above.
-        name: ${{ steps.ver.outputs.version }}
+        name: ${{ steps.ver.outputs.name }}
+        # A pre-release tag (v5.7.0-beta.1) drafts a pre-release, which the installed
+        # 5.4 and later skip.
+        prerelease: ${{ steps.ver.outputs.prerelease == 'true' }}
         # The installer and nothing else: the in-app updater downloads assets[0],
         # so any extra asset sorting ahead of it (an SBOM, a checksum file) would
         # be handed to every existing user as if it were the setup .exe.

@@ -198,6 +198,31 @@ impl Drafts {
         }
         self.dir.join(format!("{hash:016x}.json"))
     }
+    /// Whether the directory is this user's alone: without a runtime directory it sits
+    /// at a predictable name in the shared temporary one, where another user may have
+    /// made it first, or put a link there (#859 review). `DirBuilder`'s mode only
+    /// applies to a directory it creates, so the one found is checked, not trusted:
+    /// a real directory, not a link, owned by this user, closed to everyone else.
+    /// Inside it, nobody else can create a file or a link.
+    fn private(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let found = std::fs::symlink_metadata(&self.dir)?;
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let me = unsafe { libc::getuid() };
+            if !found.file_type().is_dir() || found.uid() != me || found.mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is not a private directory of this user",
+                        self.dir.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Writes `draft` beside the others, replacing an older one of the same profile.
     /// A draft that does not say what it was made over is never restored: not kept.
     pub fn keep(&self, draft: &Value) -> io::Result<()> {
@@ -210,6 +235,7 @@ impl Drafts {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&self.dir)?;
+        self.private()?;
         let file = self.file(store, layout);
         let partial = file.with_extension(format!("{}.partial", std::process::id()));
         std::fs::write(&partial, draft.to_string())?;
@@ -219,6 +245,12 @@ impl Drafts {
     }
     /// Every draft kept, the most recent first.
     pub fn kept(&self) -> Vec<Value> {
+        if let Err(error) = self.private() {
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!("[lbm-app] drafts not read: {error}");
+            }
+            return Vec::new();
+        }
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -237,6 +269,9 @@ impl Drafts {
     }
     /// The draft made over `store` for `layout` was adopted: its copy goes.
     pub fn forget(&self, store: &str, layout: &str) {
+        if self.private().is_err() {
+            return;
+        }
         let _ = std::fs::remove_file(self.file(store, layout));
         let _ = std::fs::remove_dir(&self.dir); // Only once empty.
     }
@@ -575,6 +610,34 @@ mod draft_tests {
         assert_eq!(drafts.kept(), vec![elsewhere]);
         drafts.forget("elsewhere", "a");
         assert!(!dir.path().join("drafts").exists(), "emptied, then removed");
+    }
+
+    /// Found rather than made: another user's, open to others, or a link — neither
+    /// read, written nor emptied (#859 review).
+    #[cfg(unix)]
+    #[test]
+    fn a_drafts_directory_that_is_not_private_is_not_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let draft = json!({"Store":"here","LayoutId":"a","Document":{"X":1}});
+
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let planted = super::Drafts::in_directory(&open);
+        std::fs::write(open.join("planted.json"), draft.to_string()).unwrap();
+        assert!(planted.kept().is_empty(), "a planted draft is not read");
+        assert!(planted.keep(&draft).is_err(), "nor written there");
+        planted.forget("here", "a");
+        assert!(open.join("planted.json").exists());
+
+        let private = dir.path().join("private");
+        let linked = dir.path().join("linked");
+        super::Drafts::in_directory(&private).keep(&draft).unwrap();
+        std::os::unix::fs::symlink(&private, &linked).unwrap();
+        let through = super::Drafts::in_directory(&linked);
+        assert!(through.kept().is_empty(), "not through a link");
+        assert!(through.keep(&draft).is_err());
     }
 }
 

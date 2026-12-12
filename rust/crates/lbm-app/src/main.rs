@@ -157,6 +157,8 @@ struct App {
     drafts: Option<lbm_app::instance::Drafts>,
     /// What became of the drafts kept on disk, when it is worth saying.
     draft_note: Option<String>,
+    /// The drafts still pending were mentioned once: not again at every read.
+    pending_drafts_told: bool,
     /// The agent configuration the layout and the options shown were read from
     /// ([`lbm_app::refresh::store_key`]): what an edit of them is made over, and what a
     /// queued write and a draft handed to a replacement window carry (#849 review).
@@ -777,6 +779,7 @@ impl App {
             kept_drafts: Vec::new(),
             drafts: None,
             draft_note: None,
+            pending_drafts_told: false,
             read_from: None,
             agent: lbm_app::conversation::Conversation::default(),
             probe: lbm_app::probe::Probe::default(),
@@ -1644,25 +1647,26 @@ impl App {
             return;
         }
         let handed = self.replacement_draft.take();
-        let kept = std::mem::take(&mut self.kept_drafts);
-        let made_over_this = |draft: &serde_json::Value| {
-            draft["LayoutId"].as_str() == Some(layout.id.as_str())
-                && draft["Store"].as_str() == Some(store)
-        };
-        let from_handover = handed.as_ref().is_some_and(made_over_this);
-        let chosen = handed
+        let from_handover = handed
+            .as_ref()
+            .is_some_and(|d| draft_made_over(d, store, &layout.id));
+        // Pending: the handed one first, then those kept on disk, one per profile.
+        let mut pending: Vec<serde_json::Value> = Vec::new();
+        for draft in handed
+            .into_iter()
+            .chain(std::mem::take(&mut self.kept_drafts))
+        {
+            let Some(key) = draft_key(&draft) else {
+                continue; // Does not say what it was made over: never restored.
+            };
+            if !pending.iter().any(|d| draft_key(d) == Some(key)) {
+                pending.push(draft);
+            }
+        }
+        let chosen = pending
             .iter()
-            .chain(&kept)
-            .find(|d| made_over_this(d))
-            .cloned();
-        // Left on disk for a window that reads them: the handed one was kept there
-        // before it left the editor that made it.
-        let elsewhere: std::collections::HashSet<_> = handed
-            .iter()
-            .chain(&kept)
-            .filter(|d| !made_over_this(d))
-            .filter_map(|d| Some((d["Store"].as_str()?, d["LayoutId"].as_str()?)))
-            .collect();
+            .position(|d| draft_made_over(d, store, &layout.id))
+            .map(|at| pending.remove(at));
         let mut notes = Vec::new();
         if let Some(draft) = chosen {
             if let Ok(document) =
@@ -1682,14 +1686,44 @@ impl App {
                 drafts.forget(store, &layout.id);
             }
         }
-        match elsewhere.len() {
-            0 => {}
-            1 => notes.push("Unsaved layout edits made over another agent configuration or other displays are kept: they come back when LittleBigMouse opens over those.".to_owned()),
-            n => notes.push(format!("{n} unsaved layout drafts made over other agent configurations or other displays are kept: each comes back when LittleBigMouse opens over its own.")),
+        // The others wait, here as on disk: this window may read their configuration
+        // or see their displays again, and restores them then (#859 review: they were
+        // dropped at the first read, and the next handover wrote over them).
+        if !pending.is_empty() && !self.pending_drafts_told {
+            self.pending_drafts_told = true;
+            notes.push(match pending.len() {
+                1 => "Unsaved layout edits made over another agent configuration or other displays are kept: they come back when LittleBigMouse reads those.".to_owned(),
+                n => format!("{n} unsaved layout drafts made over other agent configurations or other displays are kept: each comes back when LittleBigMouse reads its own."),
+            });
         }
+        self.kept_drafts = pending;
         if !notes.is_empty() {
             self.draft_note = Some(notes.join(" "));
         }
+    }
+
+    /// What this window hands to a replacement: a draft it holds and has not adopted
+    /// yet, made over what it shows, rather than the layout it shows (freshly loaded,
+    /// it would be written over that draft's only copy); the handed one while no agent
+    /// has said where it reads; else its own layout (#859 review).
+    fn handover_draft(&self) -> serde_json::Value {
+        let own = self.layout.as_ref().map(|layout| {
+            serde_json::json!({
+                "LayoutId": layout.id,
+                "Store": self.read_from,
+                "Document": lbm_app::settings::document(layout),
+                "Selected": self.selected,
+                "Mode": self.mode.id(),
+            })
+        });
+        let shown = own.as_ref().and_then(draft_key);
+        let pending = self
+            .replacement_draft
+            .iter()
+            .chain(&self.kept_drafts)
+            .find(|d| shown.is_some() && draft_key(d) == shown)
+            .or(self.replacement_draft.as_ref());
+        pending.cloned().or(own).unwrap_or(serde_json::Value::Null)
     }
 
     /// Requests from other launches. Run from `logic`, which eframe also calls while the
@@ -1713,16 +1747,7 @@ impl App {
                     Event::Replace(reply) => {
                         // Carry the local layout draft without saving it over the user's
                         // profile. The replacement takes its saved reference from disk.
-                        let draft = self.layout.as_ref().map(|layout| {
-                            serde_json::json!({
-                                "LayoutId": layout.id,
-                                "Store": self.read_from,
-                                "Document": lbm_app::settings::document(layout),
-                                "Selected": self.selected,
-                                "Mode": self.mode.id(),
-                            })
-                        });
-                        let _ = reply.send(draft.unwrap_or(serde_json::Value::Null));
+                        let _ = reply.send(self.handover_draft());
                     }
                     Event::Close => {
                         self.test_patterns.stop();
@@ -4394,6 +4419,15 @@ fn owned(gesture: Option<map::Gesture<'_>>) -> Option<Did> {
     })
 }
 
+/// The profile a draft was made over: its agent configuration and its layout.
+fn draft_key(draft: &serde_json::Value) -> Option<(&str, &str)> {
+    Some((draft["Store"].as_str()?, draft["LayoutId"].as_str()?))
+}
+
+fn draft_made_over(draft: &serde_json::Value, store: &str, layout: &str) -> bool {
+    draft_key(draft) == Some((store, layout))
+}
+
 fn main() -> eframe::Result<()> {
     // Before anything opens the display: a stop issued from here on cancels this
     // window's automatic agent launch (session::stop_marker).
@@ -4748,7 +4782,7 @@ mod lifecycle_tests {
     #[test]
     fn a_kept_draft_comes_back_in_the_next_window_over_its_own_configuration() {
         let dir = tempfile::tempdir().unwrap();
-        let drafts = lbm_app::instance::Drafts::in_directory(dir.path());
+        let drafts = lbm_app::instance::Drafts::in_directory(dir.path().join("drafts"));
         let mut loaded = Layout::new(LayoutOptions::default());
         lbm_layout::linux::populate(&mut loaded, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
         let mut edited = loaded.clone();
@@ -4785,6 +4819,53 @@ mod lifecycle_tests {
             note.contains("Restored") && note.contains("another agent configuration"),
             "{note}"
         );
+    }
+
+    /// Opened over configuration B with a draft made over A: kept for A, handed on
+    /// in place of a freshly read A layout, restored once the window reads A (#859
+    /// review: dropped at the first read, then written over by the next handover).
+    #[test]
+    fn a_draft_for_another_configuration_waits_in_the_window_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let drafts = lbm_app::instance::Drafts::in_directory(dir.path().join("drafts"));
+        let mut fresh = Layout::new(LayoutOptions::default());
+        lbm_layout::linux::populate(&mut fresh, &[], |_| Ok::<(), std::io::Error>(())).unwrap();
+        let mut edited = fresh.clone();
+        let monitor = edited.monitors()[0].id.clone();
+        edited.set_location(&monitor, lbm_layout::geo::Point::new(77., 7.));
+        let over_a = serde_json::json!({
+            "Store": "A",
+            "LayoutId": edited.id,
+            "Document": lbm_app::settings::document(&edited),
+        });
+        drafts.keep(&over_a).unwrap();
+
+        let mut app = App::with_config(egui::Context::default(), None);
+        app.replacement_draft = Some(over_a.clone());
+        app.kept_drafts = drafts.kept();
+        app.drafts = Some(drafts.clone());
+        let mut over_b = fresh.clone();
+        app.restore_replacement_draft(&mut over_b, "B", true);
+        assert_eq!(
+            lbm_app::settings::document(&over_b),
+            lbm_app::settings::document(&fresh)
+        );
+        assert!(app.draft_note.is_some(), "the window says it is kept");
+        assert_eq!(drafts.kept(), vec![over_a.clone()], "still on disk");
+
+        // The window now shows A as freshly read: a replacement gets the draft.
+        app.layout = Some(Box::new(fresh.clone()));
+        app.read_from = Some("A".into());
+        assert_eq!(app.handover_draft(), over_a);
+
+        let mut over_a_again = fresh.clone();
+        app.restore_replacement_draft(&mut over_a_again, "A", true);
+        assert_eq!(
+            lbm_app::settings::document(&over_a_again),
+            lbm_app::settings::document(&edited)
+        );
+        assert!(drafts.kept().is_empty(), "adopted, so forgotten");
+        assert!(app.kept_drafts.is_empty());
     }
 
     #[test]

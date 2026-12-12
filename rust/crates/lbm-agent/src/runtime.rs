@@ -2051,7 +2051,11 @@ impl<W: AgentWorld> Agent<W> {
             tokio::spawn(async move {
                 let _reserved = lock.lock_owned().await;
                 if tokio::task::spawn_blocking(job).await.unwrap_or(false) {
-                    eprintln!("[lbm-agent] restored the outputs a previous run left gapped");
+                    // Run, not necessarily confirmed: the guard says when the outputs
+                    // did not come back, and keeps its journal then (#867 review).
+                    eprintln!(
+                        "[lbm-agent] asked KScreen to put back the outputs a previous run left gapped"
+                    );
                     moved.say();
                 }
             });

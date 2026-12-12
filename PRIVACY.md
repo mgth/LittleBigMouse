@@ -61,6 +61,7 @@ Everything on a link is encrypted by its TLS session. Nothing of it is written t
 - `peer-identity.pem` — this machine's multi-PC certificate and private key, made the first time the mode runs.
 - `peers.json` — the machines you paired: their machine id, name, address and role.
 - `agent.log` (and the previous five runs' logs beside it) and `hook.log`.
+- `offered-update.txt` — the latest update version whose notice the tray displayed (`6.0.1`), so an automatic check does not offer it again at every logon. `announced-major.txt` — the latest later major announced the same way (`7`), so it is announced once. Delete either to hear of that version again.
 - A Windows Task Scheduler entry named `LittleBigMouse_<your account>`, if you enable start-on-logon. It is removed with the setting.
 
 With the input service installed, also:

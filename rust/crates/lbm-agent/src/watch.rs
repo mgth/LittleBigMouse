@@ -163,7 +163,11 @@ mod events {
         live: &Arc<AtomicUsize>,
     ) {
         let (nudge, live) = (nudge.clone(), live.clone());
-        let Ok(fd) = AsyncFd::new(fd) else { return };
+        // SAFETY: the AsyncFd owns this OwnedFd: it stays open, and `as_raw_fd` returns
+        // the same descriptor, until the AsyncFd drops.
+        let Ok(fd) = (unsafe { AsyncFd::register(fd) }) else {
+            return;
+        };
         live.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * 1024];

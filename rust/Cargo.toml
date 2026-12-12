@@ -36,7 +36,8 @@ serde = "1"
 serde_json = "1"
 slotmap = "1"
 tempfile = "3"
-tokio = "1"
+# 1.53.3: AsyncFd::register, the constructor that replaced AsyncFd::new (RUSTSEC-2026-0386).
+tokio = "1.53.3"
 
 # Profiles are only read from the workspace root.
 [profile.release]

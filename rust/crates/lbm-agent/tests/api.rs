@@ -3292,6 +3292,53 @@ async fn a_remote_that_shares_only_a_panel_keeps_the_layout_id_and_still_rebuild
     drop(link);
 }
 
+/// A remote whose only screen is a shared panel it does not show, with no input value
+/// learnt yet: the layout holds that detached source, but a document never writes it.
+/// The agent's own layout, saved as a frontend would, is a document for the machines
+/// linked now, and must not be refused as one made for others.
+#[tokio::test]
+async fn a_detached_remote_source_no_document_carries_is_not_a_change_of_machines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut master = Master::start(&tmp, lbm_agent::discovery::Discovery::Given(dell_here())).await;
+    let laptop_id = master.laptop_id();
+    let alone_id = master.alone["LayoutId"].as_str().unwrap().to_owned();
+    let before = master.alone["LayoutRevision"].as_u64().unwrap();
+
+    let mut dell = laptop_screen("HDMI-1", Some(dell_edid("ABC123", 2)), 0);
+    dell.attached = false;
+    let link = master.link_the_laptop().await;
+    link.sender()
+        .control(&lbm_net::wire::Control::Displays {
+            revision: 1,
+            displays: vec![dell.clone()],
+        })
+        .await
+        .unwrap();
+    let together = master
+        .frontend
+        .state(|s| s["LayoutRevision"].as_u64().unwrap() > before)
+        .await;
+    assert_eq!(together["LayoutId"], alone_id.as_str());
+
+    let remotes = [(laptop_id.as_str(), "laptop", vec![dell])];
+    let held = master_layout(tmp.path(), dell_here(), &remotes);
+    assert_eq!(held.id, alone_id);
+    assert_eq!(
+        held.hosts(),
+        vec![laptop_id.clone()],
+        "the layout counts the laptop"
+    );
+    let document = serde_json::to_value(lbm_store::LayoutDocument::of(&held)).unwrap();
+    let saved = master
+        .frontend
+        .ask(json!({ "Method": "SaveLayout", "LayoutId": alone_id, "Document": document }))
+        .await;
+    // An error answer has no `Result` either: only `Error` tells them apart.
+    assert!(saved.get("Error").is_none(), "{saved}");
+    assert_eq!(saved["Result"], Value::Null, "{saved}");
+    drop(link);
+}
+
 /// Waits for `what` to hold, a few seconds at most.
 async fn eventually(what: impl Fn() -> bool, said: &str) {
     for _ in 0..500 {

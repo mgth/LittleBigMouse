@@ -20,9 +20,10 @@ pub enum KScreenError {
     Json(String),
     /// `outputs` is not an array (C#: `EnumerateArray` throws).
     OutputsNotAnArray,
-    /// Outputs, none of them enabled: C#'s primary fallback (`First(m => m.Enabled)`)
-    /// throws.
-    NoEnabledOutput,
+    /// The tool did not answer: it could not be run, failed, timed out, or printed
+    /// something else than its report. This machine's outputs are then unknown, not
+    /// absent.
+    NoAnswer(&'static str),
 }
 
 impl fmt::Display for KScreenError {
@@ -30,7 +31,7 @@ impl fmt::Display for KScreenError {
         match self {
             KScreenError::Json(e) => write!(f, "kscreen-doctor output is not JSON: {e}"),
             KScreenError::OutputsNotAnArray => write!(f, "kscreen-doctor outputs is not an array"),
-            KScreenError::NoEnabledOutput => write!(f, "no enabled output to make the primary"),
+            KScreenError::NoAnswer(tool) => write!(f, "{tool} did not answer"),
         }
     }
 }
@@ -105,14 +106,18 @@ fn current_mode(output: &Value) -> (i32, i32, i32) {
 pub fn parse(json: &str, edids: &EdidMap) -> Result<Vec<LinuxMonitor>, KScreenError> {
     let mut monitors = parse_reported(json, edids)?;
     // No priority-1 output (older Plasma, odd configs): fall back to the enabled output
-    // at the logical origin, the model needs a primary to anchor on.
-    if !monitors.is_empty() && !monitors.iter().any(|m| m.primary) {
+    // at the logical origin, the model needs a primary to anchor on. None enabled is a
+    // report all the same (C#'s `First(m => m.Enabled)` throws): every output switched
+    // off or away, which `lbm_layout::linux::populate_merged` makes up for, rather than
+    // a backend that failed.
+    if !monitors.iter().any(|m| m.primary) {
         let primary = monitors
             .iter()
             .position(|m| m.enabled && m.logical_x == 0.0 && m.logical_y == 0.0)
-            .or_else(|| monitors.iter().position(|m| m.enabled))
-            .ok_or(KScreenError::NoEnabledOutput)?;
-        monitors[primary].primary = true;
+            .or_else(|| monitors.iter().position(|m| m.enabled));
+        if let Some(primary) = primary {
+            monitors[primary].primary = true;
+        }
     }
     Ok(monitors)
 }

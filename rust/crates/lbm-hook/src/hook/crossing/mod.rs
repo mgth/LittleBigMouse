@@ -189,10 +189,16 @@ pub(crate) fn locate(
     inside_here: bool,
     driving: Option<&str>,
 ) -> Place {
-    if driving.is_none() && inside_here {
+    // Here, a point of this machine's desktop is this machine's — unless the zone there
+    // is another machine's: a panel this machine is still attached to, showing the other
+    // machine's input, is that machine's zone, and with no local zone at all the cursor
+    // never leaves this desktop to cross into it (#849 review: a Windows master whose
+    // only zone was a peer's sent no Enter).
+    let at = layout.host_point(pos);
+    if driving.is_none() && inside_here && !at.as_ref().is_some_and(|p| p.host.is_some()) {
         return Place::Local;
     }
-    match layout.host_point(pos) {
+    match at {
         Some(HostPoint { host: None, .. }) => Place::Local,
         Some(HostPoint {
             host: Some(there),
@@ -208,6 +214,66 @@ pub(crate) fn locate(
         None if driving.is_some() => Place::Away,
         None => Place::Local,
     }
+}
+
+/// Where a position on this machine's desktop `desktop` leaves the pointer when no zone
+/// in play is this machine's and none holds the position: in the zone of another
+/// machine in play nearest to it, at the same place within it as the position is
+/// within the desktop. `None` otherwise, when the routing is the engine's. With the
+/// place, the position entered in the engine's pixel space: the pointer is there now,
+/// and the next move goes on from it.
+///
+/// With no zone of its own the pointer has nowhere to cross from: the layout places the
+/// other machines' zones outside this desktop (docs/multi-pc.md, "Engine pixel space"),
+/// and the system keeps the cursor inside it, so no move ever reaches them (#849 review:
+/// a Windows master whose only zone was a peer's, at x = 2920 beside a 1920 px desktop,
+/// never sent an Enter).
+///
+/// Called from the mouse hook at every move that stays here: it allocates nothing.
+pub(crate) fn enter_from_nowhere(
+    layout: &ZonesLayout,
+    pos: Point<i32>,
+    desktop: crate::geometry::Rect<i32>,
+) -> Option<(Point<i32>, Place)> {
+    if layout.host_point(pos).is_some() || desktop.width() <= 0 || desktop.height() <= 0 {
+        return None;
+    }
+    let zones = || layout.main_zones.iter().map(|&z| &layout.arena[z]);
+    if zones().any(|z| z.host.is_none()) {
+        return None;
+    }
+    let distance = |r: crate::geometry::Rect<i32>| {
+        let dx = (r.left() - pos.x()).max(pos.x() - (r.right() - 1)).max(0) as i64;
+        let dy = (r.top() - pos.y()).max(pos.y() - (r.bottom() - 1)).max(0) as i64;
+        dx * dx + dy * dy
+    };
+    let zone = zones().min_by_key(|z| distance(z.pixels_bounds()))?;
+    let to = zone.pixels_bounds();
+    let scale = |at: i32, from: i32, from_len: i32, to: i32, to_len: i32| {
+        let offset = ((at - from).clamp(0, from_len - 1) as i64 * to_len as i64) / from_len as i64;
+        to + offset as i32
+    };
+    let pixel = Point::new(
+        scale(
+            pos.x(),
+            desktop.left(),
+            desktop.width(),
+            to.left(),
+            to.width(),
+        ),
+        scale(
+            pos.y(),
+            desktop.top(),
+            desktop.height(),
+            to.top(),
+            to.height(),
+        ),
+    );
+    let place = Place::Enter {
+        pixel: zone.to_host_pixel(pixel),
+        host: zone.host.clone()?,
+    };
+    Some((pixel, place))
 }
 
 /// A button or a key of the frame being dispatched, as the crossing rules see it.

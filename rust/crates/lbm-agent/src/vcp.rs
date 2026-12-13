@@ -194,7 +194,10 @@ pub fn target(layout: &Layout, monitor: &str) -> Result<Target, String> {
         .ok_or("This monitor has no hardware connector.")?;
     Ok(Target {
         // Without an EDID the layout names the model after the connector.
-        model: Some(m.model.clone()).filter(|model| *model != connector),
+        // A half of a panel whose inputs are kept apart has a model of its own: the
+        // hardware reports the whole panel's code.
+        model: Some(lbm_layout::model::panel_model_code(&m.model).to_owned())
+            .filter(|model| *model != connector),
         connector,
         // Without an EDID the layout knows no serial, so there is nothing to compare.
         serial: m

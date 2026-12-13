@@ -1,6 +1,7 @@
 //! Real command generation/validation with a compositor double, never the test desktop.
+use lbm_display::linux::drm::EdidMap;
 use lbm_display::linux::{
-    display_signature, kscreen,
+    inventory_signature, kscreen,
     topology::{change_checked_with, Change},
     xrandr, Backend,
 };
@@ -47,12 +48,17 @@ fn outputs_left_or_above_the_origin_remain_enabled_in_the_inventory() {
 fn stale_missing_ambiguous_and_last_screen_actions_never_run_a_command() {
     let one = vec![output("DP-1", true, true)];
     for (before, target, action, signature) in [
-        (one.clone(), "DP-1", Change::Detach, display_signature(&one)),
+        (
+            one.clone(),
+            "DP-1",
+            Change::Detach,
+            inventory_signature(Backend::XRandR, &one, &EdidMap::default()),
+        ),
         (
             one.clone(),
             "missing",
             Change::Attach,
-            display_signature(&one),
+            inventory_signature(Backend::XRandR, &one, &EdidMap::default()),
         ),
         (one.clone(), "DP-1", Change::Primary, "stale".into()),
         (
@@ -73,7 +79,7 @@ fn stale_missing_ambiguous_and_last_screen_actions_never_run_a_command() {
         ),
     ] {
         let signature = if signature.is_empty() {
-            display_signature(&before)
+            inventory_signature(Backend::XRandR, &before, &EdidMap::default())
         } else {
             signature
         };
@@ -82,6 +88,7 @@ fn stale_missing_ambiguous_and_last_screen_actions_never_run_a_command() {
             action,
             target,
             &signature,
+            &EdidMap::default(),
             || Ok(before.clone()),
             |_, _| panic!("must refuse before invoking the compositor"),
         );
@@ -111,7 +118,8 @@ fn each_change_is_checked_against_the_state_reported_after_the_command() {
                 backend,
                 action,
                 "HDMI-1",
-                &display_signature(&before),
+                &inventory_signature(backend, &before, &EdidMap::default()),
+                &EdidMap::default(),
                 || {
                     Ok(if sent.get() {
                         after.clone()
@@ -142,7 +150,8 @@ fn a_successful_exit_without_a_changed_state_is_not_success() {
         Backend::XRandR,
         Change::Detach,
         "HDMI-1",
-        &display_signature(&before),
+        &inventory_signature(Backend::XRandR, &before, &EdidMap::default()),
+        &EdidMap::default(),
         || Ok(before.clone()),
         |_, _| Ok(()),
     );
@@ -151,7 +160,8 @@ fn a_successful_exit_without_a_changed_state_is_not_success() {
         Backend::XRandR,
         Change::Detach,
         "HDMI-1",
-        &display_signature(&before),
+        &inventory_signature(Backend::XRandR, &before, &EdidMap::default()),
+        &EdidMap::default(),
         || Ok(before.clone()),
         |_, _| Err("compositor refused".into()),
     );
@@ -185,7 +195,8 @@ fn a_detached_output_that_keeps_the_primary_marker_stays_in_the_inventory() {
         Backend::XRandR,
         Change::Detach,
         "DP-1",
-        &display_signature(&before),
+        &inventory_signature(Backend::XRandR, &before, &EdidMap::default()),
+        &EdidMap::default(),
         || {
             Ok(if sent.get() {
                 live.clone()
@@ -227,7 +238,8 @@ fn the_layouts_anchoring_primary_is_not_the_systems_primary() {
             backend,
             Change::Primary,
             "DP-1",
-            &display_signature(&before),
+            &inventory_signature(backend, &before, &EdidMap::default()),
+            &EdidMap::default(),
             || {
                 Ok(if calls.get() > 0 {
                     after.clone()
@@ -244,4 +256,18 @@ fn the_layouts_anchoring_primary_is_not_the_systems_primary() {
         assert_eq!(calls.get(), 1, "{backend:?}");
         assert_eq!(result, after);
     }
+}
+
+/// A monitor action goes through the session's own backend: xrandr answering for a
+/// KScreen session that did not answer is a wait, not a backend to act through (#849
+/// review: a detach went through xrandr while KScreen was back).
+#[test]
+fn a_kscreen_session_acts_through_kscreen_only() {
+    use lbm_display::linux::topology::action_backend;
+    use Backend::{KScreen, XRandR};
+    assert!(action_backend(Some(XRandR), Some(KScreen)).is_err());
+    assert_eq!(action_backend(Some(KScreen), Some(KScreen)), Ok(KScreen));
+    assert_eq!(action_backend(Some(XRandR), Some(XRandR)), Ok(XRandR));
+    assert_eq!(action_backend(Some(XRandR), None), Ok(XRandR));
+    assert!(action_backend(None, Some(KScreen)).is_err());
 }

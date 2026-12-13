@@ -114,6 +114,7 @@ fn edid_model(physical_width: f64, physical_height: f64, model: &str) -> Windows
         video_interface: Some("Dvi".to_owned()),
         physical_width,
         physical_height,
+        rejected_size_mm: None,
     }
 }
 
@@ -161,6 +162,28 @@ fn landscape_with_consistent_gdi_uses_gdi_size() {
     .build();
 
     assert_eq!(physical_size_in_mm(&monitor), (598.0, 336.0));
+}
+
+/// GDI repeating the EDID timing the detection rejected (a Samsung Odyssey G80SD on
+/// HDMI: 1872 x 1053 mm for a 70 x 39 cm panel) is that same error: the EDID's
+/// corrected size wins, whichever way round GDI gives it.
+#[test]
+fn gdi_repeating_the_rejected_edid_timing_gives_way_to_the_edid_size() {
+    for gdi in [size(1872.0, 1053.0), size(1053.0, 1872.0)] {
+        let mut edid = edid(700.0, 390.0);
+        edid.rejected_size_mm = Some((1872.0, 1053.0));
+        let monitor = Snapshot::new(
+            Some(edid),
+            size(3840.0, 2160.0),
+            0,
+            gdi,
+            size(3840.0, 2160.0),
+            size(96.0, 96.0),
+        )
+        .build();
+
+        assert_eq!(physical_size_in_mm(&monitor), (700.0, 390.0), "{gdi:?}");
+    }
 }
 
 /// C#: `WindowsLayoutMappingTests.RotatedGdi_IsNormalizedBackToIntrinsicOrientation`
@@ -728,4 +751,71 @@ fn ordinal_ignore_case_orders_display_names() {
         ordinal_ignore_case_compare(r"\\.\Display1", r"\\.\DISPLAY1"),
         Ordering::Equal
     );
+}
+
+/// One local input of a panel, two displays of a remote reporting its key (twins there):
+/// the choice stored under that key names no one panel, and the agent's Windows build
+/// merges as without it — the remotes merged before the halves are split and the id
+/// computed, as the window builds it — rather than split the local input and suffix the
+/// id with `~apart` (#849 review).
+#[test]
+fn twins_on_the_remote_merge_on_windows_whatever_was_chosen_for_their_key() {
+    use lbm_layout::remote::{merge_remote, RemoteMonitor};
+    use lbm_layout::windows::populate_merged;
+
+    let local = Snapshot::new(
+        Some(edid(597.0, 336.0)),
+        size(2560.0, 1440.0),
+        0,
+        size(597.0, 336.0),
+        size(2560.0, 1440.0),
+        size(96.0, 96.0),
+    )
+    .build();
+    let key = local.edid.as_ref().unwrap().panel_key().unwrap();
+    let twin = |id: &str, x: i32| RemoteMonitor {
+        id: id.to_owned(),
+        connector: id.to_owned(),
+        name: id.to_owned(),
+        panel_key: Some(key.clone()),
+        pnp_code: Some("SAM1234".to_owned()),
+        x,
+        width: 2560,
+        height: 1440,
+        scale: 1.0,
+        attached: true,
+        width_mm: 597.0,
+        height_mm: 336.0,
+        ..RemoteMonitor::default()
+    };
+    let twins = [twin("A", 0), twin("B", 2560)];
+    let build = |kept_apart: bool| {
+        let mut layout = Layout::new(LayoutOptions::default());
+        if kept_apart {
+            layout.set_keep_inputs_separate(&key, true);
+        }
+        populate_merged(
+            &mut layout,
+            DpiAwareness::PerMonitorAware,
+            std::slice::from_ref(&local),
+            |layout| merge_remote(layout, "laptop-id", "laptop", &twins),
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        let mut monitors: Vec<(String, Vec<String>, String)> = layout
+            .monitors()
+            .iter()
+            .map(|m| (m.id.clone(), m.sources.clone(), m.model.clone()))
+            .collect();
+        monitors.sort();
+        (layout.id.clone(), monitors)
+    };
+    let merged = build(false);
+    assert!(
+        merged.1.iter().any(|(_, sources, _)| sources.len() == 2),
+        "the local input takes one twin: {merged:?}"
+    );
+    let chosen = build(true);
+    assert!(!chosen.0.contains("~apart"), "{}", chosen.0);
+    assert_eq!(chosen, merged);
 }

@@ -123,7 +123,9 @@ impl Watch {
         // names now must still be the one found, or the one found has ended.
         let same = std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .is_ok_and(|comm| comm.trim_end_matches('\n') == running.process);
-        let Ok(fd) = AsyncFd::with_interest(fd, Interest::READABLE) else {
+        // SAFETY: the AsyncFd owns this OwnedFd: it stays open, and `as_raw_fd` returns
+        // the same descriptor, until the AsyncFd drops.
+        let Ok(fd) = (unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }) else {
             return Start::Refused;
         };
         Start::Watching(Watch(tokio::spawn(async move {

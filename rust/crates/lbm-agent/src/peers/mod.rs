@@ -491,8 +491,9 @@ pub struct Service {
     running: Option<Running>,
     /// Why the mode is on and yet not running (an identity file that cannot be read).
     failure: Option<String>,
-    /// This machine's screens, as last told: the manager starts with them.
-    displays: Vec<PeerDisplay>,
+    /// This machine's screens, as last told, and `None` before they were told once —
+    /// none at all being a list like any other: the manager starts with them.
+    displays: Option<Vec<PeerDisplay>>,
     notices: mpsc::UnboundedSender<Notice>,
     notices_rx: Option<mpsc::UnboundedReceiver<Notice>>,
     /// What this machine's hook last said it reads ([`Service::hook_reads_locks`]).
@@ -518,7 +519,7 @@ impl Service {
             settings,
             running: None,
             failure: None,
-            displays: Vec::new(),
+            displays: None,
             notices,
             notices_rx: Some(notices_rx),
             hook_reads_locks: false,
@@ -544,7 +545,7 @@ impl Service {
 
     /// This machine's screens, after a rebuild (or when the mode is turned on).
     pub fn local_displays(&mut self, displays: Vec<PeerDisplay>) {
-        self.displays = displays.clone();
+        self.displays = Some(displays.clone());
         if let Some(running) = &self.running {
             let _ = running.commands.send(Command::LocalDisplays(displays));
         }

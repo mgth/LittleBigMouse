@@ -64,6 +64,11 @@ pub fn receive_message(line: &str, client_id: ClientId, server: &ServerHandle, s
                 if let Some(shortcut) = unavailable {
                     server.send_to(client_id, &Event::ShortcutUnavailable { shortcut });
                 }
+                // The same: the backend came up before this client was there.
+                let backend = *shared.backend.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(backend) = backend {
+                    server.send_to(client_id, &Event::InputBackend { backend });
+                }
             }
             Command::Run => run(shared),
             Command::Stop => {
@@ -371,12 +376,18 @@ fn run(shared: &Shared) {
     // Nothing loaded: hooking here would grab the mice for an engine with no zones
     // to route between. The file path refused a Run that no Load had preceded; the
     // socket path never did, and it is the only one left.
+    //
+    // Every zone the Load accepted counts, the other machines' included: a master
+    // whose last screen of its own was switched away loads only a peer's zones, and
+    // those stay out of `zones` until the routing loop puts them in play
+    // (`ZonesLayout::set_remote_enterable`, which still asks for the connection and
+    // the drivable list). Asking `zones` here refused that layout for ever.
     if shared
         .engine
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .layout
-        .zones
+        .all_zones
         .is_empty()
     {
         refuse(shared, "no layout is loaded");
@@ -476,6 +487,39 @@ mod tests {
         // ...and Run requested hooking (pump_tid is 0 in the test, so the posted
         // WM_BREAK_LOOP is a no-op, but the desired state is set).
         assert!(shared.want_hook.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_layout_of_a_peers_zones_only_is_run() {
+        // The master's last output switched away: what is left is the peer's screen,
+        // out of play until the routing loop sees the peer connected and drivable.
+        const PEER_ONLY: &str = concat!(
+            r#"<ZonesLayout Algorithm="Strait" MaxTravelDistance="200"><MainZones>"#,
+            r#"<Zone Id="0" Name="There" Host="abcd" HostX="0" HostY="0"><PixelsBounds><Rect Left="0" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#,
+            r#"</MainZones></ZonesLayout>"#,
+        );
+        let shared = Shared::new();
+        assert!(load_and_run(&shared, PEER_ONLY));
+
+        let engine = shared.engine.lock().unwrap();
+        assert!(
+            engine.layout.zones.is_empty(),
+            "the peer's zone is not in play yet"
+        );
+        assert_eq!(engine.layout.all_zones.len(), 1);
+        drop(engine);
+        assert!(
+            shared.want_hook.load(Ordering::SeqCst),
+            "a loaded layout is run, whichever machine its zones are on"
+        );
+    }
+
+    #[test]
+    fn an_empty_layout_is_still_refused() {
+        const EMPTY: &str = r#"<ZonesLayout Algorithm="Strait" MaxTravelDistance="200"><MainZones></MainZones></ZonesLayout>"#;
+        let shared = Shared::new();
+        load_and_run(&shared, EMPTY);
+        assert!(!shared.want_hook.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -582,6 +626,24 @@ mod tests {
             agent.next("what was said before it came").await,
             Event::ShortcutUnavailable {
                 shortcut: "Ctrl+Alt+F9".to_string(),
+            }
+        );
+    }
+
+    /// The backend comes up while the hook starts, which is before its agent listens:
+    /// said only then, a fallback would never reach the window that has to show it.
+    #[tokio::test]
+    async fn a_client_arriving_later_hears_which_backend_routes() {
+        use lbm_ipc::protocol::Backend;
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        shared.report_backend(Backend::Portal);
+
+        let mut agent = crate::testing::Listening::to(shared).await;
+
+        assert_eq!(
+            agent.next("what was said before it came").await,
+            Event::InputBackend {
+                backend: Backend::Portal,
             }
         );
     }

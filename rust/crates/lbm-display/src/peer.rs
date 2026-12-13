@@ -86,14 +86,16 @@ pub fn remote_monitor_as(display: &PeerDisplay, form: IdForm) -> RemoteMonitor {
         connector: display.connector.clone(),
         name: display.name.clone(),
         panel_key: edid.as_ref().and_then(Edid::panel_key),
+        panel_identity: edid.as_ref().and_then(Edid::panel_identity),
         local_id,
         pnp_code,
         model_name: edid.as_ref().and_then(|e| non_empty(&e.model)),
         video_interface: edid.as_ref().and_then(|e| e.video_interface.clone()),
         edid_size_mm: edid
             .as_ref()
-            .map(|e| (e.physical_width, e.physical_height))
+            .map(Edid::image_size_mm)
             .filter(|&(w, h)| w > 0.0 && h > 0.0),
+        rejected_size_mm: edid.as_ref().and_then(Edid::rejected_size_mm),
         x: display.x,
         y: display.y,
         width: display.width,
@@ -120,6 +122,28 @@ pub fn merge_peer(
     displays: &[PeerDisplay],
 ) {
     merge_peer_as(layout, machine_id, machine_name, displays, IdForm::HERE);
+}
+
+/// Several machines' screens merged into `layout`, in the order given, their twins
+/// weighed together ([`remote::merge_remotes`]): what the agent and the window merge
+/// the machines in play with, so that which is merged first decides nothing (#849
+/// review). Each is `(machine_id, machine_name, displays)`.
+pub fn merge_peers(layout: &mut Layout, machines: &[(&str, &str, &[PeerDisplay])]) {
+    let remotes: Vec<Vec<RemoteMonitor>> = machines
+        .iter()
+        .map(|(_, _, displays)| {
+            displays
+                .iter()
+                .map(|display| remote_monitor_as(display, IdForm::HERE))
+                .collect()
+        })
+        .collect();
+    let batches: Vec<(&str, &str, &[RemoteMonitor])> = machines
+        .iter()
+        .zip(&remotes)
+        .map(|(&(id, name, _), remotes)| (id, name, &remotes[..]))
+        .collect();
+    remote::merge_remotes(layout, &batches);
 }
 
 /// [`merge_peer`] on a machine whose monitor ids have the form `form`.

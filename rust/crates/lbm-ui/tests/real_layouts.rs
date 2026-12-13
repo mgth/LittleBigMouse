@@ -67,6 +67,7 @@ fn linux_monitor(v: &Value) -> LinuxMonitor {
             physical_width: e["PhysicalWidth"].as_f64().unwrap(),
             physical_height: e["PhysicalHeight"].as_f64().unwrap(),
             video_interface: s(&e["VideoInterface"]),
+            rejected_size_mm: None,
         }),
     };
     LinuxMonitor {

@@ -8,8 +8,11 @@
 //! the window redraws from the model, which both share.
 //!
 //! The update check's notices are the icon's balloon (a toast on Windows 10 and 11); a
-//! click on one comes back as `NIN_BALLOONUSERCLICK`. Without an icon — the user hid it —
-//! there is nowhere to show them, and they are only logged.
+//! click on one comes back as `NIN_BALLOONUSERCLICK`. One at a time: the click does not
+//! say which balloon, so the next waits for `NIN_BALLOONTIMEOUT`, `NIN_BALLOONHIDE` or the
+//! click. Windows may queue a balloon it accepted: the check hears a notice was told only
+//! on `NIN_BALLOONSHOW` (or a click). Without an icon — the user hid it — there is nowhere
+//! to show them, and they are only logged.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -25,7 +28,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -229,7 +233,17 @@ fn refresh(window: HWND) -> bool {
     done
 }
 
-/// Shows the notice waiting in the model as the icon's balloon.
+/// `f` on the tray's model, if there is a tray.
+fn with_model(f: impl FnOnce(&mut TrayModel)) {
+    TRAY.with(|tray| {
+        if let Some(tray) = tray.borrow().as_ref() {
+            f(&mut tray.model.lock().unwrap_or_else(|p| p.into_inner()));
+        }
+    });
+}
+
+/// Shows the notice waiting in the model as the icon's balloon, unless one is still on
+/// screen ([`TrayModel::next_notice`]).
 fn show_notice(window: HWND) {
     TRAY.with(|tray| {
         let tray = tray.borrow();
@@ -237,7 +251,7 @@ fn show_notice(window: HWND) {
             return;
         };
         let mut model = tray.model.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(notice) = model.take_notice() else {
+        let Some(notice) = model.next_notice() else {
             return;
         };
         if !tray.shown {
@@ -262,7 +276,9 @@ fn show_notice(window: HWND) {
         fill(&mut data.szInfoTitle, &notice.title);
         fill(&mut data.szInfo, &notice.text);
         // SAFETY: a filled NOTIFYICONDATAW of this window's icon.
-        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            model.notice_shown(notice);
+        } else {
             eprintln!("[lbm-agent] {}: {} (not shown)", notice.title, notice.text);
         }
     });
@@ -326,14 +342,15 @@ unsafe extern "system" fn window_procedure(
         WM_TRAY => match lparam.0 as u32 {
             WM_LBUTTONUP => act(Action::Open),
             WM_RBUTTONUP => menu(window),
-            NIN_BALLOONUSERCLICK => TRAY.with(|tray| {
-                if let Some(tray) = tray.borrow().as_ref() {
-                    tray.model
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .notice_clicked();
-                }
-            }),
+            NIN_BALLOONSHOW => with_model(|model| model.notice_displayed()),
+            NIN_BALLOONUSERCLICK => {
+                with_model(|model| model.notice_clicked());
+                show_notice(window);
+            }
+            NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE => {
+                with_model(|model| model.notice_gone());
+                show_notice(window);
+            }
             _ => {}
         },
         WM_REDRAW => {
@@ -341,13 +358,16 @@ unsafe extern "system" fn window_procedure(
         }
         WM_NOTICE => show_notice(window),
         _ if Some(msg) == taskbar_created => {
-            // Explorer restarted: it has forgotten the icon, whatever we believed.
+            // Explorer restarted: it has forgotten the icon, whatever we believed, and
+            // any balloon with it.
             TRAY.with(|tray| {
                 if let Some(tray) = tray.borrow_mut().as_mut() {
                     tray.shown = false;
                 }
             });
+            with_model(|model| model.notice_gone());
             refresh(window);
+            show_notice(window);
         }
         WM_CLOSE => {
             notify(window, NIM_DELETE);

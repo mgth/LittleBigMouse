@@ -7,9 +7,13 @@
          (e.g. 5.4.1.12 = 12 commits after v5.4.1) so the About window
          distinguishes dev builds from releases.
        HLab submodules keep their own <Version> (a csproj property wins over
-       this file). Bump this value when tagging a release. -->
+       this file). Bump this value when tagging a release.
+       On this branch it must stay in the 6.x line even between releases: a build
+       off a tag takes it as its version, and the update check offers only releases
+       of the build's own major (docs/release-naming.md). A 5.x number here made
+       every untagged 6.x build offer the C# 5.x installer as its update. -->
   <PropertyGroup>
-    <Version>5.6.0</Version>
+    <Version>6.0.0</Version>
 
     <!-- Common compiler policy. Individual projects may keep a documented
          exception while the warning baseline is being reduced. -->

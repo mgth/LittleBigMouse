@@ -86,6 +86,9 @@ pub struct Shared {
     /// Kept because the answer can come before anybody listens: the portal's arrives
     /// while the hook is starting, and it is not asked again.
     pub rescue_unavailable: Mutex<Option<String>>,
+    /// The backend this hook routes with, once one is up (Linux). Kept for the same
+    /// reason: it comes up while the hook is starting, before anybody listens.
+    pub backend: Mutex<Option<lbm_ipc::protocol::Backend>>,
     /// How many times a `Load` has asked for the hook to come down. Taking it down
     /// tears the mouse, focus, desktop and display hooks apart and destroys the
     /// display window, so a `Load` that is immediately followed by a `Run` skips it —
@@ -159,6 +162,7 @@ impl Shared {
             rescue_refused_by_desktop: Mutex::new(None),
             letters: Mutex::new(Default::default()),
             rescue_unavailable: Mutex::new(None),
+            backend: Mutex::new(None),
             unhook_requests: AtomicU32::new(0),
             // C++ Hooker defaults, until a layout overrides them.
             priority: AtomicU8::new(Priority::Normal.as_u8()),
@@ -226,6 +230,13 @@ impl Shared {
         if let Some(shortcut) = refused {
             self.say_refused(&shortcut);
         }
+    }
+
+    /// `backend` is up and is what routes from now on: remembered for whoever connects
+    /// later, and said to whoever is listening now.
+    pub fn report_backend(&self, backend: lbm_ipc::protocol::Backend) {
+        *self.backend.lock().unwrap_or_else(|p| p.into_inner()) = Some(backend);
+        self.broadcast(&Event::InputBackend { backend });
     }
 
     /// `shortcut` could not be armed: remembered for whoever connects later, and said

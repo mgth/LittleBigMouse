@@ -12,7 +12,7 @@ This file doubles as the project's code signing policy, which the SignPath Found
 | --- | --- | --- |
 | Author | anyone | Open a pull request. Authors cannot merge their own work or trigger a signature. |
 | Reviewer | [@mgth](https://github.com/mgth) | Approve and merge pull requests into `master`. |
-| Approver | [@mgth](https://github.com/mgth) | Push a `v*` tag and approve the signing request in SignPath. |
+| Approver | [@mgth](https://github.com/mgth) | Push an `lbm-*` tag (see [docs/release-naming.md](docs/release-naming.md)) and approve the signing request in SignPath. |
 
 Multi-factor authentication is required on the GitHub and SignPath accounts of everyone holding a Reviewer or Approver role.
 
@@ -49,7 +49,7 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
    - `SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG`
    - `SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG`
 
-`SIGNPATH_PROJECT_SLUG` is the switch. While it is unset, a `v*` tag drafts the unsigned installer exactly as it did before; once it is set, the signed release job takes over and the unsigned path stands down. Nothing has to be merged or reverted on the day the SignPath application is approved.
+`SIGNPATH_PROJECT_SLUG` is the switch. While it is unset, an `lbm-*` tag drafts the unsigned installer exactly as it did before; once it is set, the signed release job takes over and the unsigned path stands down. Nothing has to be merged or reverted on the day the SignPath application is approved.
 
 ## What the tag build does
 
@@ -57,7 +57,7 @@ Signing the setup `.exe` alone would leave the binaries inside it unsigned, and 
 
 Both stages fail closed: the workflow asserts that `lbm-app.exe`, `lbm-agent.exe`, `LittleBigMouse.Hook.exe`, `lbm-service.exe`, `lbm-inject.exe` and the installer each carry a `Valid` signature whose simple publisher name is exactly `SignPath Foundation`. A signing request that comes back successful without having signed those files stops the release.
 
-The draft release carries the installer and nothing else, deliberately: the updater of the C# application (5.x) downloads `assets[0]` and reads the release name as a version, so an extra asset sorting ahead of it would be handed to existing users in place of the setup program.
+The draft release carries the installer and nothing else. The 6.x updater installs the file named `LittleBigMouse_<version>.exe` and no other, so a release without it is never offered as an update; a release of a later major is only announced, by its page, whatever it carries. The installed 5.x cannot read a 6.x release's name or tag (`lbm-6.0.0`, `LittleBigMouse 6.0.0`) and offer it to nobody; 4.x to 5.3.0 do read its first file before its name, and fail outright on a release that has none. See docs/release-naming.md.
 
 ## Verifying a download
 

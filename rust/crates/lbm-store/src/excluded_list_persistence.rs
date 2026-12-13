@@ -45,6 +45,11 @@ impl<F: Fn() -> PathBuf> ExcludedListPersistence<F> {
         }
     }
 
+    /// The file the list is read from and written to, now.
+    pub fn file(&self) -> PathBuf {
+        (self.excluded_list_file)()
+    }
+
     /// C# `ExcludedListPersistence.AppliedDefaultsVersion`: the top-up version already
     /// applied, read from the store at load time and to be round-tripped into every
     /// global-options write (it is not part of the options model) so the one-time
@@ -90,22 +95,8 @@ impl<F: Fn() -> PathBuf> ExcludedListPersistence<F> {
             return Ok(());
         }
 
-        // An empty line is nothing, a ':' line is a comment, everything else is an
-        // exclusion — the split the daemon used to make for itself, and which this is
-        // now the only implementation of: what comes out of here is what the daemon is
-        // handed, so the list the user edits and the list that filters are one list.
-        let bytes = fs::read(&file)?;
-        let mut comments = Vec::new();
-        for line in read_lines(&decode_text(&bytes)) {
-            if line.starts_with(':') {
-                comments.push(line.to_owned());
-                continue;
-            }
-            if line.is_empty() {
-                continue;
-            }
-            list.push(line.to_owned());
-        }
+        let (entries, comments) = parse(&fs::read(&file)?);
+        list.extend(entries);
         self.comments = comments;
 
         self.migrate_defaults(store, list, global, &file);
@@ -187,6 +178,34 @@ impl<F: Fn() -> PathBuf> ExcludedListPersistence<F> {
         dto.excluded_defaults_version = self.applied_defaults_version;
         let _ = store.write_global_options(dto);
     }
+}
+
+/// The exclusions in `file`, read and nothing else: no seeding, no top-up, no write.
+///
+/// For a reader that is not the list's owner — the window shows the list the agent
+/// filters with, and must leave the file and the global options as the agent left them
+/// (#849 review: a window refresh through [`ExcludedListPersistence::load`] took the
+/// top-up as pending and wrote a fresh `options.json` over the agent's). Fails when the
+/// file cannot be read, a missing file included.
+pub fn read_excluded_list(file: &Path) -> io::Result<Vec<String>> {
+    Ok(parse(&fs::read(file)?).0)
+}
+
+/// An empty line is nothing, a ':' line is a comment, everything else is an exclusion —
+/// the split the daemon used to make for itself, and which this is now the only
+/// implementation of: what comes out of here is what the daemon is handed, so the list
+/// the user edits and the list that filters are one list.
+fn parse(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut comments = Vec::new();
+    for line in read_lines(&decode_text(bytes)) {
+        if line.starts_with(':') {
+            comments.push(line.to_owned());
+        } else if !line.is_empty() {
+            entries.push(line.to_owned());
+        }
+    }
+    (entries, comments)
 }
 
 /// The lines of a text as C# `File.ReadAllLines` returns them (`StreamReader.ReadLine`):

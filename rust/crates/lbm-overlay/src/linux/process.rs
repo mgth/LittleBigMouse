@@ -187,8 +187,10 @@ impl Backend for Native {
     fn present(&mut self, bands: &[Band]) -> Result<(), String> {
         super::validate(bands)?;
         if self.session.is_none() {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let mut command = std::process::Command::new(exe);
+            // The running image, not current_exe(): once a rebuild has replaced the file,
+            // current_exe() names "<exe> (deleted)" and spawning it fails while the window
+            // that asks for the overlay is still up.
+            let mut command = std::process::Command::new("/proc/self/exe");
             command.arg("--screen-overlay-host");
             self.session = Some(Session::start(command, self.waker.clone())?);
         }

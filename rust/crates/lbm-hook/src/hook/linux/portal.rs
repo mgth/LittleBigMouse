@@ -130,6 +130,7 @@ async fn run_async(shared: &'static Shared) -> bool {
     };
 
     eprintln!("[LittleBigMouse.Hook] portal backend running");
+    shared.report_backend(lbm_ipc::protocol::Backend::Portal);
 
     let mut reconcile = tokio::time::interval(std::time::Duration::from_millis(100));
     let mut enabled = false;

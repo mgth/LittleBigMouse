@@ -129,6 +129,16 @@ impl Layout {
         }
     }
 
+    /// Sets [`MonitorModel::unchecked_stored_size`], store bookkeeping as
+    /// [`Self::set_unresolved_stored_size`] is.
+    ///
+    /// [`MonitorModel::unchecked_stored_size`]: super::MonitorModel::unchecked_stored_size
+    pub fn set_unchecked_stored_size(&mut self, pnp_code: &str, size: Option<(f64, f64)>) {
+        if let Some(model) = self.models.iter_mut().find(|m| m.pnp_code == pnp_code) {
+            model.unchecked_stored_size = size;
+        }
+    }
+
     /// Edits a model's physical size and name. A change of width, height or
     /// borders marks the model — hence its monitors and the layout — unsaved; a
     /// border change is mirrored onto every monitor of the model that does not

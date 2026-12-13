@@ -16,11 +16,7 @@ pub(crate) fn prepare(
             "Scale adjustment is not supported on Windows; disable it before applying.".into(),
         );
     }
-    let mut edited = layout.clone();
-    document.apply(&mut edited);
-    // Stop may have happened after the frontend read its document. Applying positions
-    // must not resurrect that old Enabled flag when the saved layout is rebuilt.
-    edited.options.enabled = layout.options.enabled;
+    let edited = crate::world::positions_from(layout, document);
     let wanted = edited
         .compute_pixel_locations_from_physical(false)
         .into_iter()
@@ -71,6 +67,32 @@ mod tests {
         }
         layout.set_locations_from_system_configuration(true);
         layout
+    }
+
+    /// The document's own options are applied with its positions (#849 review: LoopX
+    /// was acknowledged and not saved); what the agent keeps — preferences, the excluded
+    /// list, Enabled, saved after the frontend read it — stays.
+    #[test]
+    fn the_documents_layout_options_are_applied_and_the_agents_kept() {
+        let mut current = layout();
+        let mut wanted = current.clone();
+        wanted.edit_options(|o| {
+            o.loop_x = !o.loop_x;
+            o.algorithm = "Cross".into();
+        });
+        let read = LayoutDocument::of(&wanted);
+        current.options.enabled = !current.options.enabled;
+        current.options.excluded_list = vec!["game.exe".into()];
+        current.options.start_minimized = !current.options.start_minimized;
+        let (edited, _) = prepare(&current, &read, false).unwrap();
+        assert_eq!(edited.options.loop_x, wanted.options.loop_x);
+        assert_eq!(edited.options.algorithm, "Cross");
+        assert_eq!(edited.options.enabled, current.options.enabled);
+        assert_eq!(edited.options.excluded_list, current.options.excluded_list);
+        assert_eq!(
+            edited.options.start_minimized,
+            current.options.start_minimized
+        );
     }
 
     #[test]

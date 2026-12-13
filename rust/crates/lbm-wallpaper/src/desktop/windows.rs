@@ -54,12 +54,11 @@ fn read() -> windows::core::Result<Vec<Entry>> {
         };
         let color = desktop.GetBackgroundColor()?.0;
         let color = [color as u8, (color >> 8) as u8, (color >> 16) as u8, 255];
-        // The shell paints slot k on another monitor than the one its path names
-        // (crate::slots): read every slot in place, failures kept as holes, then give each
-        // monitor the image of the slot painted on it. A snapshot with a hole would leave
-        // that monitor and the one its slot paints out of the answer; a lookup that fails
-        // once usually succeeds a moment later, so read again, and if it still does not,
-        // fail the whole reading: the agent then keeps its previous answer instead of
+        // The shell paints the image written through a path on the monitor that path
+        // names (crate::slots): each monitor gets the image of its own slot. A snapshot
+        // with a hole would leave that monitor out of the answer; a lookup that fails once
+        // usually succeeds a moment later, so read again, and if it still does not, fail
+        // the whole reading: the agent then keeps its previous answer instead of
         // publishing one with screens missing.
         let active = usize::try_from(GetSystemMetrics(SM_CMONITORS)).unwrap_or(0);
         let mut plan = None;
@@ -88,11 +87,11 @@ fn read() -> windows::core::Result<Vec<Entry>> {
             }
         };
         let entries = plan
-            .pairs
+            .slots
             .into_iter()
-            .map(|(filed, painted)| {
-                let r = painted.rect;
-                let path = filed.image.unwrap_or_default();
+            .map(|slot| {
+                let r = slot.rect;
+                let path = slot.image.unwrap_or_default();
                 Entry {
                     bounds: Rect::new(
                         r.left.into(),

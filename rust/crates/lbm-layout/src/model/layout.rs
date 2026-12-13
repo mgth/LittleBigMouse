@@ -74,6 +74,10 @@ pub struct Layout {
     pub(crate) models: Vec<MonitorModel>,
     pub(crate) monitors: Vec<Monitor>,
     pub(crate) sources: Vec<PhysicalSource>,
+    /// What is remembered of the panels shared with other machines: set by whoever
+    /// builds the layout, before the remotes are merged, which reads it
+    /// ([`super::PanelMemory`]). Not part of the profile.
+    pub panels: super::PanelMemory,
     published: Published,
     pub(crate) saved: bool,
 }
@@ -88,6 +92,7 @@ impl Layout {
             models: Vec::new(),
             monitors: Vec::new(),
             sources: Vec::new(),
+            panels: super::PanelMemory::new(),
             published: Published::default(),
             saved: false,
         }
@@ -226,13 +231,26 @@ impl Layout {
     /// its active source is turned `n` quarter turns, sorted with the
     /// invariant-culture comparer (stable), joined with `+`. This is the key the
     /// layout is stored under.
+    ///
+    /// A half of a panel whose inputs are kept apart is `<id>~apart` (multi-PC, not in
+    /// C#): with the other machine away it is the same monitor, by its id, as the whole
+    /// panel, and the layout without the suffix would be the whole panel's, its profile
+    /// with it. A scale or a place saved on the half would then be the whole panel's
+    /// once merged again, as its model would were it not [split](super::split_model_code).
     pub fn compute_id(&self) -> String {
         let mut ids: Vec<String> = self
             .monitors
             .iter()
-            .map(|m| match self.orientation(m).unwrap_or(0) {
-                0 => m.id.clone(),
-                o => format!("{}_{o}", m.id),
+            .map(|m| {
+                let id = if super::panel_model_code(&m.model) == m.model {
+                    m.id.clone()
+                } else {
+                    format!("{}~apart", m.id)
+                };
+                match self.orientation(m).unwrap_or(0) {
+                    0 => id,
+                    o => format!("{id}_{o}"),
+                }
             })
             .collect();
         ids.sort_by(|a, b| invariant_compare(a, b));

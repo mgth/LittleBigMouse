@@ -1,19 +1,18 @@
-//! The two monitor orders behind Windows' per-monitor wallpaper.
+//! Windows' per-monitor wallpaper slots, read in filing order.
 //!
-//! `IDesktopWallpaper` files an image under the slot of the device path it is written
-//! through (the `GetMonitorDevicePathAt` order), but it paints slot `k` on the k-th monitor
-//! of another order: the primary first, then the others in filing order. On a layout whose
-//! primary is not the first enumerated monitor (a portrait screen on DP at the left, the
-//! landscape primary on HDMI at the right) every image lands one screen off and the desktop
-//! shows the screens swapped. Reported, and the order established on that two-monitor
-//! layout, by yinlichaoxi007 in mgth/LittleBigMouse#789.
+//! `IDesktopWallpaper` lists one slot per monitor device path (`GetMonitorDevicePathAt`) and
+//! paints the image written through a path on the monitor that path names. The enumeration
+//! order is only how the shell lists its slots: there is no second order to compensate for.
 //!
-//! Both ends use the same pairing: the writer files each image under the slot that paints
-//! its screen; the reader attributes a slot's image to the screen it is painted on.
+//! Measured on Windows 11 26100 with two monitors, one colour written through each path
+//! and the screen read back: with the primary listed first, then with the other monitor
+//! made primary so that it is listed second, every colour showed on the monitor of its own
+//! path. This module used to pair slot `k` with the k-th monitor of "the primary first,
+//! then filing order" (mgth/LittleBigMouse#789); on the second layout that swaps the two
+//! screens (mgth/LittleBigMouse#850).
 //!
-//! The pairing is positional, so a slot whose lookup failed keeps its position as a hole:
-//! dropping it would shift every later slot by one and send an image to a monitor nobody
-//! configured. A pair that touches a hole is left out of [`Plan::pairs`].
+//! A slot whose lookup failed is kept as a hole rather than forgotten: it may be an active
+//! monitor, and a snapshot with a hole is not [`Plan::complete`].
 //!
 //! Pure and platform-free, so it is tested on any host; the COM calls live with their
 //! callers.
@@ -30,10 +29,6 @@ pub struct SlotRect {
 impl SlotRect {
     fn is_empty(self) -> bool {
         self.right <= self.left || self.bottom <= self.top
-    }
-
-    fn is_origin(self) -> bool {
-        self.left == 0 && self.top == 0
     }
 }
 
@@ -70,33 +65,23 @@ impl SlotRead {
     }
 }
 
-/// The pairing of one snapshot.
+/// The snapshot of one read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// `(filed, painted)`: the image filed under `filed.path` is painted on `painted.rect`.
-    /// Only the pairs where both slots were read.
-    pub pairs: Vec<(Slot, Slot)>,
+    /// Every slot that was read and is on the desktop, in filing order: the image of a
+    /// slot is the one its own monitor shows.
+    pub slots: Vec<Slot>,
     /// False when some active monitor could not be read.
     pub complete: bool,
 }
 
-/// For each filing index, the filing index of the slot it is painted on: the primary (the
-/// monitor at the origin of the virtual desktop) first, the rest in filing order. Identity
-/// when the primary is already first, or when no monitor sits at the origin.
-pub fn paint_order(primary: Option<usize>, len: usize) -> Vec<usize> {
-    let mut painted = Vec::with_capacity(len);
-    painted.extend(primary.filter(|&p| p < len));
-    painted.extend((0..len).filter(|&i| Some(i) != primary));
-    painted
-}
-
-/// Pairs every filed slot with the slot the shell paints it on.
+/// Keeps every readable slot of the desktop, in filing order.
 ///
 /// `active_monitors` (the desktop monitor count, `SM_CMONITORS`) tells an unreadable slot
 /// that is an active monitor from a stale entry: when every active monitor was read, the
 /// unreadable ones are not on the desktop and drop out; when exactly the unreadable ones are
-/// missing, they stay as holes. Any other count, or holes among which the primary cannot be
-/// placed, make the snapshot unusable: `None`.
+/// missing, they are holes and the plan is not complete. Any other count makes the snapshot
+/// unusable: `None`.
 pub fn plan(reads: &[SlotRead], active_monitors: usize) -> Option<Plan> {
     let known = reads
         .iter()
@@ -133,26 +118,9 @@ pub fn plan(reads: &[SlotRead], active_monitors: usize) -> Option<Plan> {
         return None;
     }
 
-    let holes = active.iter().filter(|s| s.is_none()).count();
-    let primary = match active
-        .iter()
-        .position(|s| s.is_some_and(|s| s.rect.is_origin()))
-    {
-        Some(p) => Some(p),
-        // No readable slot at the origin: the primary is a hole, placeable if it is the only one.
-        None if holes == 1 => active.iter().position(Option::is_none),
-        None if holes > 1 => return None,
-        None => None,
-    };
-
-    let painted = paint_order(primary, active.len());
-    let pairs = (0..active.len())
-        .filter_map(|i| Some((active[i]?.clone(), active[painted[i]]?.clone())))
-        .collect();
-
     Some(Plan {
-        pairs,
-        complete: holes == 0,
+        slots: active.iter().flatten().map(|s| (*s).clone()).collect(),
+        complete: active.iter().all(Option::is_some),
     })
 }
 
@@ -183,33 +151,50 @@ mod tests {
         SlotRead::from_parts(Some(path.into()), Some(rect), Some(format!("{path}.png")))
     }
 
-    fn pairs(plan: &Plan) -> Vec<(&str, &str)> {
-        plan.pairs
-            .iter()
-            .map(|(f, p)| (f.path.as_str(), p.path.as_str()))
-            .collect()
+    fn paths(plan: &Plan) -> Vec<&str> {
+        plan.slots.iter().map(|s| s.path.as_str()).collect()
     }
 
     #[test]
-    fn primary_not_first_swaps_the_pair() {
+    fn a_primary_listed_second_keeps_filing_order() {
+        // The layout that was written swapped: nothing is reordered around the primary.
         let plan = plan(&[active("L", LEFT), active("P", PRIMARY)], 2).unwrap();
-        assert_eq!(pairs(&plan), [("L", "P"), ("P", "L")]);
+        assert_eq!(paths(&plan), ["L", "P"]);
         assert!(plan.complete);
     }
 
     #[test]
-    fn primary_first_is_identity() {
-        let plan = plan(&[active("P", PRIMARY), active("L", LEFT)], 2).unwrap();
-        assert_eq!(pairs(&plan), [("P", "P"), ("L", "L")]);
+    fn a_primary_in_the_middle_keeps_filing_order() {
+        let reads = [active("L", LEFT), active("P", PRIMARY), active("R", RIGHT)];
+        let plan = plan(&reads, 3).unwrap();
+        assert_eq!(paths(&plan), ["L", "P", "R"]);
+        assert!(plan.complete);
     }
 
     #[test]
-    fn a_failed_lookup_keeps_its_position() {
-        // Filing L, R, P → painting P, L, R. Dropping R would pair L with P and P with L:
-        // P's slot, painted on R, would receive L's image.
+    fn a_slot_keeps_its_own_rectangle_and_image() {
+        let plan = plan(&[active("L", LEFT), active("P", PRIMARY)], 2).unwrap();
+        assert_eq!(plan.slots[0].rect, LEFT);
+        assert_eq!(plan.slots[0].image.as_deref(), Some("L.png"));
+        assert_eq!(plan.slots[1].rect, PRIMARY);
+        assert_eq!(plan.slots[1].image.as_deref(), Some("P.png"));
+    }
+
+    #[test]
+    fn a_failed_lookup_is_a_hole() {
         let reads = [active("L", LEFT), SlotRead::Unknown, active("P", PRIMARY)];
         let plan = plan(&reads, 3).unwrap();
-        assert_eq!(pairs(&plan), [("L", "P")]);
+        assert_eq!(paths(&plan), ["L", "P"]);
+        assert!(!plan.complete);
+    }
+
+    #[test]
+    fn several_holes_keep_the_slots_that_were_read() {
+        // No readable slot at the origin and two holes: unusable while the primary had to
+        // be placed among them, fine now that every slot stands for its own monitor.
+        let reads = [SlotRead::Unknown, active("R", RIGHT), SlotRead::Unknown];
+        let plan = plan(&reads, 3).unwrap();
+        assert_eq!(paths(&plan), ["R"]);
         assert!(!plan.complete);
     }
 
@@ -217,7 +202,24 @@ mod tests {
     fn a_stale_entry_drops_out_when_every_active_monitor_was_read() {
         let reads = [active("L", LEFT), SlotRead::Unknown, active("P", PRIMARY)];
         let plan = plan(&reads, 2).unwrap();
-        assert_eq!(pairs(&plan), [("L", "P"), ("P", "L")]);
+        assert_eq!(paths(&plan), ["L", "P"]);
+        assert!(plan.complete);
+    }
+
+    #[test]
+    fn stale_entries_that_fail_their_lookup_leave_a_complete_plan() {
+        // Seen on Windows 11 26100: two monitors on the desktop and four more the shell
+        // remembers, each answering `GetMonitorRECT` with `E_FAIL`.
+        let reads = [
+            active("P", PRIMARY),
+            active("R", RIGHT),
+            SlotRead::Unknown,
+            SlotRead::Unknown,
+            SlotRead::Unknown,
+            SlotRead::Unknown,
+        ];
+        let plan = plan(&reads, 2).unwrap();
+        assert_eq!(paths(&plan), ["P", "R"]);
         assert!(plan.complete);
     }
 
@@ -237,7 +239,9 @@ mod tests {
             ),
             active("P", PRIMARY),
         ];
-        assert_eq!(pairs(&plan(&reads, 2).unwrap()), [("L", "P"), ("P", "L")]);
+        let plan = plan(&reads, 2).unwrap();
+        assert_eq!(paths(&plan), ["L", "P"]);
+        assert!(plan.complete);
     }
 
     #[test]
@@ -247,17 +251,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_primary_is_placed_when_it_is_the_only_hole() {
-        // Filing L, P, R → painting P, L, R: only R pairs two readable slots.
-        let reads = [active("L", LEFT), SlotRead::Unknown, active("R", RIGHT)];
-        let plan = plan(&reads, 3).unwrap();
-        assert_eq!(pairs(&plan), [("R", "R")]);
-    }
-
-    #[test]
-    fn paint_order_puts_the_primary_first() {
-        assert_eq!(paint_order(Some(2), 3), [2, 0, 1]);
-        assert_eq!(paint_order(Some(0), 3), [0, 1, 2]);
-        assert_eq!(paint_order(None, 2), [0, 1]);
+    fn nothing_on_the_desktop_is_unusable() {
+        assert_eq!(plan(&[], 0), None);
+        assert_eq!(plan(&[SlotRead::Unknown], 0), None);
     }
 }

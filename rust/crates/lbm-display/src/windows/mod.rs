@@ -161,6 +161,16 @@ pub fn discover() -> Result<DisplayTree, DiscoveryError> {
     DisplayTree::assemble(sys::read())
 }
 
+/// The device tree and its [`display_signature`], from one read of the system: the
+/// signature describes the tree it comes with, never another enumeration that could see
+/// a dock changed meanwhile (#849 review).
+#[cfg(windows)]
+pub fn discover_with_signature() -> Result<(DisplayTree, String), DiscoveryError> {
+    let raw = sys::read();
+    let signature = display_signature(&raw.monitor_infos);
+    DisplayTree::assemble(raw).map(|tree| (tree, signature))
+}
+
 /// [`display_signature`] of this machine now.
 #[cfg(windows)]
 pub fn current_display_signature() -> String {

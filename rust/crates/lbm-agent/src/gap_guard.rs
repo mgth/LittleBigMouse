@@ -19,7 +19,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use indexmap::IndexMap;
 use lbm_layout::geo::dotnet;
@@ -92,8 +91,9 @@ pub fn compute_shifts(monitors: &[LinuxMonitor]) -> IndexMap<String, (i32, i32)>
 
 /// The prologue's plan over the enabled outputs and the journal as it stands: the
 /// journal to write, and the `kscreen-doctor` arguments; `None` when nothing moves.
-/// Entries already journaled keep their original positions (the engine restarted while
-/// gapped, or an output was plugged mid-run: the live geometry is the gapped one).
+/// Entries already journaled keep their original positions while their output is still
+/// where the gap put it (the engine restarted while gapped, or an output was plugged
+/// mid-run: the live geometry is the gapped one); one the output left is dropped.
 pub fn plan_apply(
     enabled: &[LinuxMonitor],
     journal: &[GapEntry],
@@ -102,8 +102,20 @@ pub fn plan_apply(
     if shifts.is_empty() {
         return None;
     }
+    // An entry is the original of an output still where the gap put it. One the output
+    // left — the user, or a topology Apply after a restore that was not confirmed, moved
+    // it — no longer says where it belongs: kept, the next epilogue would undo the new
+    // position (#867 review). Its live position is the original now, journaled below if
+    // it moves again. An output not enabled now keeps its entry, for when it is back.
     let mut entries: IndexMap<String, GapEntry> = journal
         .iter()
+        .filter(|e| {
+            enabled
+                .iter()
+                .rev()
+                .find(|m| m.connector_name == e.name)
+                .is_none_or(|m| (r(m.logical_x), r(m.logical_y)) == (e.applied_x, e.applied_y))
+        })
         .map(|e| (e.name.clone(), e.clone()))
         .collect();
     let mut args = Vec::new();
@@ -160,10 +172,22 @@ pub fn plan_restore(journal: &[GapEntry], monitors: &[LinuxMonitor]) -> Vec<Stri
 }
 
 /// The prologue and epilogue, over a journal file and a way to run `kscreen-doctor`.
+///
+/// A clone is the same guard: the epilogue runs off the event loop, on positions read
+/// as they are then ([`crate::world::AgentWorld::restore_after_engine`]), and the
+/// prologue on it. One at a time, under one lock, which also holds the number of the
+/// last prologue: an epilogue that waited for the outputs while the engine started again
+/// would otherwise take the new gaps away ([`Self::restore_since`]).
+#[derive(Clone)]
 pub struct GapGuard {
     journal: PathBuf,
     /// Gaps are needed at all: a Wayland Plasma session where the hook uses the portal.
     needed: bool,
+    /// Prologues run so far, under the lock every write to the outputs takes.
+    prologues: std::sync::Arc<std::sync::Mutex<u64>>,
+    /// The same number, read without the lock: the event loop asks it while a worker
+    /// may hold the lock for a whole `kscreen-doctor` (#849 review: 650 ms).
+    counted: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl GapGuard {
@@ -173,7 +197,38 @@ impl GapGuard {
         GapGuard {
             journal,
             needed: is_wayland_kde() && !evdev_likely_active(),
+            prologues: std::sync::Arc::default(),
+            counted: std::sync::Arc::default(),
         }
+    }
+
+    /// A guard over `journal`, needed or not as said: what a test drives.
+    pub fn new(journal: PathBuf, needed: bool) -> Self {
+        GapGuard {
+            journal,
+            needed,
+            prologues: std::sync::Arc::default(),
+            counted: std::sync::Arc::default(),
+        }
+    }
+
+    /// Gaps are opened at all here.
+    pub fn needed(&self) -> bool {
+        self.needed
+    }
+
+    /// A journal is there: outputs may be gapped, and an epilogue has work.
+    pub fn journaled(&self) -> bool {
+        self.journal.exists()
+    }
+
+    /// The number of the last prologue, for [`Self::restore_since`].
+    pub fn prologues(&self) -> u64 {
+        self.counted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.prologues.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// C# `Apply`: open a 1 px logical gap at every shared edge between enabled outputs.
@@ -182,6 +237,10 @@ impl GapGuard {
         if !self.needed {
             return false;
         }
+        let mut prologues = self.lock();
+        *prologues += 1;
+        self.counted
+            .store(*prologues, std::sync::atomic::Ordering::SeqCst);
         let enabled: Vec<LinuxMonitor> = monitors.iter().filter(|m| m.enabled).cloned().collect();
         let Some((journal, args)) = plan_apply(&enabled, &load(&self.journal)) else {
             return false;
@@ -205,11 +264,56 @@ impl GapGuard {
         plan_restore(&load(&self.journal), monitors)
     }
 
-    /// C# `Restore`: put the journaled outputs back. Returns whether the topology
-    /// changed; the journal goes once nothing is left to restore.
-    pub fn restore(&self, monitors: &[LinuxMonitor], run: impl FnOnce(&[String]) -> bool) -> bool {
+    /// C# `Restore`: put the journaled outputs back. Returns whether `kscreen-doctor`
+    /// ran and accepted the move (the topology may have changed).
+    ///
+    /// The journal is the only record of the gaps, so it goes only on evidence: a read
+    /// of the outputs showing nothing left to restore, before any move, or after it —
+    /// `reread`, called once the move ran. A read with no output at all (what
+    /// `Backend::query` answers when `kscreen-doctor` printed nothing: the session going
+    /// away at logout), a move that fails, a move that exits 0 but is not seen to have
+    /// taken effect, and a read after it that fails all keep it, for the next stop or
+    /// the next start. Unlike C#, which trusted the exit code and an empty read alike.
+    pub fn restore(
+        &self,
+        monitors: &[LinuxMonitor],
+        run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
+    ) -> bool {
+        let _held = self.lock();
+        self.restore_held(monitors, run, reread)
+    }
+
+    /// [`Self::restore`], unless a prologue ran since the one numbered `since`
+    /// ([`Self::prologues`]): the engine started again meanwhile, its gaps are the
+    /// journal's now, and the journal stays for its own epilogue.
+    pub fn restore_since(
+        &self,
+        since: u64,
+        monitors: &[LinuxMonitor],
+        run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
+    ) -> bool {
+        let held = self.lock();
+        if *held != since {
+            return false;
+        }
+        self.restore_held(monitors, run, reread)
+    }
+
+    fn restore_held(
+        &self,
+        monitors: &[LinuxMonitor],
+        run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
+    ) -> bool {
         let journal = load(&self.journal);
         if journal.is_empty() {
+            return false;
+        }
+        if monitors.is_empty() {
+            // Not "every journaled output unplugged": no live Plasma session has none.
+            eprintln!("[lbm-agent] gap guard: no output reported; the journal is kept");
             return false;
         }
         let moves = plan_restore(&journal, monitors);
@@ -221,7 +325,19 @@ impl GapGuard {
             // Kept: a later restore, or the next start, retries.
             return false;
         }
-        let _ = std::fs::remove_file(&self.journal);
+        match reread() {
+            Some(after) if !after.is_empty() && is_restored(&journal, &moves, &after) => {
+                let _ = std::fs::remove_file(&self.journal);
+            }
+            Some(after) if !after.is_empty() => eprintln!(
+                "[lbm-agent] gap guard: kscreen-doctor accepted the restore but the outputs \
+                 did not move back; the journal is kept"
+            ),
+            _ => eprintln!(
+                "[lbm-agent] gap guard: the outputs could not be read after the restore; \
+                 the journal is kept"
+            ),
+        }
         true
     }
 
@@ -231,9 +347,33 @@ impl GapGuard {
         &self,
         monitors: &[LinuxMonitor],
         run: impl FnOnce(&[String]) -> bool,
+        reread: impl FnOnce() -> Option<Vec<LinuxMonitor>>,
     ) -> bool {
-        self.journal.exists() && self.restore(monitors, run)
+        self.journal.exists() && self.restore(monitors, run, reread)
     }
+}
+
+/// Whether a read taken after running `moves` shows the restore done: every output
+/// moved is back at its original position, and nothing journaled is left to restore.
+/// Stricter than [`plan_restore`] alone, which would take an output the compositor put
+/// somewhere else for one the user moved.
+fn is_restored(journal: &[GapEntry], moves: &[String], after: &[LinuxMonitor]) -> bool {
+    let back = journal
+        .iter()
+        .filter(|entry| {
+            let prefix = format!("output.{}.position.", entry.name);
+            moves.iter().any(|arg| arg.starts_with(&prefix))
+        })
+        .all(|entry| {
+            after
+                .iter()
+                .rev()
+                .find(|m| m.connector_name == entry.name)
+                .is_some_and(|m| {
+                    (r(m.logical_x), r(m.logical_y)) == (entry.original_x, entry.original_y)
+                })
+        });
+    back && plan_restore(journal, after).is_empty()
 }
 
 fn load(path: &Path) -> Vec<GapEntry> {
@@ -257,26 +397,32 @@ fn save(path: &Path, entries: &[GapEntry]) -> std::io::Result<()> {
 
 /// C# `LinuxDisplayController.Run("kscreen-doctor", ...)`: whether it exited cleanly.
 pub fn run_kscreen_doctor(args: &[String]) -> bool {
-    match Command::new("kscreen-doctor")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => true,
-        Ok(output) => {
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    // With a deadline: a compositor that does not answer must not hold the gaps' lock
+    // for ever (#849 review).
+    // Succeeded by its exit code and by its words: either alone has said "done" while
+    // the output stayed where it was, and the journal went with it (#849 review).
+    match lbm_display::linux::probe::run_checked("kscreen-doctor", &borrowed, KSCREEN_DOCTOR) {
+        Some((true, said)) if !said.to_lowercase().contains("failed") => true,
+        Some((_, said)) => {
             eprintln!(
-                "[lbm-agent] kscreen-doctor {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr)
+                "[lbm-agent] kscreen-doctor {} failed: {said}",
+                args.join(" ")
             );
             false
         }
-        Err(error) => {
-            eprintln!("[lbm-agent] kscreen-doctor {}: {error}", args.join(" "));
+        None => {
+            eprintln!(
+                "[lbm-agent] kscreen-doctor {} failed or did not answer",
+                args.join(" ")
+            );
             false
         }
     }
 }
+
+/// How long `kscreen-doctor` is given to move the outputs.
+const KSCREEN_DOCTOR: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// C# `IsWaylandKde`: gaps only matter for the portal backend, under Wayland Plasma.
 fn is_wayland_kde() -> bool {

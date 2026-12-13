@@ -6,6 +6,7 @@ use lbm_agent::{
 use lbm_store::wallpaper_settings::{
     self, LayoutWallpaperSettings, ScreenWallpaperKind, ScreenWallpaperSettings, WallpaperStyle,
 };
+use lbm_wallpaper::slots::{SlotRead, SlotRect};
 use std::{
     cell::{Cell, RefCell},
     sync::{atomic::AtomicU64, Arc},
@@ -65,9 +66,9 @@ impl Shell for Fake {
     }
     fn set_wallpaper(&self, id: &str, path: &str) -> Result<(), String> {
         self.writes.borrow_mut().push((id.into(), path.into()));
-        // L is the second slot written (the primary R paints L's slot first), so the
-        // failure hits a real partial update: R has already been rewritten.
-        if id == "L" && self.fail.replace(false) {
+        // R is the second output written, so the failure hits a real partial update: L
+        // has already been rewritten.
+        if id == "R" && self.fail.replace(false) {
             return Err("injected failure".into());
         }
         self.outputs
@@ -106,22 +107,20 @@ fn partial_updates_preserve_other_screens_and_the_global_style() {
     windows_wallpaper::apply_with(&shell, &screens()[..1], dir.path()).unwrap();
     assert_eq!(shell.position.get(), 4);
     assert_eq!(shell.writes.borrow().len(), 1);
-    // L is enumerated first and R is the primary: the shell paints R's slot on L.
+    // L is enumerated first and R is the primary: L is still written through its own path.
     let output = shell.outputs.borrow();
-    assert_eq!(output[0].wallpaper, "old-left");
-    let image = image::open(&output[1].wallpaper).unwrap().to_rgba8();
+    assert_eq!(output[0].id, "L");
+    assert_eq!(output[1].wallpaper, "old-right");
+    let image = image::open(&output[0].wallpaper).unwrap().to_rgba8();
     assert_eq!(image.dimensions(), (4, 6));
     assert_eq!(image.get_pixel(0, 0).0, [0x12, 0x34, 0x56, 255]);
 }
-/// `outputs` holds what each slot's own path files; which monitor shows it is the paint
-/// order: the primary first, then the others in filing order (mgth/LittleBigMouse#789).
+/// What the monitor `id` shows: the image written through its own path, wherever the
+/// shell lists it (measured on Windows 11, see `lbm_wallpaper::slots`).
 fn shown_on(shell: &Fake, id: &str) -> image::RgbaImage {
     let outputs = shell.outputs.borrow();
-    let primary = outputs.iter().position(|o| o.x == 0 && o.y == 0);
-    let painted = lbm_wallpaper::slots::paint_order(primary, outputs.len());
-    let shown = outputs.iter().position(|o| o.id == id).unwrap();
-    let slot = painted.iter().position(|&j| j == shown).unwrap();
-    image::open(&outputs[slot].wallpaper).unwrap().to_rgba8()
+    let output = outputs.iter().find(|o| o.id == id).unwrap();
+    image::open(&output.wallpaper).unwrap().to_rgba8()
 }
 #[test]
 fn every_screen_shows_its_own_image_when_the_primary_is_not_first() {
@@ -135,7 +134,7 @@ fn every_screen_shows_its_own_image_when_the_primary_is_not_first() {
             .iter()
             .map(|w| w.0.as_str())
             .collect::<Vec<_>>(),
-        ["R", "L"]
+        ["L", "R"]
     );
     assert_eq!(shown_on(&shell, "L").dimensions(), (4, 6));
     assert_eq!(
@@ -183,9 +182,9 @@ fn spanning_requires_every_screen_and_failures_restore_previous_state() {
         let before = shell.outputs.borrow().clone();
         let error = windows_wallpaper::apply_with(&shell, &screens(), dir.path()).unwrap_err();
         assert!(error.contains("restored"));
-        // R was rewritten before L failed: the rollback undid a real partial update.
-        assert_eq!(shell.writes.borrow()[0].0, "R");
-        assert_eq!(shell.writes.borrow()[1].0, "L");
+        // L was rewritten before R failed: the rollback undid a real partial update.
+        assert_eq!(shell.writes.borrow()[0].0, "L");
+        assert_eq!(shell.writes.borrow()[1].0, "R");
         assert_eq!(*shell.outputs.borrow(), before);
         assert_eq!(shell.position.get(), position);
         windows_wallpaper::apply_with(&shell, &screens(), dir.path()).unwrap();
@@ -207,6 +206,175 @@ fn geometry_changes_and_invalid_later_images_are_refused_before_any_mutation() {
         assert!(windows_wallpaper::apply_with(&shell, &s, dir.path()).is_err());
         assert!(shell.writes.borrow().is_empty());
     }
+}
+/// The fake's outputs seen through the shell's raw list, as the Windows shell reads them
+/// (`windows_wallpaper::outputs_from`): `list` places each output's entry among the ones
+/// Windows only remembers, `monitors` is the desktop's monitor count.
+struct Listed<'a, F> {
+    shell: &'a Fake,
+    list: F,
+    monitors: usize,
+}
+impl<F: Fn(u32, &[Output]) -> Vec<SlotRead>> Shell for Listed<'_, F> {
+    fn outputs(&self) -> Result<Vec<Output>, String> {
+        let outputs = self.shell.outputs()?;
+        let reads = (self.list)(self.shell.reads.get(), &outputs);
+        windows_wallpaper::outputs_from(&reads, self.monitors)
+    }
+    fn position(&self) -> Result<i32, String> {
+        self.shell.position()
+    }
+    fn set_position(&self, p: i32) -> Result<(), String> {
+        self.shell.set_position(p)
+    }
+    fn set_wallpaper(&self, id: &str, path: &str) -> Result<(), String> {
+        self.shell.set_wallpaper(id, path)
+    }
+}
+/// A monitor of the desktop whose three lookups answered.
+fn live(output: &Output) -> SlotRead {
+    SlotRead::from_parts(
+        Some(output.id.clone()),
+        Some(SlotRect {
+            left: output.x,
+            top: output.y,
+            right: output.x + output.width as i32,
+            bottom: output.y + output.height as i32,
+        }),
+        Some(output.wallpaper.clone()),
+    )
+}
+/// An entry whose `GetMonitorRECT` failed: a monitor Windows only remembers answers
+/// `E_FAIL` there, and so may a monitor of the desktop at a bad moment.
+fn failed(path: &str) -> SlotRead {
+    SlotRead::from_parts(Some(path.into()), None, None)
+}
+/// The list of the Windows 11 26100 test machine: its two monitors, then four entries
+/// that fail their lookup, the last of them under an empty path.
+fn remembered(outputs: &[Output]) -> Vec<SlotRead> {
+    vec![
+        live(&outputs[0]),
+        live(&outputs[1]),
+        failed("old-1"),
+        failed("old-2"),
+        failed("old-3"),
+        failed(""),
+    ]
+}
+#[test]
+fn entries_windows_only_remembers_do_not_stop_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = Fake::new(4);
+    let before = shell.outputs.borrow().clone();
+    let listed = Listed {
+        shell: &shell,
+        list: |_, outputs: &[Output]| remembered(outputs),
+        monitors: 2,
+    };
+    // The six entries read as the two monitors of the desktop, untouched.
+    assert_eq!(listed.outputs().unwrap(), before);
+    windows_wallpaper::apply_with(&listed, &screens(), dir.path()).unwrap();
+    // One write per monitor, each through a monitor's path (the fake panics on any other),
+    // and both monitors now hold a rendered image.
+    let mut written: Vec<_> = shell.writes.borrow().iter().map(|w| w.0.clone()).collect();
+    written.sort();
+    assert_eq!(written, ["L", "R"]);
+    for (output, old) in shell.outputs.borrow().iter().zip(&before) {
+        assert_ne!(output.wallpaper, old.wallpaper);
+        assert!(image::open(&output.wallpaper).is_ok());
+    }
+}
+#[test]
+fn an_unreadable_monitor_of_the_desktop_is_refused_before_any_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    type List = fn(u32, &[Output]) -> Vec<SlotRead>;
+    // Each with the refusal it gets: always one of the read itself, never the "missing
+    // or ambiguous" of screens matched against a list with a monitor missing.
+    let cases: [(List, &str); 4] = [
+        // R fails its lookup: one entry short of the two monitors.
+        (|_, o| vec![live(&o[0]), failed("R")], "could not be read"),
+        // The same among remembered entries: nothing tells which failure is the monitor.
+        (
+            |_, o| vec![live(&o[0]), failed("old-1"), failed("R"), failed("")],
+            "does not match",
+        ),
+        // Placed, but its current image is unknown: a failed write could not be undone.
+        (
+            |_, o| {
+                let SlotRead::Active(mut slot) = live(&o[1]) else {
+                    unreachable!()
+                };
+                slot.image = None;
+                vec![live(&o[0]), SlotRead::Active(slot)]
+            },
+            "current wallpaper",
+        ),
+        // Nothing answers at all: as many failures as monitors, each of them a hole.
+        (|_, _| vec![failed("L"), failed("R")], "could not be read"),
+    ];
+    for (list, reason) in cases {
+        // Tile and span rewrite the position first: it must not move either.
+        for position in [4, 5] {
+            let shell = Fake::new(position);
+            let before = shell.outputs.borrow().clone();
+            let listed = Listed {
+                shell: &shell,
+                list,
+                monitors: 2,
+            };
+            // Even an edit of the monitor that was read: the list it is matched against
+            // is not the desktop.
+            for edit in [&screens()[..], &screens()[..1]] {
+                let error = windows_wallpaper::apply_with(&listed, edit, dir.path()).unwrap_err();
+                assert!(error.contains(reason), "{error}");
+                assert!(shell.writes.borrow().is_empty());
+                assert_eq!(shell.position.get(), position);
+                assert_eq!(*shell.outputs.borrow(), before);
+            }
+        }
+    }
+}
+#[test]
+fn a_monitor_that_stops_answering_while_preparing_is_refused_before_any_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    // Tile and span rewrite the position first: it must not move either.
+    for position in [4, 5] {
+        let shell = Fake::new(position);
+        let listed = Listed {
+            shell: &shell,
+            // Read the first time, failing when the desktop is read again before writing.
+            list: |read, o: &[Output]| {
+                if read > 1 {
+                    vec![live(&o[0]), failed("R")]
+                } else {
+                    remembered(o)
+                }
+            },
+            monitors: 2,
+        };
+        let error = windows_wallpaper::apply_with(&listed, &screens(), dir.path()).unwrap_err();
+        assert!(error.contains("could not be read"), "{error}");
+        assert_eq!(shell.reads.get(), 2);
+        assert!(shell.writes.borrow().is_empty());
+        assert_eq!(shell.position.get(), position);
+    }
+}
+#[test]
+fn a_detached_monitor_with_an_empty_rectangle_is_not_an_output() {
+    let shell = Fake::new(4);
+    let outputs = shell.outputs.borrow().clone();
+    let detached = SlotRead::from_parts(
+        Some("detached".into()),
+        Some(SlotRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }),
+        None,
+    );
+    let reads = [live(&outputs[0]), detached, live(&outputs[1])];
+    assert_eq!(windows_wallpaper::outputs_from(&reads, 2).unwrap(), outputs);
 }
 fn job(dir: &std::path::Path) -> Job {
     use lbm_layout::{

@@ -210,9 +210,17 @@ Les tests C# de `DisplayChangeCoordinator` et `EngineController` sont la spécif
   de cent, en suivant le `rel="next"` de l'en-tête `Link` ; une page en échec fait
   échouer la vérification, jamais « à jour » sur une liste partielle. Les
   brouillons sont écartés, les pré-versions ne sont retenues que si `IncludeBetaUpdates`
-  est vrai, et il faut un installeur `.exe` hébergé sous les releases du dépôt. La version
-  est lue dans le nom de la release, sinon dans son tag, et comparée à `LBM_VERSION`
-  (`build.rs`). Une version plus récente est annoncée une fois par une bulle du tray.
+  est vrai. La version est lue dans le nom de la release, sinon dans son tag (`lbm-6.0.1`,
+  « LittleBigMouse 6.0.1 » : docs/release-naming.md), et comparée à `LBM_VERSION`
+  (`build.rs`). Seule une release du même majeur est proposée comme mise à jour, et
+  seulement si elle porte son installeur, le fichier `LittleBigMouse_<version>.exe` hébergé
+  sous les releases du dépôt. Une release d'un majeur plus récent n'est qu'annoncée, une
+  fois, par sa page, quels que soient ses fichiers ; elle n'est jamais installée par un
+  clic. Une version plus récente du même majeur est annoncée une fois par une bulle du
+  tray. Une offre ou une annonce n'est retenue comme faite qu'une fois la bulle affichée
+  (`NIN_BALLOONSHOW` ou un clic) : `offered-update.txt` et `announced-major.txt` dans le
+  dossier de données s'en souviennent d'une session à l'autre. Une bulle à la fois : la
+  suivante attend que Windows dise la précédente cliquée, expirée ou fermée.
   Un clic sur la bulle télécharge l'installeur dans `%TEMP%\LittleBigMouse-update`. Le
   fichier est vérifié : `WinVerifyTrust` avec révocation sur toute la chaîne, et un
   signataire nommé exactement `SignPath Foundation`. Il est ensuite lancé élevé

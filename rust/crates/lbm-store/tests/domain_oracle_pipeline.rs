@@ -53,6 +53,7 @@ fn linux_monitor(v: &Value) -> LinuxMonitor {
             physical_width: e["PhysicalWidth"].as_f64().unwrap(),
             physical_height: e["PhysicalHeight"].as_f64().unwrap(),
             video_interface: string(&e["VideoInterface"]),
+            rejected_size_mm: None,
         }),
     };
     LinuxMonitor {
@@ -318,6 +319,10 @@ fn diff(path: &str, expected: &Value, actual: &Value, out: &mut Vec<String>) {
                                 || ((k == "DefaultMoveWithoutSection"
                                     || k == "DefaultDragWithoutSection")
                                     && value.as_bool() == Some(false))) => {}
+                    // Not in C#: a model saved by a version that checks the EDID
+                    // timing says so (`ModelDto::edid_timing_checked`).
+                    (None, Some(value))
+                        if k == "EdidTimingChecked" && value.as_bool() == Some(true) => {}
                     (None, Some(_)) => out.push(format!("{p}: unexpected")),
                     (None, None) => {}
                 }

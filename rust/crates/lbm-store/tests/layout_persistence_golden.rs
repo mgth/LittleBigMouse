@@ -352,6 +352,8 @@ fn save_after_load_v56_reproduces_the_stored_files() {
     //    is the default JSON encoder, and the string parses back identically, so a
     //    hand-edited file keeps working. Only the bytes differ.
     assert_golden("v5.6-current-saved/options.json", &dir.join("options.json"));
+    // Its sizes saved back unchanged, unchecked against an EDID timing as they were
+    // (`ModelDto::edid_timing_checked` is not written): byte for byte the .NET golden.
     assert_golden("v5.6-current-saved/models.json", &dir.join("models.json"));
     assert_golden(
         &format!("v5.6-current-saved/layouts/{LAYOUT_ID}.json"),

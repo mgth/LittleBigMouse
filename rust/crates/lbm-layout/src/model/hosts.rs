@@ -154,6 +154,16 @@ impl Layout {
         offsets
     }
 
+    /// Whether [`Self::place_remote_monitors`] has anything to place.
+    pub(crate) fn has_remote_monitor_to_place(&self, place_all: bool) -> bool {
+        self.monitors.iter().any(|m| {
+            (place_all || !m.placed)
+                && self
+                    .active_source_of(m)
+                    .is_some_and(|s| !s.source.is_local())
+        })
+    }
+
     /// Puts the monitors showing a remote source that were never placed to the right
     /// of the others, top-aligned, in the layout's order: a remote desktop has no pixel
     /// relation to this one to derive a placement from, and the physical size is all

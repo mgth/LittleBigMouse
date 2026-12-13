@@ -412,10 +412,13 @@ pub fn change(backend: super::Backend, change_: Change, connector: &str) -> Resu
     }
     let (program, args) = command(backend, change_, connector);
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let Some(output) = super::probe::run_with_stderr(program, &borrowed, APPLYING) else {
+    let Some((succeeded, output)) = super::probe::run_checked(program, &borrowed, APPLYING) else {
         return Err(format!("{program} {} did not answer", args.join(" ")));
     };
-    if output.to_lowercase().contains("failed") {
+    // By its exit code as well as by its words: `kscreen-doctor` says "failed" and
+    // exits 0 when the compositor rejects a configuration, and exits 1 without saying
+    // it when there is no compositor to talk to (#849 review).
+    if !succeeded || output.to_lowercase().contains("failed") {
         return Err(format!(
             "{program} {} failed: {}",
             args.join(" "),
@@ -423,6 +426,28 @@ pub fn change(backend: super::Backend, change_: Change, connector: &str) -> Resu
         ));
     }
     Ok(())
+}
+
+/// The backend a monitor action goes through: the one answering, unless the session's
+/// own (`preferred`, [`super::Backend::detect`]) is KScreen and the fresh read went
+/// through xrandr — a `kscreen-doctor` that did not answer is being asked again, and
+/// the outputs the session acts on are KScreen's (#849 review: a detach went through
+/// xrandr while KScreen was back). Refused then, to be tried again once the reads are
+/// KScreen's.
+pub fn action_backend(
+    answering: Option<super::Backend>,
+    preferred: Option<super::Backend>,
+) -> Result<super::Backend, String> {
+    use super::Backend::{KScreen, XRandR};
+    match (answering, preferred) {
+        (None, _) => Err("No display backend answers.".into()),
+        (Some(XRandR), Some(KScreen)) => Err(
+            "the outputs were read through xrandr while KScreen is coming back; try again in a \
+             moment"
+                .into(),
+        ),
+        (Some(backend), _) => Ok(backend),
+    }
 }
 
 /// Re-read before acting and after the tool exits. A successful process is not proof
@@ -438,12 +463,13 @@ pub fn change_checked(
         action,
         connector,
         signature,
+        &super::drm::read_all(),
         || backend.connected_outputs(),
         |program, args| {
             let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
-            let text = super::probe::run_with_stderr(program, &borrowed, APPLYING)
+            let (succeeded, text) = super::probe::run_checked(program, &borrowed, APPLYING)
                 .ok_or_else(|| format!("{program} failed or did not answer"))?;
-            if text.to_lowercase().contains("failed") {
+            if !succeeded || text.to_lowercase().contains("failed") {
                 return Err(text);
             }
             Ok(())
@@ -456,11 +482,12 @@ pub fn change_checked_with(
     action: Change,
     connector: &str,
     signature: &str,
+    edids: &super::drm::EdidMap,
     mut query: impl FnMut() -> Result<Vec<LinuxMonitor>, String>,
     run: impl FnOnce(&str, &[String]) -> Result<(), String>,
 ) -> Result<Vec<LinuxMonitor>, String> {
     let before = query()?;
-    if super::display_signature(&before) != signature {
+    if super::inventory_signature(backend, &before, edids) != signature {
         return Err("the displays changed; refresh the output list".into());
     }
     let matches: Vec<_> = before
@@ -553,10 +580,13 @@ const APPLYING: std::time::Duration = std::time::Duration::from_secs(10);
 /// the config**: the only failure signal is the word "failed" on its output.
 fn run_for_real(program: &str, arguments: &[String]) -> Result<(), String> {
     let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let Some(output) = super::probe::run_with_stderr(program, &args, APPLYING) else {
+    let Some((succeeded, output)) = super::probe::run_checked(program, &args, APPLYING) else {
         return Err(format!("{program} {} did not answer", args.join(" ")));
     };
-    if output.to_lowercase().contains("failed") {
+    // By its exit code as well as by its words: `kscreen-doctor` says "failed" and
+    // exits 0 when the compositor rejects a configuration, and exits 1 without saying
+    // it when there is no compositor to talk to (#849 review).
+    if !succeeded || output.to_lowercase().contains("failed") {
         return Err(format!(
             "{program} {} failed: {}",
             args.join(" "),
@@ -590,6 +620,30 @@ pub fn apply(
         wanted,
         how,
         || backend.query().map_err(|e| e.to_string()),
+        run_for_real,
+        before_apply,
+    )
+}
+
+/// [`apply`], from `now`: the outputs as a fresh report gave them, which the caller
+/// checked its targets against — the procedure's first read, so that what it acts on is
+/// what was checked. The re-reads after a real change ask the backend.
+pub fn apply_from(
+    backend: super::Backend,
+    now: Vec<LinuxMonitor>,
+    wanted: &[Wanted],
+    how: How,
+    before_apply: impl FnOnce(&[LinuxMonitor]) -> Vec<String>,
+) -> Result<Applied, String> {
+    let mut first = Some(now);
+    with(
+        backend,
+        wanted,
+        how,
+        || match first.take() {
+            Some(now) => Ok(now),
+            None => backend.query().map_err(|e| e.to_string()),
+        },
         run_for_real,
         before_apply,
     )

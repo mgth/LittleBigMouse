@@ -75,6 +75,7 @@ pub fn run(shared: &'static Shared) -> bool {
     let mut resume_at: Option<Point<i32>> = None;
 
     eprintln!("[LittleBigMouse.Hook] evdev backend running (sens={sens})");
+    shared.report_backend(lbm_ipc::protocol::Backend::Evdev);
 
     loop {
         if shared.want_quit.load(Ordering::SeqCst) {

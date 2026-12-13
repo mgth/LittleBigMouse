@@ -4,7 +4,7 @@ use std::io;
 
 use indexmap::IndexMap;
 
-use crate::layout_dtos::{GlobalOptionsDto, LayoutDto, ModelDto};
+use crate::layout_dtos::{GlobalOptionsDto, LayoutDto, ModelDto, PanelDto};
 
 /// C# `ILayoutStore`: a dumb storage backend. It moves DTOs in and out of the OS store
 /// (JSON files, the registry on Windows) and knows nothing about the layout model; all
@@ -35,6 +35,20 @@ pub trait LayoutStore {
     /// C# `ILayoutStore.WriteModels`: upsert the given monitor models; stored models not
     /// listed are left untouched.
     fn write_models(&self, models: &IndexMap<String, ModelDto>) -> io::Result<()>;
+
+    /// What is remembered of the panels shared with other machines, by panel identity
+    /// ([`PanelDto`]). Not in C#. Absent data is an empty map; a backend that cannot
+    /// read it says so, and the caller goes on without (a merge as on a first run).
+    fn read_panels(&self) -> io::Result<IndexMap<String, PanelDto>>;
+
+    /// Replaces what is remembered of the panels: a panel left out is forgotten.
+    fn write_panels(&self, panels: &IndexMap<String, PanelDto>) -> io::Result<()>;
+
+    /// The directory the store keeps its files in, for a store that keeps files: what a
+    /// reader of the same profiles (the window, beside the agent) must read. Not in C#.
+    fn directory(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// C# `LayoutStoreData`: what [`LayoutStore::read`] returns.

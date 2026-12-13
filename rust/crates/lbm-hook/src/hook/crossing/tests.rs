@@ -24,6 +24,48 @@ const KEY_LEFTALT: u16 = 56;
 const KEY_LEFTSHIFT: u16 = 42;
 const KEY_L: u16 = 38;
 
+/// Heap allocations made by the current thread, for the checks of code the mouse hook
+/// runs at every move: counted here, other threads' are not.
+mod allocations {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static MADE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    // SAFETY: every call is passed on to the system allocator unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = MADE.try_with(|n| n.set(n.get() + 1));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let _ = MADE.try_with(|n| n.set(n.get() + 1));
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let _ = MADE.try_with(|n| n.set(n.get() + 1));
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// What `f` returns, and how many allocations this thread made running it.
+    pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = MADE.with(Cell::get);
+        let out = f();
+        (out, MADE.with(Cell::get) - before)
+    }
+}
+
 fn point((x, y): (i32, i32)) -> Point<i32> {
     Point::new(x, y)
 }
@@ -1057,4 +1099,60 @@ fn only_the_drivable_machines_zones_are_put_in_play() {
     );
     rig.crossing.put_in_play(&mut layout, false);
     assert_eq!(layout.main_zones.len(), 1);
+}
+
+/// No zone of this machine's in play: a position on its desktop enters the nearest zone
+/// of another machine, at the same place within it; with a zone of its own, or no other
+/// machine's in play, the routing is the engine's (#849 review).
+#[test]
+fn with_no_zone_here_the_nearest_other_machines_zone_is_entered() {
+    let zone = |id: u8, host: &str, left: i32| {
+        format!(
+            r#"<Zone Id="{id}" Name="{host}" Host="{host}" HostX="{left}" HostY="0"><PixelsBounds><Rect Left="{left}" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#
+        )
+    };
+    let xml = format!(
+        r#"<ZonesLayout><MainZones>{}{}</MainZones></ZonesLayout>"#,
+        zone(0, "far", 6000),
+        zone(1, "near", 2920),
+    );
+    let mut layout = ZonesLayout::from_xml(&xml).unwrap();
+    let desktop = crate::geometry::Rect::new(0, 0, 1920, 1080);
+    // Out of play, they are not entered.
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(960, 540), desktop),
+        None
+    );
+    layout.set_remote_enterable(true);
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(960, 540), desktop),
+        Some((
+            // Where the pointer is now, in the engine's space: within the zone.
+            Point::new(2920 + 960, 540),
+            Place::Enter {
+                pixel: Point::new(960, 540),
+                host: "near".to_owned()
+            }
+        ))
+    );
+    // Inside a zone, the engine's.
+    assert_eq!(
+        enter_from_nowhere(&layout, Point::new(3000, 10), desktop),
+        None
+    );
+
+    let here = concat!(
+        r#"<ZonesLayout><MainZones>"#,
+        r#"<Zone Id="0" Name="Here"><PixelsBounds><Rect Left="0" Top="0" Width="100" Height="100"></Rect></PixelsBounds><PhysicalBounds><Rect Left="0" Top="0" Width="27" Height="27"></Rect></PhysicalBounds></Zone>"#,
+        r#"<Zone Id="1" Name="A" Host="abcd" HostX="2920" HostY="0"><PixelsBounds><Rect Left="2920" Top="0" Width="1920" Height="1080"></Rect></PixelsBounds><PhysicalBounds><Rect Left="527" Top="0" Width="527" Height="296"></Rect></PhysicalBounds></Zone>"#,
+        r#"</MainZones></ZonesLayout>"#,
+    );
+    let mut layout = ZonesLayout::from_xml(here).unwrap();
+    layout.set_remote_enterable(true);
+    // Off every zone, on a monitor left out of the layout: the hook asks at every move
+    // there, which allocates nothing (#849 review).
+    let (place, made) =
+        allocations::counted(|| enter_from_nowhere(&layout, Point::new(960, 540), desktop));
+    assert_eq!(place, None);
+    assert_eq!(made, 0, "a move off every zone allocated");
 }

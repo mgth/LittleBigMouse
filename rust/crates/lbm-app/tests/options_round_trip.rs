@@ -488,3 +488,41 @@ fn an_apply_only_adjusts_scales_when_it_was_asked_to() {
     let (_, extra) = lbm_app::settings::apply_topology(&layout, false);
     assert_eq!(extra["AdjustScale"], serde_json::json!(false));
 }
+
+/// **Reading the list touches nothing the agent owns** (#849 review). A list still
+/// holding the previous defaults and an `options.json` without the top-up version is
+/// exactly what the agent's loader migrates — writing the file and a fresh
+/// `options.json`. The window only reads: both files stay byte for byte as they were,
+/// the settings it does not know included.
+#[test]
+fn reading_the_excluded_list_leaves_the_agents_files_as_they_were() {
+    use lbm_store::excluded_process_defaults as defaults;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Excluded.txt");
+    let legacy: String = defaults::LEGACY_V0
+        .iter()
+        .map(|e| format!("{e}\n"))
+        .collect();
+    std::fs::write(&file, &legacy).unwrap();
+    let options = dir.path().join("options.json");
+    let stored = r#"{"VcpControl":true,"Priority":"High","SomethingNewer":42}"#;
+    std::fs::write(&options, stored).unwrap();
+
+    let list = lbm_app::settings::read_excluded(file.clone()).expect("the file is there");
+
+    assert_eq!(
+        list.len(),
+        defaults::LEGACY_V0.len(),
+        "read as it is, not topped up"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&options).unwrap(),
+        stored,
+        "options rewritten"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        legacy,
+        "list rewritten"
+    );
+}

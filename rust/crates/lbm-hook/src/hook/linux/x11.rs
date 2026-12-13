@@ -65,6 +65,7 @@ pub fn run(shared: &'static Shared) {
     let mut dedup = MoveDedup::new();
 
     eprintln!("[LittleBigMouse.Hook] x11 backend running");
+    shared.report_backend(lbm_ipc::protocol::Backend::X11);
 
     while !shared.want_quit.load(Ordering::SeqCst) {
         // Reconcile the RawMotion subscription with the desired hook state.

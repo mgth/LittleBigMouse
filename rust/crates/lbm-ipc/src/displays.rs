@@ -23,3 +23,8 @@ pub struct Outputs {
     pub signature: String,
     pub outputs: Vec<Output>,
 }
+
+/// The agent's refusal of a display change, or of a preview, asked while another display
+/// change holds the displays: transient, the same request is taken once that change is
+/// done. A frontend tells it from other refusals by this text.
+pub const DISPLAYS_BUSY: &str = "another display change is under way; try again once it is done";

@@ -50,6 +50,9 @@ struct State {
     pointer_lock: String,
     /// The exclusion list it was last handed; `None` until it is handed one.
     excluded: Option<Vec<String>>,
+    /// The backend it plays the hook of ([`FakeHook::routes_with`]); `None`: a hook
+    /// that says none, as on Windows.
+    backend: Option<protocol::Backend>,
     received: Vec<Command>,
     listeners: Vec<mpsc::UnboundedSender<String>>,
     /// The events held back while the fake plays a hook slow to answer
@@ -163,6 +166,14 @@ impl FakeHook {
     pub fn broadcast(&self, event: &Event) {
         self.state.lock().unwrap().broadcast(event);
     }
+
+    /// Plays a Linux hook whose `backend` came up: said now to whoever listens, and
+    /// to every listener after, as `Shared::report_backend` does in the daemon.
+    pub fn routes_with(&self, backend: protocol::Backend) {
+        let mut state = self.state.lock().unwrap();
+        state.backend = Some(backend);
+        state.broadcast(&Event::InputBackend { backend });
+    }
 }
 
 impl Drop for FakeHook {
@@ -254,6 +265,11 @@ async fn connection<S>(
                     Command::Listen => {
                         s.listeners.push(out.clone());
                         let _ = out.send(protocol::event(&s.state()));
+                        // As the daemon does: the backend came up before this
+                        // listener was there.
+                        if let Some(backend) = s.backend {
+                            let _ = out.send(protocol::event(&Event::InputBackend { backend }));
+                        }
                     }
                     Command::State => {
                         let _ = out.send(protocol::event(&s.state()));

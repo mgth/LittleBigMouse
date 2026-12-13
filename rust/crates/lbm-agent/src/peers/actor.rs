@@ -201,7 +201,8 @@ pub(super) struct Start {
     /// (`Service::hook_names_hosts`): every linked remote is then driven at once.
     pub hook_names_hosts: bool,
     pub pointer_lock_shortcut: String,
-    pub displays: Vec<PeerDisplay>,
+    /// This machine's screens if they were told, none at all included.
+    pub displays: Option<Vec<PeerDisplay>>,
     pub notices: mpsc::UnboundedSender<Notice>,
     /// What draws the overlays a master of this machine asks for.
     pub painter: Painter,
@@ -529,10 +530,11 @@ pub(super) async fn run(
         redial_scheduled: HashSet::new(),
         backoff: HashMap::new(),
         problems: HashMap::new(),
-        // A list handed over at start is this machine's screens already: revision 1, so
+        // A list handed over at start is this machine's screens already, an empty one
+        // included (#849 review: a read that found none was never told): revision 1, so
         // the first change after it is told apart.
-        revision: u64::from(!start.displays.is_empty()),
-        displays: start.displays,
+        revision: u64::from(start.displays.is_some()),
+        displays: start.displays.unwrap_or_default(),
         wallpapers: Vec::new(),
         wallpaper_revision: 0,
         wallpaper_stamp: 0,
@@ -2132,6 +2134,11 @@ impl Actor {
     /// link, and this loop may not. Two sends can overtake each other that way, which
     /// the revision makes harmless — the master keeps the highest.
     fn send_displays(&self, sender: &LinkSender) {
+        // Nothing before this machine's screens were read once: an empty list would say
+        // "no screen" to a master (#849 review). They are sent when they are.
+        if self.revision == 0 {
+            return;
+        }
         let message = Control::Displays {
             revision: self.revision,
             displays: self.displays.clone(),

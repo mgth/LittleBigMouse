@@ -44,13 +44,73 @@ pub fn save_options(
 pub struct PendingOptions {
     request: Option<Value>,
     sent: Option<u64>,
+    /// The agent configuration the changes were made over
+    /// (`crate::refresh::Stamp::store`).
+    store: Option<String>,
+    /// The options before the first of the changes: what the controls go back to when
+    /// the changes are not saved ([`Dropped`]).
+    before: Option<LayoutOptions>,
+}
+
+/// Preference changes that will not be saved — dropped for another configuration, or
+/// refused by the agent: the controls they changed go back to what they showed before,
+/// rather than show a value nothing holds (#849 review).
+#[derive(Debug)]
+pub struct Dropped {
+    request: Value,
+    before: LayoutOptions,
+}
+
+impl Dropped {
+    /// Puts back, in `options`, what the changes changed — and only that: a layout's
+    /// own edits made since stay.
+    pub fn revert(&self, options: &mut LayoutOptions) {
+        if let (Some(changed), Ok(Value::Object(before))) = (
+            self.request["Options"].as_object(),
+            serde_json::to_value(to_global_options_dto(&self.before, None)),
+        ) {
+            let back: serde_json::Map<String, Value> = before
+                .into_iter()
+                .filter(|(key, _)| changed.contains_key(key))
+                .collect();
+            if let Ok(dto) = serde_json::from_value(Value::Object(back)) {
+                lbm_store::layout_dto_mapper::apply_global_options(options, Some(&dto));
+            }
+        }
+        if self.request.get("LoadAtStartup").is_some() {
+            options.load_at_startup = self.before.load_at_startup;
+        }
+    }
+
+    /// Whether the excluded list was among the changes: it is read again from its file.
+    pub fn excluded_changed(&self) -> bool {
+        self.request.get("Excluded").is_some()
+    }
+
+    /// The changes a refusal `why` says were not kept: the autostart choice only when
+    /// the agent says it stored the rest ([`lbm_ipc::options::AUTOSTART_NOT_SAVED`]),
+    /// else all of them (#849 review: a preference the agent had stored was taken
+    /// back with the autostart).
+    pub fn refused_by(mut self, why: &str) -> Dropped {
+        if why.starts_with(lbm_ipc::options::AUTOSTART_NOT_SAVED) {
+            let load_at_startup = self.request.get("LoadAtStartup").cloned();
+            self.request = serde_json::json!({});
+            if let Some(value) = load_at_startup {
+                self.request["LoadAtStartup"] = value;
+            }
+        }
+        self
+    }
 }
 
 impl PendingOptions {
-    /// Adds the changes of one [`save_options`] request; the latest value of a field wins.
-    pub fn add(&mut self, extra: Value) {
+    /// Adds the changes of one [`save_options`] request, made over the agent
+    /// configuration `store` from the options `before`; the latest value of a field wins.
+    pub fn add(&mut self, extra: Value, store: Option<&str>, before: &LayoutOptions) {
         let Some(request) = self.request.as_mut() else {
             self.request = Some(extra);
+            self.store = store.map(str::to_owned);
+            self.before = Some(before.clone());
             return;
         };
         let Value::Object(extra) = extra else {
@@ -86,13 +146,35 @@ impl PendingOptions {
         self.sent = None;
     }
 
-    /// The agent answered the latest request. A refusal is final and reported like any
-    /// other, so it is not replayed; an older answer says nothing about later changes.
-    pub fn answered(&mut self, id: u64) {
-        if self.sent == Some(id) {
-            self.sent = None;
-            self.request = None;
+    /// Connected to an agent on the configuration `store`: changes made over another
+    /// one are dropped rather than written into this one — the excluded list of one
+    /// data directory replayed into another's (#849 review). Those dropped, if any.
+    pub fn connected_to(&mut self, store: Option<&str>) -> Option<Dropped> {
+        if self.request.is_some() && self.store.is_some() && self.store.as_deref() != store {
+            return self.drop_all();
         }
+        None
+    }
+
+    /// The agent answered the latest request. A refusal is final and reported like any
+    /// other, so it is not replayed, and the changes refused are given back; an older
+    /// answer says nothing about later changes.
+    pub fn answered(&mut self, id: u64, refused: bool) -> Option<Dropped> {
+        if self.sent != Some(id) {
+            return None;
+        }
+        let dropped = self.drop_all();
+        dropped.filter(|_| refused)
+    }
+
+    fn drop_all(&mut self) -> Option<Dropped> {
+        self.sent = None;
+        self.store = None;
+        let request = self.request.take()?;
+        Some(Dropped {
+            request,
+            before: self.before.take().unwrap_or_default(),
+        })
     }
 
     /// Puts the unanswered changes back over options freshly read from the store.
@@ -200,30 +282,24 @@ pub fn end_preview() -> (&'static str, Value) {
 }
 
 /// The excluded list at `file`, through the agent's own parser — or `None` when there is
-/// no file.
+/// no file or it cannot be read.
 ///
-/// **The file is checked first, and that is the whole subtlety.**
-/// `ExcludedListPersistence::load` seeds the defaults and **writes** the file when it is
-/// missing (`excluded_list_persistence.rs`: "First run: seed the defaults and write the
-/// file the daemon reads"). Correct for the agent, which is the writer; a promise broken
-/// for a window that creates nothing. So the write path is never entered, and a missing
-/// file comes back as `None` — the agent will make it.
+/// **Read, never written, and that is the whole subtlety.** The agent owns the file and
+/// the defaults top-up recorded in the global options: its
+/// `ExcludedListPersistence::load` seeds a missing file and writes `options.json` when the
+/// top-up looks pending. A window going through that loader rewrote the agent's options
+/// at every refresh — `VcpControl`, `Priority`, unknown members gone, a removed default
+/// put back (#849 review). So the window only parses ([`lbm_store::read_excluded_list`]),
+/// and a missing file comes back as `None`: the agent will make it.
 ///
 /// `None` is not an empty list anywhere downstream: it is "not read", which is why
 /// [`save_options`] takes an `Option` and leaves the field out for it.
-///
-/// The parser is reused rather than reimplemented: what comes out of it is what the
-/// daemon is handed, so the list the user edits and the list that filters are one list.
 pub fn read_excluded(file: std::path::PathBuf) -> Option<Vec<String>> {
     if !file.is_file() {
         return None;
     }
-    let store = lbm_store::JsonLayoutStore::new(lbm_store::lbm_paths::config_dir());
-    let at = file.clone();
-    let mut persistence = lbm_store::ExcludedListPersistence::new(move || at.clone());
-    let mut list = Vec::new();
-    match persistence.load(&store, &mut list, None) {
-        Ok(()) => Some(list),
+    match lbm_store::read_excluded_list(&file) {
+        Ok(list) => Some(list),
         Err(error) => {
             eprintln!("[lbm-app] the excluded list could not be read: {error}");
             None

@@ -153,6 +153,50 @@ pub struct Desktop {
 /// process nothing can talk to. Frozen: it is not a protocol, it is a farewell.
 pub const LEGACY_QUIT: &str = r#"<CommandMessage Command="Quit" Payload=""></CommandMessage>"#;
 
+/// How a Linux hook reaches the mouse: the backend that came up, best first.
+///
+/// Only the first routes as the Windows hook does. The other two are what is left
+/// without access to `/dev/input` and `/dev/uinput`, and each has limits nothing in the
+/// hook can lift — which is why this is said instead of kept: a user who is not told
+/// meets them as bugs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Backend {
+    /// The physical mice are grabbed and a corrected stream is injected again.
+    Evdev,
+    /// The desktop's InputCapture portal: no barrier between two adjacent screens, and
+    /// the desktop announces every capture.
+    Portal,
+    /// XInput2, on an X session.
+    X11,
+    /// A backend this version does not know; nothing is assumed of it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Backend {
+    /// The name it goes by on the wire and in the agent's state.
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Evdev => "Evdev",
+            Backend::Portal => "Portal",
+            Backend::X11 => "X11",
+            Backend::Unknown => "Unknown",
+        }
+    }
+
+    /// The backend of that name; `None` for a name this version does not know.
+    pub fn named(name: &str) -> Option<Self> {
+        [Backend::Evdev, Backend::Portal, Backend::X11]
+            .into_iter()
+            .find(|b| b.name() == name)
+    }
+
+    /// Whether this is one of the fallbacks, with the limits that go with it.
+    pub fn degraded(self) -> bool {
+        matches!(self, Backend::Portal | Backend::X11)
+    }
+}
+
 /// What the hook says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "Event")]
@@ -260,6 +304,13 @@ pub enum Event {
         #[serde(rename = "Block", default)]
         block: Option<crate::peer::InjectionBlock>,
     },
+    /// Linux: the backend this hook routes with, once it is up. Said when it comes up
+    /// and again to whoever starts listening: a hook has one for as long as it lives.
+    /// Never from a Windows hook, which has only the one way in.
+    InputBackend {
+        #[serde(rename = "Backend")]
+        backend: Backend,
+    },
     /// An event this version does not know. A newer hook must leave a client's idea
     /// of the state unchanged rather than move it to the wrong one, which is what
     /// mapping an unknown name onto a known event would do.
@@ -290,6 +341,7 @@ impl Event {
             Event::ShortcutAvailable { .. } => "ShortcutAvailable",
             Event::PointerLocked { .. } => "PointerLocked",
             Event::InjectionBlocked { .. } => "InjectionBlocked",
+            Event::InputBackend { .. } => "InputBackend",
             Event::Unknown => "Unknown",
         }
     }
@@ -319,6 +371,7 @@ impl Event {
                 format!("blocked by {}", block.process)
             }
             Event::InjectionBlocked { block: None } => "unblocked".to_owned(),
+            Event::InputBackend { backend } => backend.name().to_owned(),
             _ => String::new(),
         }
     }
@@ -644,9 +697,36 @@ mod tests {
                 block: Some(crate::peer::InjectionBlock::elevated("osk.exe")),
             },
             Event::InjectionBlocked { block: None },
+            Event::InputBackend {
+                backend: Backend::Evdev,
+            },
+            Event::InputBackend {
+                backend: Backend::Portal,
+            },
+            Event::InputBackend {
+                backend: Backend::X11,
+            },
         ] {
             assert_eq!(parse_event(&event(&original)), Some(original.clone()));
         }
+    }
+
+    /// A hook newer than this agent may route some way this version has no name for:
+    /// the event still reads, and says so, instead of being dropped as unparseable or
+    /// taken for a backend it is not.
+    #[test]
+    fn a_backend_this_version_does_not_know_reads_as_unknown() {
+        let frame = r#"{"Event":"InputBackend","Backend":"Libei"}"#;
+        assert_eq!(
+            parse_event(frame),
+            Some(Event::InputBackend {
+                backend: Backend::Unknown
+            })
+        );
+        assert_eq!(Backend::named("Libei"), None);
+        assert_eq!(Backend::named("Portal"), Some(Backend::Portal));
+        assert!(Backend::Portal.degraded() && Backend::X11.degraded());
+        assert!(!Backend::Evdev.degraded() && !Backend::Unknown.degraded());
     }
 
     #[test]

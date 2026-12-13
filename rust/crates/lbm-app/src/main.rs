@@ -4476,7 +4476,17 @@ fn main() -> eframe::Result<()> {
         }
     }
     let launch = lbm_app::instance::Address::session()
-        .and_then(|address| lbm_app::instance::start(address, replace))
+        .and_then(|address| {
+            let drafts = address.drafts().to_owned();
+            lbm_app::instance::start(address, replace).inspect_err(|e| {
+                // The open editor's drafts directory is this one too: logged so that a
+                // launcher can name the exact directory when the refusal is a draft
+                // that could not be written there (#868 review).
+                if lbm_app::instance::refused(e).is_some() {
+                    eprintln!("[lbm-app] editor drafts: {}", drafts.display());
+                }
+            })
+        })
         .map_err(|e| {
             // Not a failed start: the open editor stays, and a launcher must leave it
             // the agent it started (#859 review).

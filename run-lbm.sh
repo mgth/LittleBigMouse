@@ -65,7 +65,6 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST="$ROOT/rust/Cargo.toml"
-LOG="${TMPDIR:-/tmp}/lbm-app.log"
 
 # Colours (skipped when not a TTY).
 if [[ -t 1 ]]; then C='\033[36m'; D='\033[90m'; Y='\033[33m'; G='\033[32m'; R='\033[31m'; N='\033[0m'
@@ -289,6 +288,13 @@ if [[ "$REPLACE_WINDOW" -eq 0 ]] && running rust-window; then
     exit 1
 fi
 
+# The window's log: a file of this run's own (mktemp, 0600), not a fixed path. On a
+# shared machine a fixed name may be another account's file, which this one cannot
+# truncate; within one account, the next launch would truncate the log of the window
+# it leaves open. Created before anything is stopped, so a failure costs nothing.
+LOG="$(mktemp "${TMPDIR:-/tmp}/lbm-app-log.XXXXXX")" || die "could not create the window's log file"
+note "window log: $LOG"
+
 if [[ "$CONNECT_ONLY" -ne 0 ]]; then
     # The window connects to the given socket and never starts an agent: neither does
     # this launcher, and nothing running is stopped.
@@ -364,7 +370,29 @@ case "$ACKED" in
         wait "$WINDOW_PID" 2>/dev/null
         warn "the open window refused to be replaced — the new window's log ($LOG) ends with:"
         tail -n 3 "$LOG" | sed 's/^/      /'
-        echo -e "${R}Save or discard the edits in the open window, then run again${N}" >&2
+        # The reason is instance::Refused's, as the new window logged it. A draft the
+        # open window could not write refuses it edited or not: saving or discarding
+        # changes nothing there, the drafts directory (or the disk) is what to fix.
+        # The directory is the one the new window logged (the open editor's too, both
+        # name it from the session), never a guess: a shared $TMPDIR holds other
+        # accounts' and sessions' drafts. Shown shell-quoted.
+        if grep -qF 'could not keep its draft for the handover' "$LOG"; then
+            warn "the open window could not write the layout draft it would hand over"
+            DRAFTS_DIR="$(sed -n 's/^\[lbm-app\] editor drafts: //p' "$LOG" | tail -n 1)"
+            if [[ -z "$DRAFTS_DIR" ]]; then
+                note "its drafts directory (lbm-editor-<session>.drafts beside the editor's lock) must be"
+            elif [[ -L "$DRAFTS_DIR" ]]; then
+                note "its drafts directory $(printf '%q' "$DRAFTS_DIR") is a symlink; it must be"
+            elif [[ -e "$DRAFTS_DIR" ]]; then
+                note "its drafts directory $(printf '%q' "$DRAFTS_DIR") is $(LC_ALL=C stat -c '%F, mode %a, owner %U' -- "$DRAFTS_DIR" 2>/dev/null); it must be"
+            else
+                note "its drafts directory $(printf '%q' "$DRAFTS_DIR") is missing (its parent may refuse it); it must be"
+            fi
+            note "a real directory (not a symlink) owned by you, mode 700."
+            echo -e "${R}Fix that directory (or free the disk), or save and close the open window, then run again${N}" >&2
+        else
+            echo -e "${R}Save or discard the edits in the open window, then run again${N}" >&2
+        fi
         exit 1 ;;
     *)
         wait "$WINDOW_PID"; STATUS=$?

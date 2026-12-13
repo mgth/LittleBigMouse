@@ -692,7 +692,8 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
                     return false;
                 }
                 if let Some(outputs) = read() {
-                    return gaps.restore_since(since, &outputs, run_kscreen_doctor);
+                    // Read again once the move ran: the journal goes on what is seen.
+                    return gaps.restore_since(since, &outputs, run_kscreen_doctor, &read);
                 }
                 if std::time::Instant::now() >= deadline {
                     eprintln!(
@@ -1470,10 +1471,14 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
                     };
                 }
                 let mut said = Vec::new();
-                gaps.restore(before, |args| {
-                    said.push(format!("kscreen-doctor {}", args.join(" ")));
-                    run_kscreen_doctor(args)
-                });
+                gaps.restore(
+                    before,
+                    |args| {
+                        said.push(format!("kscreen-doctor {}", args.join(" ")));
+                        run_kscreen_doctor(args)
+                    },
+                    || backend.query().ok(),
+                );
                 said
             })
             .map(|applied| Applied::Done(applied.commands))

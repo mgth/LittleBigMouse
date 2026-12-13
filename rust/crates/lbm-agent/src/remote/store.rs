@@ -41,6 +41,9 @@ pub struct Saved {
     pub macros: Vec<Macro>,
     /// Layout source id → id of the macro that shows it.
     pub source_macros: BTreeMap<String, String>,
+    /// The highest macro id ever given: a deleted macro's id is never given again, so a
+    /// client still holding it cannot edit, play or assign another (#870 review).
+    pub last_macro_id: u32,
 }
 impl Saved {
     fn legacy_macro(&self, brand: Brand) -> &str {

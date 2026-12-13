@@ -3370,12 +3370,15 @@ impl Master {
         let world = lbm_agent::world::SystemWorld::new(discovery, persistence(dir));
         let ddc = std::sync::Arc::new(lbm_agent::vcp::FakeDdc::default());
         let bus = ddc.clone();
+        let remotes = dir.join("remotes");
         tokio::spawn(async move {
             let _listening = listening;
             let mut agent = Agent::new(world, Timings::default(), hook, inputs)
                 .with_api(calls)
                 .with_peers(peers)
-                .with_ddc(bus);
+                .with_ddc(bus)
+                // Empty unless a test writes associations there: never the user's.
+                .with_remote_config(remotes);
             agent.run(signals, inputs_rx, std::future::pending()).await;
         });
 
@@ -4301,6 +4304,105 @@ async fn a_remote_tells_its_master_what_selects_it_and_switches_when_its_master_
     assert_eq!(ddc.writes(), [input_write(ON_HDMI)]);
 }
 
+/// A shared panel switched by a network remote macro (#870 review): while the macro
+/// plays, the remote is held, and another choice is refused rather than taken without
+/// its macro; once the macro fails, the panel is given back, and the state says which
+/// source it shows again.
+#[tokio::test]
+async fn a_macro_switch_holds_the_remote_and_its_failure_says_the_source_given_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The screen the macro talks to: it takes the connection and says nothing until it
+    // is told to hang up.
+    let Ok(tv) = tokio::net::TcpListener::bind("127.0.0.2:8002").await else {
+        eprintln!("127.0.0.2:8002 is taken: skipped");
+        return;
+    };
+    let (hang_up, hung_up) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (connection, _) = tv.accept().await.unwrap();
+        let _ = hung_up.await;
+        drop(connection);
+    });
+    let mut master = Master::start(&tmp, lbm_agent::discovery::Discovery::Given(dell_here())).await;
+    let laptop_id = master.laptop_id();
+    let link = master.link_the_laptop().await;
+    // The laptop's own panel, and the Dell on its HDMI, which its desktop does not
+    // hold while the Dell shows this machine: only the macro can bring it there.
+    let screens = vec![
+        laptop_screen("eDP-1", None, -1920),
+        lbm_ipc::peer::PeerDisplay {
+            attached: false,
+            ..laptop_screen("HDMI-1", Some(dell_edid("ABC123", 2)), 0)
+        },
+    ];
+    let together = master.laptop_shows(&link, 1, screens.clone()).await;
+    let layout_id = together["LayoutId"].as_str().unwrap().to_owned();
+    let dell_there = lbm_layout::remote::remote_source_id(&laptop_id, "HDMI-1");
+    let options = master
+        .frontend
+        .ask(json!({"Method":"SaveOptions","Options":{"VcpControl":true}}))
+        .await;
+    assert!(options.get("Error").is_none(), "{options}");
+    std::fs::create_dir_all(tmp.path().join("remotes")).unwrap();
+    std::fs::write(
+        tmp.path().join("remotes/samsung-tizen.json"),
+        json!({SHARED_DELL: {
+            "IpAddress": "127.0.0.2", "Token": "t",
+            "Macros": [{"Id": "1", "Name": "Laptop", "Sequence": "KEY_SOURCE"}],
+            "SourceMacros": {dell_there.clone(): "1"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let choose = |source: &str| json!({"Method": "SetActiveSource", "LayoutId": layout_id, "Monitor": SHARED_DELL, "Source": source});
+
+    let chosen = master.frontend.ask(choose(&dell_there)).await;
+    assert_eq!(chosen["Result"], Value::Null, "{chosen}");
+    // The macro is playing: choosing again is refused.
+    let again = master.frontend.ask(choose(SHARED_DELL)).await;
+    assert!(
+        again["Error"].as_str().unwrap_or_default().contains("busy"),
+        "{again}"
+    );
+    // The screen hangs up: the macro fails, and the Dell shows this machine again.
+    hang_up.send(()).unwrap();
+    let failed = master
+        .frontend
+        .state(|s| {
+            s["InputSwitchFailures"]
+                .as_array()
+                .is_some_and(|f| f.iter().any(|f| f.get("Restored").is_some()))
+        })
+        .await;
+    let failure = &failed["InputSwitchFailures"][0];
+    assert_eq!(failure["Monitor"], SHARED_DELL, "{failure}");
+    assert_eq!(failure["Source"], dell_there.as_str());
+    assert_eq!(failure["Macro"], "Laptop");
+    assert_eq!(failure["Restored"], SHARED_DELL);
+
+    // A panel this machine is not wired to is driven only by a remote it paired with
+    // it: read, but not pressed, without one (#870 review).
+    let laptop_panel = lbm_layout::remote::remote_source_id(&laptop_id, "eDP-1");
+    let revision = failed["LayoutRevision"].as_u64().unwrap();
+    let remote = |mut command: Value| {
+        command["Brand"] = json!("Samsung");
+        json!({"Method": "Remote", "LayoutId": layout_id, "LayoutRevision": revision,
+               "Monitor": laptop_panel, "Command": command})
+    };
+    let read = master.frontend.ask(remote(json!({"Action": "Info"}))).await;
+    assert_eq!(read["Result"]["Samsung"]["Paired"], false, "{read}");
+    let key = json!({"Action": "Key", "Key": "KEY_HOME"});
+    let pressed = master.frontend.ask(remote(key)).await;
+    assert!(
+        pressed["Error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("another machine"),
+        "{pressed}"
+    );
+    drop(link);
+}
+
 #[test]
 fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_does() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4350,7 +4452,11 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
         Ok(None)
     );
     assert_eq!(shown(&world), dell_there);
-    assert!(world.switch_failed(SHARED_DELL, &dell_there));
+    assert_eq!(
+        world.switch_failed(SHARED_DELL, &dell_there),
+        Some(Some(SHARED_DELL.to_owned())),
+        "the source given back"
+    );
     assert_eq!(shown(&world), SHARED_DELL);
 
     // Its input learnt earlier, it can: the switch is what brings the panel there.
@@ -4380,7 +4486,7 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     world.rebuild_layout();
     assert_eq!(shown(&world), dell_there);
     // Nobody could switch it after all: back to the machine that has it.
-    assert!(world.switch_failed(SHARED_DELL, &dell_there));
+    assert!(world.switch_failed(SHARED_DELL, &dell_there).is_some());
     assert_eq!(shown(&world), SHARED_DELL);
 
     // Chosen again, and the laptop has the panel: from then on the rule keeps it, both
@@ -4393,7 +4499,7 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     assert_eq!(shown(&world), dell_there);
     world.rebuild_layout();
     assert_eq!(shown(&world), dell_there);
-    assert!(!world.switch_failed(SHARED_DELL, &dell_there));
+    assert!(world.switch_failed(SHARED_DELL, &dell_there).is_none());
     assert_eq!(shown(&world), dell_there);
 }
 

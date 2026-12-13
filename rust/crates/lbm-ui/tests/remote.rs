@@ -36,7 +36,7 @@ fn harness(brand: Brand, paired: bool, width: f32) -> Harness<'static, TestState
                     match action {
                         Did::Command(c) => s.commands.push(c),
                         Did::Brand(b) => {
-                            s.panel.brand = b;
+                            s.panel.set_brand(b);
                             s.panel.load(&s.state);
                         }
                     }
@@ -242,4 +242,57 @@ fn a_macro_is_recorded_from_the_remote_saved_and_played_by_name() {
         h.state().commands.last().map(|c| &c.action),
         Some(&Action::DeleteMacro { id: "1".into() })
     );
+}
+fn saved_name(h: &mut Harness<'static, TestState>) -> String {
+    h.get_by_label("Record keys").click();
+    h.run();
+    h.get_by_label("Left").click();
+    h.run();
+    h.get_by_label("Save macro").click();
+    h.run();
+    match h.state().commands.last().map(|c| &c.action) {
+        Some(Action::SaveMacro { name, .. }) => name.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn a_new_macro_is_offered_a_name_no_other_has() {
+    let mut h = harness(Brand::Samsung, true, 400.);
+    // Macro 1 deleted, Macro 2 left: the count alone would offer Macro 2 again.
+    with_macros(
+        &mut h,
+        vec![lbm_ipc::remote::Macro {
+            id: "2".into(),
+            name: "Macro 2".into(),
+            sequence: "KEY_SOURCE".into(),
+        }],
+    );
+    h.run();
+    h.get_by_label("Macros and picture settings").click();
+    h.run();
+    h.get_by_label("New macro").click();
+    h.run();
+    assert_eq!(saved_name(&mut h), "Macro 3");
+}
+#[test]
+fn a_macro_being_written_stays_with_its_brand() {
+    let mut h = harness(Brand::Samsung, true, 400.);
+    h.state_mut().state.hisense = Config {
+        ip_address: "192.168.1.21".into(),
+        paired: true,
+        ..Default::default()
+    };
+    h.run();
+    h.get_by_label("Macros and picture settings").click();
+    h.run();
+    h.get_by_label("New macro").click();
+    h.run();
+    h.get_by_label("Record keys").click();
+    h.run();
+    assert!(h.query_by_label("Cancel").is_some());
+    h.get_by_label(Brand::Hisense.label()).click();
+    h.run();
+    // The Samsung draft is not offered for saving on the Hisense remote.
+    assert!(h.query_by_label("Save macro").is_none());
+    assert!(h.query_by_label("Cancel").is_none());
 }

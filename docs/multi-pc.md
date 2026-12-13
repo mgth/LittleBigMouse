@@ -1132,7 +1132,9 @@ edge, then the count to the input, then `KEY_ENTER`.
   `Macro` to try a sequence unsaved. `KEY_X*n` presses a key n times; a number after a
   key is the wait after it (ms, ≤ 10 s); 1–100 keys, ≤ 40 s in all. The one sequence of
   an older association becomes `Macro 1`. The property panel records a macro from the
-  remote's own keys, with the pauses that wait for the screen.
+  remote's own keys, with the pauses that wait for the screen. Two macros of one remote
+  never share a name (the source selector shows names), and an id is never given twice,
+  even after its macro is deleted (`LastMacroId`).
 - **Per source**: `SetSourceMacro { Source, MacroId? }` gives a layout source the macro
   that shows it; deleting a macro unsets it everywhere.
 - **On `SetActiveSource`**, when the chosen source has no known input value and VCP
@@ -1140,12 +1142,22 @@ edge, then the count to the input, then `KEY_ENTER`.
   macro on its paired remote — Samsung's first — after answering. A source not attached
   can then be chosen, as with a known value, and is given up if the macro fails. The
   remote is held from the choice to the end of the macro: a remote command meanwhile is
-  refused. A failure is said in `InputSwitchFailures` with `Macro` set and `Value` 0.
+  refused, and so is a source chosen meanwhile for any panel of the layout, a DDC/CI one
+  included (busy, the remote cannot say whether that source has a macro). No macro is played while the desktop is
+  suspended: that choice is refused. A failure is said in `InputSwitchFailures` with
+  `Macro` set and `Value` 0, and `Restored` the source the panel was given back when
+  the choice was given up (also after a DDC/CI failure): the window shows it again.
   Nothing tells whether the monitor really shows the source afterwards.
 - **Where**: only the machine that holds the pairing plays it, so the choice must reach
   that machine's agent; a master without the pairing plays nothing (not yet relayed).
   The window keeps the network remote of a panel this machine is wired to while the
-  panel shows the other machine, since the macro that brings it back is set then.
+  panel shows the other machine, since the macro that brings it back is set then. A
+  DisplayPort input can drop out once the panel shows the other machine, and the panel
+  is then only that machine's source here: the agent still drives the remote it paired
+  with that panel (reading it is allowed for any panel, driving it only with a
+  pairing), and the window shows it, so the macro that brings the panel back is played
+  from its list. The source selector cannot offer this machine's input then, as the
+  layout no longer has it.
 
 ## Lots
 

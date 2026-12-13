@@ -1477,6 +1477,43 @@ impl App {
         }
     }
 
+    /// The choices the agent gave up after taking them, in this window's layout and its
+    /// reference: the source it gave the panel back. Taken, the choice changed neither
+    /// the layout's revision nor its signature, so no reload brings this (#870 review).
+    /// Not while a switch is in flight: the agent's state may predate its answer.
+    fn take_given_back(&mut self) {
+        if self.switching.is_some() {
+            return;
+        }
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        if self
+            .agent
+            .layout
+            .as_ref()
+            .and_then(|s| s.layout_id.as_deref())
+            != Some(&layout.id)
+        {
+            return;
+        }
+        let mut changed = false;
+        for failure in &self.agent.switch_failures {
+            let Some(back) = lbm_app::machines::given_back(layout, failure) else {
+                continue;
+            };
+            layout.set_active_source(&failure.monitor, back.clone());
+            if let Some(reference) = self.saved.as_mut() {
+                reference.also(|l| l.set_active_source(&failure.monitor, back.clone()));
+            }
+            changed = true;
+        }
+        if changed {
+            self.screens = screens_of(layout, self.mode);
+            self.probe.want(None, std::time::Instant::now());
+        }
+    }
+
     /// The switch in this window's layout, so the map shows the source now shown. `taken`
     /// says the agent holds it already: the reference follows, so Save stays as it was.
     fn switch_locally(&mut self, switch: &lbm_app::machines::Switch, taken: bool) {
@@ -1529,7 +1566,19 @@ impl App {
             macros: &c.macros,
             chosen: &c.source_macros,
         });
-        let did = lbm_ui::machines::source_switch(ui, &sources, active.as_deref(), enabled, macros);
+        // Asleep, the agent plays no macro (#870 review): the choices it would play one
+        // for wait for the desktop to come back.
+        let asleep = self.agent.suspended && macros.is_some_and(|m| !m.chosen.is_empty());
+        let did = lbm_ui::machines::source_switch(
+            ui,
+            &sources,
+            active.as_deref(),
+            enabled && !asleep,
+            macros,
+        );
+        if asleep {
+            ui.small("The desktop is suspended: switching by the network remote waits for it.");
+        }
         if let Some(note) = &self.switch_note {
             ui.small(note);
         }
@@ -2049,6 +2098,7 @@ impl App {
                 lbm_ui::Effect::EndPreview => self.end_preview(),
             }
         }
+        self.take_given_back();
         // The change of a panel's inputs is in the agent's state, and so is the layout
         // it rebuilt with it: the read that follows builds that layout, and adopting it
         // ends the wait for edits. The memory alone is said before the rebuild, and a
@@ -3549,9 +3599,22 @@ impl App {
                         .any(|s| layout.source(s).is_some_and(|s| s.source.is_local()))
                 })
             });
+        // A panel this machine is not wired to now keeps the remote it paired with it:
+        // a DisplayPort input can drop out of the layout once the panel shows the other
+        // machine, and the macro that brings it back is played from here (#870 review).
+        // Such a panel keeps the id this machine gave it (the panel memory): for it, and
+        // it alone, the agent is asked what it paired, and the remote is shown when it
+        // is one. Another machine's own monitor is never asked about.
+        let known_here = wired_here
+            || self.selected.as_deref().is_some_and(|id| {
+                self.agent
+                    .panels
+                    .as_ref()
+                    .is_some_and(|panels| panels.values().any(|p| p.id.as_deref() == Some(id)))
+            });
         let key = self
             .wallpaper_key()
-            .filter(|_| remote.is_none() || wired_here)
+            .filter(|_| remote.is_none() || known_here)
             .and_then(|key| {
                 Some(lbm_app::vcp::Key {
                     layout: key.layout,
@@ -3577,17 +3640,17 @@ impl App {
             ui.label("Select a local layout to control physical monitors.");
             return;
         }
-        if let Some(machine) = &remote {
-            lbm_ui::machines::on_another_machine(ui, machine);
-            if !wired_here {
-                return;
-            }
-        }
         if self.remote.needs_read() {
             self.remote_request(lbm_ipc::remote::Command {
                 brand: self.remote.panel.brand,
                 action: lbm_ipc::remote::Action::Info,
             });
+        }
+        if let Some(machine) = &remote {
+            lbm_ui::machines::on_another_machine(ui, machine);
+            if !wired_here && !self.remote.paired() {
+                return;
+            }
         }
         let recognized = self.remote.recognized();
         egui::CollapsingHeader::new("Network remote")
@@ -6808,6 +6871,45 @@ mod machines_tests {
         assert_eq!(backdrops(&app), before);
     }
 
+    /// #870 review: a panel whose input here dropped out once it showed the laptop is
+    /// the laptop's source alone, under the id this machine gave it. Its network remote,
+    /// paired here, stays in reach: the macro that brings it back is played from it.
+    #[test]
+    fn a_panel_known_here_keeps_its_paired_remote_while_only_the_other_machine_has_it() {
+        let layout = desk_and_laptop(false);
+        let panel = panel_of(&layout);
+        let (mut app, mut incoming) = app_with(layout);
+        let mut panels = lbm_layout::model::PanelMemory::new();
+        panels.insert(
+            "SAM7395_HNTX".into(),
+            lbm_layout::model::PanelSettings {
+                id: Some(panel.clone()),
+                ..Default::default()
+            },
+        );
+        app.agent.panels = Some(panels);
+        app.mode = lbm_ui::mode::Mode::Vcp;
+        app.selected = Some(panel.clone());
+        let (text, _) = properties(&mut app);
+        assert!(!text.contains("Network remote"), "{text}");
+        let asked = methods(&mut incoming);
+        let (id, _, request) = asked
+            .iter()
+            .find(|r| r.1 == "Remote")
+            .cloned()
+            .expect("the remote it paired is asked about");
+        assert_eq!(request["Monitor"], panel.as_str());
+        assert!(!asked.iter().any(|r| r.1 == "Vcp"), "no DDC: {asked:?}");
+        let mut state = lbm_ipc::remote::State::default();
+        state.samsung.paired = true;
+        app.agent_said(Message::Answer {
+            id,
+            result: Ok(serde_json::to_value(state).unwrap()),
+        });
+        let (text, _) = properties(&mut app);
+        assert!(text.contains("Network remote"), "{text}");
+    }
+
     #[test]
     fn a_remote_monitor_carries_its_machine_and_keeps_local_only_controls_away() {
         let layout = desk_and_laptop(false);
@@ -7068,6 +7170,71 @@ mod machines_tests {
         );
     }
 
+    /// #870 review: the agent took the laptop, then gave it up when its macro failed.
+    /// The window shows the source given back, and Save stays as it was.
+    #[test]
+    fn a_choice_the_agent_gave_up_is_given_up_in_the_window() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let remote = layout
+            .monitor(&dell)
+            .unwrap()
+            .sources
+            .iter()
+            .find(|s| layout.source(s).is_some_and(|s| s.source.host.is_some()))
+            .cloned()
+            .unwrap();
+        let (mut app, _incoming) = app_with(layout);
+        let here = app
+            .layout
+            .as_ref()
+            .unwrap()
+            .monitor(&dell)
+            .unwrap()
+            .active_source
+            .clone();
+        assert_ne!(here.as_deref(), Some(remote.as_str()));
+        app.switch_locally(
+            &lbm_app::machines::Switch {
+                id: 1,
+                layout: app.layout.as_ref().unwrap().id.clone(),
+                monitor: dell.clone(),
+                source: remote.clone(),
+            },
+            true,
+        );
+        let failure = lbm_app::machines::SwitchFailure {
+            monitor: dell.clone(),
+            source: remote.clone(),
+            value: 0,
+            error: "Remote TLS connection: reset".into(),
+            remote: None,
+            remote_error: None,
+            r#macro: Some("Laptop".into()),
+            restored: None,
+        };
+        // A failure the agent kept the choice through changes nothing.
+        app.agent.switch_failures = vec![failure.clone()];
+        app.take_given_back();
+        let shown = |app: &App| {
+            app.layout
+                .as_ref()
+                .unwrap()
+                .monitor(&dell)
+                .unwrap()
+                .active_source
+                .clone()
+        };
+        assert_eq!(shown(&app).as_deref(), Some(remote.as_str()));
+        app.agent.switch_failures = vec![lbm_app::machines::SwitchFailure {
+            restored: Some(here.clone()),
+            ..failure
+        }];
+        app.take_given_back();
+        assert_eq!(shown(&app), here);
+        assert!(!app.dirty(), "the reference follows the agent");
+    }
+
     #[test]
     fn a_failed_switch_is_on_the_panels_badge_and_under_its_switch() {
         let layout = desk_and_laptop(true);
@@ -7091,6 +7258,7 @@ mod machines_tests {
             remote: None,
             remote_error: None,
             r#macro: None,
+            restored: None,
         }];
         let said = "Could not switch this screen to laptop (input 0x11): \
                     The monitor did not respond in time";

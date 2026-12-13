@@ -205,6 +205,13 @@ impl Service {
                 }
                 sequence_steps(&sequence)?;
                 c.adopt_legacy_macro(brand);
+                // The source selector names the macros: two of one name would be two
+                // choices nobody can tell apart (#870 review).
+                if c.macros.iter().any(|saved| {
+                    saved.id != macro_id && saved.name.trim().to_lowercase() == name.to_lowercase()
+                }) {
+                    return Err(format!("Another macro is already named \"{name}\"."));
+                }
                 let mut m = Macro {
                     id: macro_id,
                     name: name.into(),
@@ -214,7 +221,7 @@ impl Service {
                     if c.macros.len() >= MAX_MACROS {
                         return Err(format!("A screen keeps at most {MAX_MACROS} macros."));
                     }
-                    m.id = next_macro_id(&c.macros);
+                    m.id = next_macro_id(&mut c);
                     c.macros.push(m);
                 } else {
                     let saved = c
@@ -287,6 +294,12 @@ impl Service {
             tokio::time::sleep(delay).await;
         }
         Ok(())
+    }
+    /// Whether a remote of `brand` is paired with `monitor`.
+    pub fn paired(&mut self, monitor: &str, brand: Brand) -> bool {
+        self.store
+            .get(monitor, brand)
+            .is_ok_and(|c| c.public(brand).paired)
     }
     /// The macro that makes `monitor` show `source`, and the remote it is played on:
     /// Samsung's first, when both are paired and have one.
@@ -382,9 +395,17 @@ fn validate_key(key: &str) -> Result<(), String> {
 const MAX_MACROS: usize = 32;
 const MAX_MACRO_KEYS: usize = 100;
 const MAX_MACRO_TIME: Duration = Duration::from_secs(40);
-fn next_macro_id(macros: &[Macro]) -> String {
-    let last = macros.iter().filter_map(|m| m.id.parse::<u32>().ok()).max();
-    (last.unwrap_or(0) + 1).to_string()
+/// An id no macro of `c` has had: one past the highest ever given, which `c` keeps.
+fn next_macro_id(c: &mut Saved) -> String {
+    let last = c
+        .macros
+        .iter()
+        .filter_map(|m| m.id.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        .max(c.last_macro_id);
+    c.last_macro_id = last.saturating_add(1);
+    c.last_macro_id.to_string()
 }
 /// The keys of a macro and the wait after each: `KEY_X` waits 150 ms, a number after a
 /// key sets its wait in ms, and `KEY_X*n` presses it n times. Pressing an arrow more
@@ -625,6 +646,49 @@ mod tests {
         // A new macro never takes the id of a deleted one still held somewhere.
         let state = run(&mut service, save("HDMI again", "KEY_SOURCE")).unwrap();
         assert_eq!(state.samsung.macros.last().unwrap().id, "3");
+    }
+    #[test]
+    fn a_deleted_macro_id_is_never_given_again_even_after_a_restart() {
+        let (dir, mut service) = service_with(
+            Brand::Samsung,
+            Saved {
+                token: "t".into(),
+                ..Default::default()
+            },
+        );
+        run(&mut service, save("HDMI", "KEY_SOURCE")).unwrap();
+        run(&mut service, save("DP", "KEY_SOURCE")).unwrap();
+        // The highest id goes, then the sole one left: nothing left says the ids given.
+        run(&mut service, Action::DeleteMacro { id: "2".into() }).unwrap();
+        run(&mut service, Action::DeleteMacro { id: "1".into() }).unwrap();
+        // Read again from the file, as after a restart.
+        let mut service = Service::new(dir.path().into());
+        let state = run(&mut service, save("HDMI", "KEY_SOURCE")).unwrap();
+        assert_eq!(state.samsung.macros[0].id, "3");
+        // The ids held by a client from before are gone for good.
+        assert!(run(&mut service, Action::DeleteMacro { id: "1".into() }).is_err());
+        assert!(run(&mut service, Action::DeleteMacro { id: "2".into() }).is_err());
+    }
+    #[test]
+    fn two_macros_of_one_remote_never_share_a_name() {
+        let (_dir, mut service) = service_with(
+            Brand::Samsung,
+            Saved {
+                token: "t".into(),
+                ..Default::default()
+            },
+        );
+        run(&mut service, save("HDMI", "KEY_SOURCE")).unwrap();
+        run(&mut service, save("DP", "KEY_SOURCE")).unwrap();
+        assert!(run(&mut service, save(" hdmi ", "KEY_SOURCE")).is_err());
+        let rename = |id: &str, name: &str| Action::SaveMacro {
+            id: id.into(),
+            name: name.into(),
+            sequence: "KEY_SOURCE".into(),
+        };
+        assert!(run(&mut service, rename("2", "HDMI")).is_err());
+        // A macro keeps its own name when saved again.
+        run(&mut service, rename("1", "HDMI")).unwrap();
     }
     #[test]
     fn an_unpaired_remote_plays_no_source_macro() {

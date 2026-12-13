@@ -48,6 +48,18 @@ impl Default for Panel {
         }
     }
 }
+/// The name a new macro is offered: `Macro n`, the first from the count up that none
+/// has, as the agent refuses two macros of one name (#870 review).
+fn unused_name(macros: &[Macro]) -> String {
+    (macros.len() + 1..)
+        .map(|n| format!("Macro {n}"))
+        .find(|name| {
+            !macros
+                .iter()
+                .any(|m| m.name.trim().eq_ignore_ascii_case(name))
+        })
+        .expect("fewer macros than names")
+}
 /// A macro being written: `id` empty for a new one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Draft {
@@ -72,6 +84,16 @@ impl Panel {
             self.draft = None;
             self.recording = None;
         }
+    }
+    /// The remote of another brand: the macro being written, and its recording, were
+    /// the other remote's, and are dropped (#870 review: saved on the new brand, the
+    /// draft replaced its macro of the same id).
+    pub fn set_brand(&mut self, brand: Brand) {
+        if brand != self.brand {
+            self.draft = None;
+            self.recording = None;
+        }
+        self.brand = brand;
     }
     pub fn load(&mut self, state: &State) {
         let c = state.config(self.brand);
@@ -489,7 +511,7 @@ impl Panel {
         let Some(draft) = self.draft.as_mut() else {
             if ui.button("New macro").clicked() {
                 self.draft = Some(Draft {
-                    name: format!("Macro {}", macros.len() + 1),
+                    name: unused_name(macros),
                     ..Default::default()
                 });
             }

@@ -299,6 +299,24 @@ pub struct Failure {
     /// is then 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#macro: Option<String>,
+    /// The source the panel was given back once the choice was given up, when it was
+    /// (`Some(None)`, said `null`: no source): a frontend that took the choice shows
+    /// this one again (#870 review).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub restored: Option<Option<String>>,
+}
+
+/// A field that is there, even `null`, is `Some`: what an absent one is not.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The switches that failed, one per panel, until the panel is chosen again, switched or
@@ -368,6 +386,7 @@ impl Failures {
                 remote: None,
                 remote_error: None,
                 r#macro: None,
+                restored: None,
             },
         );
     }
@@ -404,6 +423,7 @@ impl Failures {
                 remote: Some(from.to_owned()),
                 remote_error: Some(remote_error),
                 r#macro: None,
+                restored: None,
             },
         );
         Some(switch)
@@ -438,11 +458,20 @@ impl Failures {
                         remote: None,
                         remote_error: None,
                         r#macro: Some(name.to_owned()),
+                        restored: None,
                     },
                 );
             }
         }
         true
+    }
+
+    /// The choice that failed at `monitor` was given up, and the panel shows `now`
+    /// again: said with the failure, for the frontends that took the choice.
+    pub fn restored(&mut self, monitor: &str, now: Option<String>) {
+        if let Some(failure) = self.failed.get_mut(monitor) {
+            failure.restored = Some(now);
+        }
     }
 
     /// Forgets every panel `exists` no longer knows: its failure, and its attempts. A

@@ -227,6 +227,18 @@ pub struct SwitchFailure {
     pub remote_error: Option<String>,
     /// The network remote macro that was to show the source, when it was one.
     pub r#macro: Option<String>,
+    /// The source the agent gave the panel back once it gave the choice up: `None`
+    /// when it kept the choice, or says nothing of it; `Some(None)` for no source.
+    pub restored: Option<Option<String>>,
+}
+
+/// The source this window should show again for the panel of `failure`: the agent gave
+/// up `failure.source`, which the window still shows (#870 review: the window kept
+/// "Showing laptop" beside the failure, with no button to try the laptop again).
+pub fn given_back(layout: &Layout, failure: &SwitchFailure) -> Option<Option<String>> {
+    let restored = failure.restored.clone()?;
+    let shown = layout.monitor(&failure.monitor)?.active_source.clone();
+    (shown.as_deref() == Some(failure.source.as_str()) && shown != restored).then_some(restored)
 }
 
 /// The failed switches in an agent's state; none from an agent that says nothing of them.
@@ -245,6 +257,7 @@ pub fn switch_failures(snapshot: &Value) -> Vec<SwitchFailure> {
                 remote: text(f, "Remote"),
                 remote_error: text(f, "RemoteError"),
                 r#macro: text(f, "Macro"),
+                restored: f.get("Restored").map(|v| v.as_str().map(str::to_owned)),
             })
         })
         .collect()

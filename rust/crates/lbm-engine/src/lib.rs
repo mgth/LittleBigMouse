@@ -133,6 +133,12 @@ impl MouseEngine {
         self.managed_clip_rect = Rect::empty();
     }
 
+    /// Whether a clip set by LBM may still be active (the hook uses it to let go
+    /// of an edge clip once the pointer has been still for a while).
+    pub fn holds_clip(&self) -> bool {
+        !self.managed_clip_rect.is_empty()
+    }
+
     /// Touch owns an absolute desktop position, including during a temporary
     /// override. Drop mouse crossing history and release only our confinement
     /// before Windows applies that position.
@@ -219,11 +225,22 @@ impl MouseEngine {
     }
 
     /// C++ `CheckForStopped`.
+    ///
+    /// Deviation from the C++: the clip is no longer released on every event,
+    /// only on stop. Pushing against an edge with no neighbour sends an event
+    /// outside the zone on every report, and each one used to release the clip
+    /// here and set it again in `no_zone_matches`. On Windows, a report during
+    /// which the hook calls `ClipCursor` loses its movement (measured, whatever
+    /// the rect), so sliding along such an edge lost most of the horizontal
+    /// motion. The clip is now held while the cursor stays on the zone's edge
+    /// rows/columns (the hook still sees unclamped points, so crossings are
+    /// still detected) and released when the cursor is back in the interior,
+    /// before a crossing, on `ExtFirst`, on freelook entry, on touch and on stop.
     fn check_for_stopped(&mut self, env: &mut impl CursorEnv, e: &MouseEventArg) -> bool {
-        self.restore_managed_clip(env);
         if e.running {
             return false;
         }
+        self.restore_managed_clip(env);
         self.mode = Mode::ExtFirst;
         true
     }
@@ -234,6 +251,8 @@ impl MouseEngine {
         if self.check_for_stopped(env, e) {
             return;
         }
+        // A clip still held from before a layout reload belongs to the old layout.
+        self.restore_managed_clip(env);
         self.old_point = e.point;
         self.old_zone = self.layout.containing_pixel(self.old_point);
         if self.old_zone.is_none() {
@@ -291,13 +310,14 @@ impl MouseEngine {
         // as plain interior moves — with the `dist > 0` thresholds above there are
         // no 0-distance "attempts" keeping the link alive anymore, so resetting
         // unconditionally would restart a half-drained resistance every pixel.
-        if self.current_resistance.is_some()
-            && p_in.x() > bounds.left()
+        // The clip follows the same rule (see `check_for_stopped`).
+        if p_in.x() > bounds.left()
             && p_in.x() < bounds.right() - 1
             && p_in.y() > bounds.top()
             && p_in.y() < bounds.bottom() - 1
         {
             self.current_resistance = None;
+            self.restore_managed_clip(env);
         }
         self.old_point = p_in;
         e.handled = false;
@@ -377,13 +397,14 @@ impl MouseEngine {
             // zero-dx frames land here on the edge columns — resetting there
             // re-armed a half-drained resistance every frame and turned any
             // resisted border into a wall ("adhesion" feel in Cross mode).
-            if self.current_resistance.is_some()
-                && e.point.x() > bounds.left()
+            // The clip follows the same rule (see `check_for_stopped`).
+            if e.point.x() > bounds.left()
                 && e.point.x() < bounds.right() - 1
                 && e.point.y() > bounds.top()
                 && e.point.y() < bounds.bottom() - 1
             {
                 self.current_resistance = None;
+                self.restore_managed_clip(env);
             }
             self.old_point = e.point;
             e.handled = false;
@@ -742,6 +763,9 @@ impl MouseEngine {
 
         let r = self.layout.arena[zone_out].pixels_bounds();
 
+        // Release the edge clip held by `no_zone_matches`; if another app has
+        // replaced it meanwhile, drop our saved clip so its rect is saved instead.
+        self.restore_managed_clip(env);
         self.save_clip(env);
         let mut pos = e.point;
         for rect in &travel {
@@ -762,9 +786,16 @@ impl MouseEngine {
 
     /// C++ `NoZoneMatches` — clip the cursor back into the current zone.
     fn no_zone_matches(&mut self, env: &mut impl CursorEnv, e: &mut MouseEventArg) {
-        self.save_clip(env);
         let bounds = self.layout.arena[self.old_zone.unwrap()].pixels_bounds();
-        self.set_managed_clip(env, bounds);
+        // Already confined to this zone by an earlier push: keep that clip
+        // instead of calling ClipCursor again on every report.
+        if self.managed_clip_rect != bounds || !self.owns_current_clip(env) {
+            // Drop a saved clip that another app has replaced since, so the
+            // rect restored later is that app's, not the one before it.
+            self.restore_managed_clip(env);
+            self.save_clip(env);
+            self.set_managed_clip(env, bounds);
+        }
         e.handled = false;
     }
 
@@ -798,6 +829,7 @@ mod tests {
         hidden: bool,
         clipped_sub: bool,
         tick: u64,
+        set_clip_calls: u32,
     }
 
     impl FakeCursor {
@@ -811,6 +843,7 @@ mod tests {
                 hidden: false,
                 clipped_sub: false,
                 tick: 0,
+                set_clip_calls: 0,
             }
         }
     }
@@ -827,6 +860,7 @@ mod tests {
         }
         fn set_clip(&mut self, r: Rect<i32>) {
             self.clip = r;
+            self.set_clip_calls += 1;
         }
         fn ctrl_down(&self) -> bool {
             self.ctrl
@@ -1126,6 +1160,153 @@ mod tests {
             crossed.unwrap() > 0,
             "resistance must actually resist the first push"
         );
+    }
+
+    #[test]
+    fn sliding_along_an_outer_edge_sets_the_clip_once() {
+        // Left's top edge has no neighbour. Moving left while pushing up sends
+        // every report above the zone; each one used to release the clip and
+        // set it again (two ClipCursor calls per report), which slowed the
+        // pointer down along the edge.
+        let mut eng = engine();
+        let mut env = FakeCursor::new();
+        let original = env.clip;
+        let left = Rect::new(-3840, 0, 3840, 2160);
+        feed(&mut eng, &mut env, -2000, 10); // init in Left
+
+        // A real slide interleaves outward reports with tangential ones that
+        // stay on the edge row (dy = 0): those must not release the clip either.
+        for i in 1..=50 {
+            let ev = feed(&mut eng, &mut env, -2000 - 2 * i, -1);
+            assert!(!ev.handled, "an edge with no neighbour never warps");
+            let ev = feed(&mut eng, &mut env, -2001 - 2 * i, 0);
+            assert!(!ev.handled);
+        }
+        assert_eq!(env.clip, left, "confined to the zone while pushing");
+        assert_eq!(env.set_clip_calls, 1, "one ClipCursor for the whole slide");
+
+        // Leaving the edge releases the confinement.
+        feed(&mut eng, &mut env, -2200, 100);
+        assert_eq!(env.clip, original);
+    }
+
+    #[test]
+    fn crossing_still_works_right_after_an_outer_edge_push() {
+        // Pinned against Left's top edge, then straight into Right: the held
+        // clip must not stop the crossing, and the clip from before LBM must
+        // still be the one restored afterwards.
+        let mut eng = engine();
+        let mut env = FakeCursor::new();
+        let original = env.clip;
+        feed(&mut eng, &mut env, -10, 10); // init in Left, near the right edge
+        feed(&mut eng, &mut env, -5, -1); // push up: confined to Left
+        feed(&mut eng, &mut env, -3, 0); // slide along the top row, clip kept
+        feed(&mut eng, &mut env, -2, -1);
+
+        // Still on the top row: the hook sees the unclamped point past the
+        // right edge even while the clip holds (measured on Windows).
+        let ev = feed(&mut eng, &mut env, 0, 0);
+        assert!(ev.handled, "the crossing into Right must still happen");
+        assert_eq!(env.pos.x(), 0, "landed on Right's first column");
+        assert_eq!(env.clip, Rect::new(0, 0, 3840, 2160));
+
+        feed(&mut eng, &mut env, 100, 100); // interior move in Right
+        assert_eq!(env.clip, original, "the pre-LBM clip is restored");
+    }
+
+    fn cross_engine() -> MouseEngine {
+        let mut eng = MouseEngine::new();
+        eng.load(
+            ZonesLayout::from_xml(
+                &FIXTURE.replace(r#"Algorithm="Strait""#, r#"Algorithm="Cross""#),
+            )
+            .unwrap(),
+        );
+        eng
+    }
+
+    #[test]
+    fn cross_sliding_along_an_outer_edge_sets_the_clip_once() {
+        // Cross twin of sliding_along_an_outer_edge_sets_the_clip_once.
+        let mut eng = cross_engine();
+        let mut env = FakeCursor::new();
+        let original = env.clip;
+        feed(&mut eng, &mut env, -2000, 10); // init in Left
+
+        for i in 1..=50 {
+            let ev = feed(&mut eng, &mut env, -2000 - 2 * i, -1);
+            assert!(!ev.handled, "an edge with no neighbour never warps");
+            let ev = feed(&mut eng, &mut env, -2001 - 2 * i, 0);
+            assert!(!ev.handled);
+        }
+        assert_eq!(env.clip, Rect::new(-3840, 0, 3840, 2160));
+        assert_eq!(env.set_clip_calls, 1, "one ClipCursor for the whole slide");
+
+        feed(&mut eng, &mut env, -2200, 100);
+        assert_eq!(env.clip, original);
+    }
+
+    #[test]
+    fn cross_crossing_still_works_right_after_an_outer_edge_push() {
+        let mut eng = cross_engine();
+        let mut env = FakeCursor::new();
+        let original = env.clip;
+        feed(&mut eng, &mut env, -10, 10);
+        feed(&mut eng, &mut env, -5, -1); // confined to Left
+        feed(&mut eng, &mut env, -3, 0);
+
+        let ev = feed(&mut eng, &mut env, 0, 0);
+        assert!(ev.handled, "the crossing into Right must still happen");
+        assert_eq!(env.pos.x(), 0);
+        assert_eq!(env.clip, Rect::new(0, 0, 3840, 2160));
+
+        feed(&mut eng, &mut env, 100, 100);
+        assert_eq!(env.clip, original);
+    }
+
+    #[test]
+    fn a_clip_replaced_while_held_is_the_one_restored_after_another_push() {
+        // A game takes the clip while LBM holds its edge clip (freelook not
+        // triggered). The next push confines again; leaving the edge must give
+        // the game its rect back, not the clip from before LBM's first push.
+        let mut eng = engine();
+        let mut env = FakeCursor::new();
+        let game = Rect::new(-3000, 0, 500, 500);
+        feed(&mut eng, &mut env, -2000, 10);
+        feed(&mut eng, &mut env, -2001, -1); // LBM confines to Left
+        env.clip = game;
+        feed(&mut eng, &mut env, -2002, -1); // pushed again: LBM confines again
+        assert_eq!(env.clip, Rect::new(-3840, 0, 3840, 2160));
+
+        feed(&mut eng, &mut env, -2100, 100);
+        assert_eq!(env.clip, game);
+    }
+
+    #[test]
+    fn a_clip_replaced_while_held_is_the_one_restored_after_a_crossing() {
+        let mut eng = engine();
+        let mut env = FakeCursor::new();
+        let game = Rect::new(-3000, 0, 500, 500);
+        feed(&mut eng, &mut env, -10, 10);
+        feed(&mut eng, &mut env, -5, -1); // LBM confines to Left
+        env.clip = game;
+        assert!(feed(&mut eng, &mut env, 0, 5).handled); // into Right
+
+        feed(&mut eng, &mut env, 100, 100);
+        assert_eq!(env.clip, game);
+    }
+
+    #[test]
+    fn a_layout_reload_releases_a_held_edge_clip() {
+        let mut eng = engine();
+        let mut env = FakeCursor::new();
+        let original = env.clip;
+        feed(&mut eng, &mut env, -2000, 10);
+        feed(&mut eng, &mut env, -2001, -1); // LBM confines to Left
+        eng.load(ZonesLayout::from_xml(FIXTURE).unwrap());
+
+        feed(&mut eng, &mut env, -2002, 0); // first event after the reload, on the edge row
+        assert_eq!(env.clip, original);
     }
 
     #[test]

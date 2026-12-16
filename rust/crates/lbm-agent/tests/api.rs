@@ -4379,6 +4379,10 @@ async fn a_macro_switch_holds_the_remote_and_its_failure_says_the_source_given_b
     assert_eq!(failure["Source"], dell_there.as_str());
     assert_eq!(failure["Macro"], "Laptop");
     assert_eq!(failure["Restored"], SHARED_DELL);
+    assert!(
+        failure["Attempt"].is_u64(),
+        "said with the attempt given up: {failure}"
+    );
 
     // A panel this machine is not wired to is driven only by a remote it paired with
     // it: read, but not pressed, without one (#870 review).

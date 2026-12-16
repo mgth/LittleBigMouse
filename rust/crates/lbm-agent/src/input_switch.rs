@@ -308,6 +308,11 @@ pub struct Failure {
         deserialize_with = "present"
     )]
     pub restored: Option<Option<String>>,
+    /// The attempt that was given up, said with `restored`: a frontend gives a choice
+    /// back once per attempt, not every time the panel shows that source again (#870
+    /// review: the user may show it later by other means, the TV's own remote say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 /// A field that is there, even `null`, is `Some`: what an absent one is not.
@@ -387,6 +392,7 @@ impl Failures {
                 remote_error: None,
                 r#macro: None,
                 restored: None,
+                attempt: None,
             },
         );
     }
@@ -424,6 +430,7 @@ impl Failures {
                 remote_error: Some(remote_error),
                 r#macro: None,
                 restored: None,
+                attempt: None,
             },
         );
         Some(switch)
@@ -459,6 +466,7 @@ impl Failures {
                         remote_error: None,
                         r#macro: Some(name.to_owned()),
                         restored: None,
+                        attempt: None,
                     },
                 );
             }
@@ -471,6 +479,7 @@ impl Failures {
     pub fn restored(&mut self, monitor: &str, now: Option<String>) {
         if let Some(failure) = self.failed.get_mut(monitor) {
             failure.restored = Some(now);
+            failure.attempt = self.latest.get(monitor).copied();
         }
     }
 

@@ -225,6 +225,9 @@ struct App {
     switching: Option<lbm_app::machines::Switch>,
     /// What became of the last switch, when it is worth saying.
     switch_note: Option<String>,
+    /// The attempts whose given-back source this window has seen, by monitor: each is
+    /// given back once, not every time the panel shows that source again (#870 review).
+    given_back_seen: HashMap<String, Option<u64>>,
     /// A `SetInputsSeparate` the agent has not answered: its request id, and the
     /// monitor it was asked for.
     separating: Option<(u64, String)>,
@@ -764,6 +767,7 @@ impl App {
             separate_refused: None,
             separate_from: None,
             switch_note: None,
+            given_back_seen: HashMap::new(),
             held_pending: HashMap::new(),
             property_error: None,
             resistance: lbm_ui::resistance::Editor::default(),
@@ -1499,6 +1503,13 @@ impl App {
         }
         let mut changed = false;
         for failure in &self.agent.switch_failures {
+            if failure.restored.is_none()
+                || self.given_back_seen.get(&failure.monitor) == Some(&failure.attempt)
+            {
+                continue;
+            }
+            self.given_back_seen
+                .insert(failure.monitor.clone(), failure.attempt);
             let Some(back) = lbm_app::machines::given_back(layout, failure) else {
                 continue;
             };
@@ -7212,6 +7223,7 @@ mod machines_tests {
             remote_error: None,
             r#macro: Some("Laptop".into()),
             restored: None,
+            attempt: None,
         };
         // A failure the agent kept the choice through changes nothing.
         app.agent.switch_failures = vec![failure.clone()];
@@ -7228,11 +7240,32 @@ mod machines_tests {
         assert_eq!(shown(&app).as_deref(), Some(remote.as_str()));
         app.agent.switch_failures = vec![lbm_app::machines::SwitchFailure {
             restored: Some(here.clone()),
+            attempt: Some(7),
             ..failure
         }];
         app.take_given_back();
         assert_eq!(shown(&app), here);
         assert!(!app.dirty(), "the reference follows the agent");
+
+        // The panel shows the given-up source again by other means (the TV's own
+        // remote): the agent still says the failure, but it was given back already.
+        app.switch_locally(
+            &lbm_app::machines::Switch {
+                id: 2,
+                layout: app.layout.as_ref().unwrap().id.clone(),
+                monitor: dell.clone(),
+                source: remote.clone(),
+            },
+            true,
+        );
+        app.take_given_back();
+        assert_eq!(shown(&app).as_deref(), Some(remote.as_str()));
+        assert!(!app.dirty());
+
+        // A later attempt given up is given back in turn.
+        app.agent.switch_failures[0].attempt = Some(8);
+        app.take_given_back();
+        assert_eq!(shown(&app), here);
     }
 
     #[test]
@@ -7259,6 +7292,7 @@ mod machines_tests {
             remote_error: None,
             r#macro: None,
             restored: None,
+            attempt: None,
         }];
         let said = "Could not switch this screen to laptop (input 0x11): \
                     The monitor did not respond in time";

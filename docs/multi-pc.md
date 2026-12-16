@@ -1146,7 +1146,9 @@ edge, then the count to the input, then `KEY_ENTER`.
   included (busy, the remote cannot say whether that source has a macro). No macro is played while the desktop is
   suspended: that choice is refused. A failure is said in `InputSwitchFailures` with
   `Macro` set and `Value` 0, and `Restored` the source the panel was given back when
-  the choice was given up (also after a DDC/CI failure): the window shows it again.
+  the choice was given up (also after a DDC/CI failure), with `Attempt`: the window
+  shows it again, once per attempt — the failure stays said until the next choice, and
+  the panel may show that source later by other means (the TV's own remote).
   Nothing tells whether the monitor really shows the source afterwards.
 - **Where**: only the machine that holds the pairing plays it, so the choice must reach
   that machine's agent; a master without the pairing plays nothing (not yet relayed).

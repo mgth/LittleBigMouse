@@ -230,6 +230,8 @@ pub struct SwitchFailure {
     /// The source the agent gave the panel back once it gave the choice up: `None`
     /// when it kept the choice, or says nothing of it; `Some(None)` for no source.
     pub restored: Option<Option<String>>,
+    /// The attempt given up, said with `restored`: given back once (#870 review).
+    pub attempt: Option<u64>,
 }
 
 /// The source this window should show again for the panel of `failure`: the agent gave
@@ -258,6 +260,7 @@ pub fn switch_failures(snapshot: &Value) -> Vec<SwitchFailure> {
                 remote_error: text(f, "RemoteError"),
                 r#macro: text(f, "Macro"),
                 restored: f.get("Restored").map(|v| v.as_str().map(str::to_owned)),
+                attempt: f["Attempt"].as_u64(),
             })
         })
         .collect()

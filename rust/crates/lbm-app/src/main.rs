@@ -936,6 +936,9 @@ impl App {
                 self.remote_wallpapers.disconnected();
                 self.remote_rulers.disconnected();
                 self.switching = None;
+                // Attempts are numbered by the agent from its start: the next one may
+                // number its attempts the same (#870 review).
+                self.given_back_seen.clear();
                 self.separating = None;
                 self.separate_from = None;
                 // The change may have been made, or half made: the layout shown is not
@@ -7264,6 +7267,24 @@ mod machines_tests {
 
         // A later attempt given up is given back in turn.
         app.agent.switch_failures[0].attempt = Some(8);
+        app.take_given_back();
+        assert_eq!(shown(&app), here);
+
+        // A restarted agent numbers its attempts from 1 again: its attempt 8 given up
+        // is not the one given back already.
+        let said = std::mem::take(&mut app.agent);
+        app.session_event(lbm_app::session::Event::Disconnected("restarted".into()));
+        app.agent = said; // The new agent, reconnected, says the same.
+        app.switch_locally(
+            &lbm_app::machines::Switch {
+                id: 3,
+                layout: app.layout.as_ref().unwrap().id.clone(),
+                monitor: dell.clone(),
+                source: remote.clone(),
+            },
+            true,
+        );
+        assert_eq!(shown(&app).as_deref(), Some(remote.as_str()));
         app.take_given_back();
         assert_eq!(shown(&app), here);
     }

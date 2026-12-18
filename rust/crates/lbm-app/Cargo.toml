@@ -55,6 +55,8 @@ winresource = "0.1.34"
 roxmltree = "0.20"
 
 [dev-dependencies]
+# The remote panel driven as the user would, through the controller that keeps it.
+egui_kittest = "0.36"
 # The real agent, driving the fake hook, so the client is exercised against the server it
 # will actually meet rather than against a double written by whoever wrote the client.
 lbm-agent = { path = "../lbm-agent" }

@@ -60,6 +60,14 @@ fn unused_name(macros: &[Macro]) -> String {
         })
         .expect("fewer macros than names")
 }
+/// The macro being written and its recording, set aside while the panel is rebuilt for
+/// the same monitor ([`Panel::writing`], [`Panel::resume`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Writing {
+    brand: Brand,
+    draft: Option<Draft>,
+    recording: Option<Option<f64>>,
+}
 /// A macro being written: `id` empty for a new one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Draft {
@@ -94,6 +102,22 @@ impl Panel {
             self.recording = None;
         }
         self.brand = brand;
+    }
+    /// The macro being written, or recorded, when one is.
+    pub fn writing(&self) -> Option<Writing> {
+        (self.draft.is_some() || self.recording.is_some()).then(|| Writing {
+            brand: self.brand,
+            draft: self.draft.clone(),
+            recording: self.recording,
+        })
+    }
+    /// Takes up `writing` again, on its remote: a panel opened anew for the monitor it
+    /// was written for (#870 review: the key that switches the input rebuilds the
+    /// layout, and the draft went with the panel).
+    pub fn resume(&mut self, writing: Writing) {
+        self.brand = writing.brand;
+        self.draft = writing.draft;
+        self.recording = writing.recording;
     }
     pub fn load(&mut self, state: &State) {
         let c = state.config(self.brand);

@@ -1132,7 +1132,9 @@ edge, then the count to the input, then `KEY_ENTER`.
   `Macro` to try a sequence unsaved. `KEY_X*n` presses a key n times; a number after a
   key is the wait after it (ms, ≤ 10 s); 1–100 keys, ≤ 40 s in all. The one sequence of
   an older association becomes `Macro 1`. The property panel records a macro from the
-  remote's own keys, with the pauses that wait for the screen. Two macros of one remote
+  remote's own keys, with the pauses that wait for the screen. A macro being written or
+  recorded is kept by the window only, and outlives a rebuild of its monitor (the key
+  that switches the input often causes one). Two macros of one remote
   never share a name (the source selector shows names), and an id is never given twice,
   even after its macro is deleted (`LastMacroId`).
 - **Per source**: `SetSourceMacro { Source, MacroId? }` gives a layout source the macro

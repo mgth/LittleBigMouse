@@ -225,6 +225,24 @@ pub struct SwitchFailure {
     /// The machine asked in its stead, and why it could not either.
     pub remote: Option<String>,
     pub remote_error: Option<String>,
+    /// The network remote macro that was to show the source, when it was one.
+    pub r#macro: Option<String>,
+    /// The source the agent gave the panel back once it gave the choice up: `None`
+    /// when it kept the choice, or says nothing of it; `Some(None)` for no source.
+    pub restored: Option<Option<String>>,
+    /// The attempt given up, said with `restored`: given back once (#870 review).
+    pub attempt: Option<u64>,
+    /// The agent's run that attempt belongs to: the next agent numbers from 1 again.
+    pub run: Option<u64>,
+}
+
+/// The source this window should show again for the panel of `failure`: the agent gave
+/// up `failure.source`, which the window still shows (#870 review: the window kept
+/// "Showing laptop" beside the failure, with no button to try the laptop again).
+pub fn given_back(layout: &Layout, failure: &SwitchFailure) -> Option<Option<String>> {
+    let restored = failure.restored.clone()?;
+    let shown = layout.monitor(&failure.monitor)?.active_source.clone();
+    (shown.as_deref() == Some(failure.source.as_str()) && shown != restored).then_some(restored)
 }
 
 /// The failed switches in an agent's state; none from an agent that says nothing of them.
@@ -242,6 +260,10 @@ pub fn switch_failures(snapshot: &Value) -> Vec<SwitchFailure> {
                 error: text(f, "Error").unwrap_or_default(),
                 remote: text(f, "Remote"),
                 remote_error: text(f, "RemoteError"),
+                r#macro: text(f, "Macro"),
+                restored: f.get("Restored").map(|v| v.as_str().map(str::to_owned)),
+                attempt: f["Attempt"].as_u64(),
+                run: f["Run"].as_u64(),
             })
         })
         .collect()
@@ -257,10 +279,16 @@ pub fn switch_failure_text(
     peers: Option<&State>,
 ) -> String {
     let machine = machine_of(layout, &failure.source).unwrap_or_else(|| this_machine(here));
-    let mut text = format!(
-        "Could not switch this screen to {machine} (input {:#04x}): {}",
-        failure.value, failure.error
-    );
+    let mut text = match &failure.r#macro {
+        Some(name) => format!(
+            "Could not switch this screen to {machine} (remote macro \"{name}\"): {}",
+            failure.error
+        ),
+        None => format!(
+            "Could not switch this screen to {machine} (input {:#04x}): {}",
+            failure.value, failure.error
+        ),
+    };
     if let Some(remote) = &failure.remote {
         let name = peers
             .and_then(|state| state.peers.iter().find(|p| &p.machine_id == remote))

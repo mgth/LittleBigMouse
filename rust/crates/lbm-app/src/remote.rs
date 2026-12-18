@@ -29,9 +29,13 @@ impl Controller {
     }
     pub fn switch(&mut self, brand: Brand) {
         self.generation += 1;
-        self.panel.brand = brand;
+        self.panel.set_brand(brand);
         self.state = None;
         self.error = None;
+    }
+    /// The monitor whose remote this is.
+    pub fn monitor(&self) -> Option<&str> {
+        self.key.as_ref().map(|k| k.monitor.as_str())
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
@@ -79,6 +83,12 @@ impl Controller {
             }
         }
         true
+    }
+    /// Whether the agent has a remote of either brand paired with the selected monitor.
+    pub fn paired(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.samsung.paired || s.hisense.paired)
     }
     pub fn recognized(&self) -> bool {
         self.key

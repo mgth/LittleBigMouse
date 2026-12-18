@@ -563,7 +563,9 @@ fn a_shared_panel_says_which_machine_it_shows_and_switches_to_the_other() {
         .with_size(egui::vec2(400.0, 300.0))
         .build_ui_state(
             |ui, chosen: &mut Option<String>| {
-                if let Some(source) = machines::source_switch(ui, &sources(), Some("DP-1"), true) {
+                if let Some(machines::SwitchDid::Show(source)) =
+                    machines::source_switch(ui, &sources(), Some("DP-1"), true, None)
+                {
                     *chosen = Some(source);
                 }
             },
@@ -585,10 +587,59 @@ fn a_shared_panel_cannot_be_switched_while_the_layout_cannot_change() {
     let mut h = Harness::builder()
         .with_size(egui::vec2(400.0, 300.0))
         .build_ui(|ui| {
-            machines::source_switch(ui, &sources(), Some("DP-1"), false);
+            machines::source_switch(ui, &sources(), Some("DP-1"), false, None);
         });
     h.run();
     assert!(h.get_by_label("Show laptop").accesskit_node().is_disabled());
+}
+
+#[test]
+fn each_source_of_a_shared_panel_can_be_given_the_remote_macro_that_shows_it() {
+    let macros = vec![
+        lbm_ipc::remote::Macro {
+            id: "1".into(),
+            name: "HDMI 1".into(),
+            sequence: "KEY_SOURCE,KEY_LEFT*8,KEY_ENTER".into(),
+        },
+        lbm_ipc::remote::Macro {
+            id: "2".into(),
+            name: "DisplayPort".into(),
+            sequence: "KEY_SOURCE,KEY_RIGHT*8,KEY_ENTER".into(),
+        },
+    ];
+    let mut chosen = std::collections::BTreeMap::new();
+    chosen.insert("DP-1".to_string(), "2".to_string());
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 500.0))
+        .build_ui_state(
+            move |ui, did: &mut Option<machines::SwitchDid>| {
+                let macros = machines::SourceMacros {
+                    macros: &macros,
+                    chosen: &chosen,
+                };
+                if let Some(d) =
+                    machines::source_switch(ui, &sources(), Some("DP-1"), true, Some(macros))
+                {
+                    *did = Some(d);
+                }
+            },
+            None,
+        );
+    h.run();
+    h.get_by_label("Switch the input with a remote macro")
+        .click();
+    h.run();
+    h.get_by_label("Macro to show laptop").click();
+    h.run();
+    h.get_by_label("HDMI 1").click();
+    h.run();
+    assert_eq!(
+        h.state().clone(),
+        Some(machines::SwitchDid::Macro {
+            source: "HDMI-1@a1b2c3d4".into(),
+            macro_id: Some("1".into()),
+        })
+    );
 }
 
 #[test]

@@ -227,7 +227,9 @@ struct App {
     switch_note: Option<String>,
     /// The attempts whose given-back source this window has seen, by monitor: each is
     /// given back once, not every time the panel shows that source again (#870 review).
-    given_back_seen: HashMap<String, Option<u64>>,
+    /// Kept across reconnections: an agent still running says its failures again, and
+    /// a restarted one is told apart by its run.
+    given_back_seen: HashMap<String, (Option<u64>, Option<u64>)>,
     /// A `SetInputsSeparate` the agent has not answered: its request id, and the
     /// monitor it was asked for.
     separating: Option<(u64, String)>,
@@ -936,9 +938,6 @@ impl App {
                 self.remote_wallpapers.disconnected();
                 self.remote_rulers.disconnected();
                 self.switching = None;
-                // Attempts are numbered by the agent from its start: the next one may
-                // number its attempts the same (#870 review).
-                self.given_back_seen.clear();
                 self.separating = None;
                 self.separate_from = None;
                 // The change may have been made, or half made: the layout shown is not
@@ -1507,12 +1506,13 @@ impl App {
         let mut changed = false;
         for failure in &self.agent.switch_failures {
             if failure.restored.is_none()
-                || self.given_back_seen.get(&failure.monitor) == Some(&failure.attempt)
+                || self.given_back_seen.get(&failure.monitor)
+                    == Some(&(failure.run, failure.attempt))
             {
                 continue;
             }
             self.given_back_seen
-                .insert(failure.monitor.clone(), failure.attempt);
+                .insert(failure.monitor.clone(), (failure.run, failure.attempt));
             let Some(back) = lbm_app::machines::given_back(layout, failure) else {
                 continue;
             };
@@ -7227,6 +7227,7 @@ mod machines_tests {
             r#macro: Some("Laptop".into()),
             restored: None,
             attempt: None,
+            run: None,
         };
         // A failure the agent kept the choice through changes nothing.
         app.agent.switch_failures = vec![failure.clone()];
@@ -7244,6 +7245,7 @@ mod machines_tests {
         app.agent.switch_failures = vec![lbm_app::machines::SwitchFailure {
             restored: Some(here.clone()),
             attempt: Some(7),
+            run: Some(1),
             ..failure
         }];
         app.take_given_back();
@@ -7270,21 +7272,31 @@ mod machines_tests {
         app.take_given_back();
         assert_eq!(shown(&app), here);
 
-        // A restarted agent numbers its attempts from 1 again: its attempt 8 given up
-        // is not the one given back already.
-        let said = std::mem::take(&mut app.agent);
-        app.session_event(lbm_app::session::Event::Disconnected("restarted".into()));
-        app.agent = said; // The new agent, reconnected, says the same.
-        app.switch_locally(
-            &lbm_app::machines::Switch {
-                id: 3,
-                layout: app.layout.as_ref().unwrap().id.clone(),
-                monitor: dell.clone(),
-                source: remote.clone(),
-            },
-            true,
-        );
+        // The connection drops while the agent keeps running, and the panel shows the
+        // given-up source again meanwhile: the agent, reconnected, says the same failure,
+        // given back already.
+        let reconnect = |app: &mut App| {
+            let said = std::mem::take(&mut app.agent);
+            app.session_event(lbm_app::session::Event::Disconnected("dropped".into()));
+            app.agent = said;
+            app.switch_locally(
+                &lbm_app::machines::Switch {
+                    id: 3,
+                    layout: app.layout.as_ref().unwrap().id.clone(),
+                    monitor: dell.clone(),
+                    source: remote.clone(),
+                },
+                true,
+            );
+        };
+        reconnect(&mut app);
+        app.take_given_back();
         assert_eq!(shown(&app).as_deref(), Some(remote.as_str()));
+
+        // A restarted agent numbers its attempts from 1 again: its attempt 8 given up is
+        // not the one given back already.
+        reconnect(&mut app);
+        app.agent.switch_failures[0].run = Some(2);
         app.take_given_back();
         assert_eq!(shown(&app), here);
     }
@@ -7314,6 +7326,7 @@ mod machines_tests {
             r#macro: None,
             restored: None,
             attempt: None,
+            run: None,
         }];
         let said = "Could not switch this screen to laptop (input 0x11): \
                     The monitor did not respond in time";

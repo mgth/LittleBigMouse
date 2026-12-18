@@ -483,6 +483,7 @@ mod tests {
                 r#macro: None,
                 restored: None,
                 attempt: None,
+                run: None,
             }]
         );
         // The agent no longer says it (switched since, or an older agent): gone.

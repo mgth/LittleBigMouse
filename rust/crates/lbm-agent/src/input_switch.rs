@@ -313,6 +313,10 @@ pub struct Failure {
     /// review: the user may show it later by other means, the TV's own remote say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u64>,
+    /// The agent's run the attempt belongs to, said with `attempt`: the next agent
+    /// numbers its attempts from 1 again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
 
 /// A field that is there, even `null`, is `Some`: what an absent one is not.
@@ -332,7 +336,7 @@ where
 /// a while: what is said meanwhile of an earlier attempt, on this machine or by a remote,
 /// is no news about the latest and must not give it up. The number is also the one a
 /// remote is sent with `SelectInput` and gives back with its answer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Failures {
     failed: BTreeMap<String, Failure>,
     /// The latest attempt at each panel, by monitor id.
@@ -341,6 +345,24 @@ pub struct Failures {
     /// this machine could not make it.
     asked: HashMap<u64, (String, InputSwitch, String)>,
     last_attempt: u64,
+    /// This agent's run, drawn at its start: attempts are numbered from 1 again by the
+    /// next one, so a give-back is told apart by both (#870 review).
+    run: u64,
+}
+
+impl Default for Failures {
+    fn default() -> Self {
+        let mut b = [0; 8];
+        let _ = getrandom::fill(&mut b);
+        Self {
+            failed: BTreeMap::new(),
+            latest: HashMap::new(),
+            asked: HashMap::new(),
+            last_attempt: 0,
+            // Under 2^53: read exactly as a number by any JSON reader.
+            run: u64::from_le_bytes(b) >> 11,
+        }
+    }
 }
 
 impl Failures {
@@ -393,6 +415,7 @@ impl Failures {
                 r#macro: None,
                 restored: None,
                 attempt: None,
+                run: None,
             },
         );
     }
@@ -431,6 +454,7 @@ impl Failures {
                 r#macro: None,
                 restored: None,
                 attempt: None,
+                run: None,
             },
         );
         Some(switch)
@@ -467,6 +491,7 @@ impl Failures {
                         r#macro: Some(name.to_owned()),
                         restored: None,
                         attempt: None,
+                        run: None,
                     },
                 );
             }
@@ -480,6 +505,7 @@ impl Failures {
         if let Some(failure) = self.failed.get_mut(monitor) {
             failure.restored = Some(now);
             failure.attempt = self.latest.get(monitor).copied();
+            failure.run = Some(self.run);
         }
     }
 

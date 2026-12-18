@@ -232,6 +232,8 @@ pub struct SwitchFailure {
     pub restored: Option<Option<String>>,
     /// The attempt given up, said with `restored`: given back once (#870 review).
     pub attempt: Option<u64>,
+    /// The agent's run that attempt belongs to: the next agent numbers from 1 again.
+    pub run: Option<u64>,
 }
 
 /// The source this window should show again for the panel of `failure`: the agent gave
@@ -261,6 +263,7 @@ pub fn switch_failures(snapshot: &Value) -> Vec<SwitchFailure> {
                 r#macro: text(f, "Macro"),
                 restored: f.get("Restored").map(|v| v.as_str().map(str::to_owned)),
                 attempt: f["Attempt"].as_u64(),
+                run: f["Run"].as_u64(),
             })
         })
         .collect()

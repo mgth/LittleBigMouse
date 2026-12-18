@@ -4383,6 +4383,7 @@ async fn a_macro_switch_holds_the_remote_and_its_failure_says_the_source_given_b
         failure["Attempt"].is_u64(),
         "said with the attempt given up: {failure}"
     );
+    assert!(failure["Run"].is_u64(), "and the agent's run: {failure}");
 
     // A panel this machine is not wired to is driven only by a remote it paired with
     // it: read, but not pressed, without one (#870 review).

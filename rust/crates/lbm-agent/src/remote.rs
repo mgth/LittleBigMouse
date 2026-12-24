@@ -221,7 +221,7 @@ impl Service {
                     if c.macros.len() >= MAX_MACROS {
                         return Err(format!("A screen keeps at most {MAX_MACROS} macros."));
                     }
-                    m.id = next_macro_id(&mut c);
+                    m.id = c.next_macro_id();
                     c.macros.push(m);
                 } else {
                     let saved = c
@@ -395,18 +395,6 @@ fn validate_key(key: &str) -> Result<(), String> {
 const MAX_MACROS: usize = 32;
 const MAX_MACRO_KEYS: usize = 100;
 const MAX_MACRO_TIME: Duration = Duration::from_secs(40);
-/// An id no macro of `c` has had: one past the highest ever given, which `c` keeps.
-fn next_macro_id(c: &mut Saved) -> String {
-    let last = c
-        .macros
-        .iter()
-        .filter_map(|m| m.id.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0)
-        .max(c.last_macro_id);
-    c.last_macro_id = last.saturating_add(1);
-    c.last_macro_id.to_string()
-}
 /// The keys of a macro and the wait after each: `KEY_X` waits 150 ms, a number after a
 /// key sets its wait in ms, and `KEY_X*n` presses it n times. Pressing an arrow more
 /// often than the list is long pins the selection to that edge, whatever was selected.
@@ -668,6 +656,23 @@ mod tests {
         // The ids held by a client from before are gone for good.
         assert!(run(&mut service, Action::DeleteMacro { id: "1".into() }).is_err());
         assert!(run(&mut service, Action::DeleteMacro { id: "2".into() }).is_err());
+    }
+    #[test]
+    fn the_id_of_a_deleted_older_macro_is_never_given_again() {
+        // An association older than the named macros: its one sequence is `Macro 1`.
+        let (dir, mut service) = service_with(
+            Brand::Samsung,
+            Saved {
+                token: "t".into(),
+                picture_macro: "KEY_SOURCE".into(),
+                ..Default::default()
+            },
+        );
+        run(&mut service, Action::DeleteMacro { id: "1".into() }).unwrap();
+        let mut service = Service::new(dir.path().into());
+        let state = run(&mut service, save("HDMI", "KEY_SOURCE")).unwrap();
+        assert_eq!(state.samsung.macros[0].id, "2");
+        assert!(run(&mut service, Action::DeleteMacro { id: "1".into() }).is_err());
     }
     #[test]
     fn two_macros_of_one_remote_never_share_a_name() {

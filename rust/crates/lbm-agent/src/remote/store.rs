@@ -64,11 +64,21 @@ impl Saved {
         }
         self.macros.clone()
     }
-    /// Moves an older association's sequence into `macros`, before they are changed.
+    /// Moves an older association's sequence into `macros`, before they are changed, and
+    /// counts the ids they hold as given: a macro deleted next takes no trace of its id
+    /// with it, the adopted `Macro 1` included.
     pub fn adopt_legacy_macro(&mut self, brand: Brand) {
         self.macros = self.macros(brand);
         self.picture_macro.clear();
         self.key_macro.clear();
+        let highest = self.macros.iter().filter_map(|m| m.id.parse().ok()).max();
+        self.last_macro_id = self.last_macro_id.max(highest.unwrap_or(0));
+    }
+    /// An id no macro has had: one past the highest ever given. The macros must have been
+    /// through [`Saved::adopt_legacy_macro`].
+    pub fn next_macro_id(&mut self) -> String {
+        self.last_macro_id = self.last_macro_id.saturating_add(1);
+        self.last_macro_id.to_string()
     }
     pub fn public(&self, brand: Brand) -> Config {
         Config {

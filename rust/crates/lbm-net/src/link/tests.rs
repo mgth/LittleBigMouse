@@ -34,34 +34,53 @@ fn node() -> Node {
 
 /// A remote listening and a master connecting to it, both at `Pending`.
 async fn meet(remote: &Node, master: &Node) -> (Listener, Pending, Pending) {
+    meet_with(remote, master, fast()).await
+}
+
+async fn meet_with(remote: &Node, master: &Node, options: Options) -> (Listener, Pending, Pending) {
     let mut listener = listen(
         "127.0.0.1:0",
         &remote.identity,
         Hello::new("tower", "test", Role::Remote),
-        fast(),
+        options.clone(),
     )
     .await
     .unwrap();
     let address = listener.local_addr();
-    let identity = master.identity.clone();
-    let connecting = tokio::spawn(async move {
+    let connecting = async {
         connect(
             address,
-            &identity,
+            &master.identity,
             Hello::new("desk", "test", Role::Master),
-            fast(),
+            options.clone(),
         )
         .await
-    });
-    let at_remote = listener.next().await.unwrap().unwrap();
-    let at_master = connecting.await.unwrap().unwrap();
+        .expect("the master could not connect")
+    };
+    let accepting = async {
+        let pending = listener.next().await.expect("the listener stopped");
+        pending.expect("the remote could not take the connection")
+    };
+    // Together: a side that fails says why, where the other would wait for it forever.
+    let (at_remote, at_master) = tokio::join!(accepting, connecting);
     (listener, at_remote, at_master)
 }
 
 /// A live link, seen from the master and from the remote.
 async fn linked() -> (Link, Link) {
+    linked_with(fast()).await
+}
+
+/// A live link with the protocol's own timings, for a test that moves a lot of data and
+/// is not about them: both ends share one thread here, and on a busy machine a write can
+/// wait for longer than [`fast`] gives a peer.
+async fn linked_patiently() -> (Link, Link) {
+    linked_with(Options::default()).await
+}
+
+async fn linked_with(options: Options) -> (Link, Link) {
     let (remote, master) = (node(), node());
-    let (_listener, at_remote, at_master) = meet(&remote, &master).await;
+    let (_listener, at_remote, at_master) = meet_with(&remote, &master, options).await;
     let (on_remote, on_master) = tokio::join!(at_remote.accept(), at_master.accept());
     (on_master.unwrap(), on_remote.unwrap())
 }
@@ -210,6 +229,38 @@ async fn a_dead_peer_is_noticed() {
 }
 
 #[tokio::test]
+async fn frames_left_waiting_by_a_slow_reader_are_not_silence() {
+    let (mut master, mut raw) = linked_to_raw().await;
+    let batches: Vec<Vec<u8>> = (0..100)
+        .map(|i| input::encode(&[InputEvent::Motion { x: i, y: 0 }]))
+        .collect();
+    // More than the events queue holds: the link stops reading until the caller does.
+    assert!(batches.len() > fast().queue);
+    for batch in &batches {
+        let frame = wire::encode_input(batch).unwrap();
+        wire::write_frame(&mut raw, &frame).await.unwrap();
+    }
+    tokio::time::sleep(fast().dead_after() * 2).await;
+    // The peer spoke, and it is this side that did not listen.
+    for batch in batches {
+        assert_eq!(next(&mut master).await, Event::Input(batch));
+    }
+    assert_eq!(next(&mut master).await, Event::Closed(CloseReason::Lost));
+}
+
+#[tokio::test]
+async fn a_machine_that_stalled_does_not_blame_its_peer() {
+    let (mut master, mut remote) = linked().await;
+    // Until both links' tasks are running and have pinged.
+    tokio::time::sleep(fast().keepalive * 2).await;
+    // Both ends run on this one thread: nothing of either link moves meanwhile.
+    std::thread::sleep(fast().dead_after() * 2);
+    let quiet = fast().keepalive * 4;
+    assert!(timeout(quiet, master.next()).await.is_err());
+    assert!(timeout(Duration::ZERO, remote.next()).await.is_err());
+}
+
+#[tokio::test]
 async fn a_vanished_peer_closes_the_link() {
     let (mut master, raw) = linked_to_raw().await;
     drop(raw);
@@ -279,6 +330,11 @@ async fn bulk_until_last(link: &mut Link, transfer: u64) -> (Vec<u8>, Vec<Event>
                     return (data, others);
                 }
             }
+            // Said here, or the next read only finds the link gone, and not why.
+            Event::Closed(reason) => panic!(
+                "the link closed during transfer {transfer}, after {} bytes: {reason:?}",
+                data.len()
+            ),
             other => others.push(other),
         }
     }
@@ -286,7 +342,7 @@ async fn bulk_until_last(link: &mut Link, transfer: u64) -> (Vec<u8>, Vec<Event>
 
 #[tokio::test]
 async fn a_bulk_transfer_arrives_whole_in_pieces() {
-    let (master, mut remote) = linked().await;
+    let (master, mut remote) = linked_patiently().await;
     let data: Vec<u8> = (0..BULK_PIECE * 3 + 5).map(|i| i as u8).collect();
     master.sender().bulk(7, &data).await.unwrap();
     master.sender().bulk(8, &[]).await.unwrap();
@@ -300,7 +356,7 @@ async fn a_bulk_transfer_arrives_whole_in_pieces() {
 
 #[tokio::test]
 async fn input_overtakes_a_bulk_transfer_under_way() {
-    let (master, mut remote) = linked().await;
+    let (master, mut remote) = linked_patiently().await;
     let sender = master.sender();
     let data = vec![0x5a; 8 * 1024 * 1024];
     let transfer = tokio::spawn({
@@ -325,7 +381,7 @@ async fn input_overtakes_a_bulk_transfer_under_way() {
 
 #[tokio::test]
 async fn two_sides_sending_bulk_at_once_both_finish() {
-    let (mut master, mut remote) = linked().await;
+    let (mut master, mut remote) = linked_patiently().await;
     let data = vec![1u8; 2 * 1024 * 1024];
     let (to_remote, to_master) = (master.sender(), remote.sender());
     let sending = tokio::spawn({

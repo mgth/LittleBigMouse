@@ -454,7 +454,7 @@ pub struct Controller {
     pub remotes: Vec<Remote>,
     pub panel: lbm_ui::machines::Panel,
     /// The last request the agent refused.
-    pub error: Option<String>,
+    pub error: Option<lbm_ui::machines::Refusal>,
     asked: HashMap<u64, &'static str>,
 }
 
@@ -538,7 +538,12 @@ impl Controller {
                 Some(false)
             }
             Err(why) => {
-                self.error = Some(format!("{method} refused: {why}"));
+                let said = format!("{method} refused: {why}");
+                self.error = Some(if method == "PeerConnect" {
+                    lbm_ui::machines::Refusal::Connect(said)
+                } else {
+                    lbm_ui::machines::Refusal::Other(said)
+                });
                 Some(false)
             }
         }
@@ -1020,7 +1025,24 @@ mod tests {
             Some(false)
         );
         assert!(!machines.busy());
-        assert!(machines.error.as_deref().unwrap().contains("nobody there"));
+        assert_eq!(
+            machines.error,
+            Some(lbm_ui::machines::Refusal::Connect(
+                "PeerConnect refused: nobody there".into()
+            ))
+        );
+        machines.sent(6, "PeerForget");
+        assert_eq!(
+            machines.error, None,
+            "a new request clears the last refusal"
+        );
+        machines.answered(6, &Err("unknown machine".into()));
+        assert_eq!(
+            machines.error,
+            Some(lbm_ui::machines::Refusal::Other(
+                "PeerForget refused: unknown machine".into()
+            ))
+        );
         assert_eq!(machines.answered(5, &Ok(Value::Null)), None, "not ours");
     }
 

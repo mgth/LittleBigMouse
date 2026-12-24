@@ -1596,6 +1596,12 @@ impl App {
         if let Some(note) = &self.switch_note {
             ui.small(note);
         }
+        if let Some(why) = self.remote.source_macro_refused(&id) {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Macro choice refused: {why}"),
+            );
+        }
         if let Some(failed) = self.switch_failure(layout, &id) {
             ui.colored_label(ui.visuals().error_fg_color, failed);
         }
@@ -7355,6 +7361,58 @@ mod machines_tests {
             .all(|t| t.problem.is_none()));
         let (text, _) = properties(&mut app);
         assert!(!text.contains("Could not switch"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_source_macro_is_said_under_the_shared_screen_switch_in_any_mode() {
+        use lbm_ipc::remote::{Action, Brand, Command};
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, _incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Size;
+        app.selected = Some(dell.clone());
+        // Read by an earlier visit to the VCP mode.
+        app.remote.select(Some(lbm_app::vcp::Key {
+            layout: app.layout.as_ref().unwrap().id.clone(),
+            revision: 1,
+            monitor: dell.clone(),
+        }));
+        let busy = "A remote command is already running";
+        let refuse = |app: &mut App, id, action| {
+            let command = Command {
+                brand: Brand::Samsung,
+                action,
+            };
+            assert!(app.remote.request(id, command).is_some());
+            assert!(app.remote.answered(id, &Err(busy.into())));
+        };
+        let choice = || Action::SetSourceMacro {
+            source: "laptop".into(),
+            macro_id: Some("1".into()),
+        };
+
+        refuse(&mut app, 1, choice());
+        let (text, _) = properties(&mut app);
+        assert!(
+            text.contains(&format!("Macro choice refused: {busy}")),
+            "{text}"
+        );
+
+        // Another command's error is the remote's own, said in its section.
+        refuse(&mut app, 2, Action::VolumeRead);
+        let (text, _) = properties(&mut app);
+        assert!(!text.contains("Macro choice refused"), "{text}");
+
+        // Nor is it said once the choice is made again and awaited, or for another screen.
+        refuse(&mut app, 3, choice());
+        assert!(app.remote.source_macro_refused("another").is_none());
+        let again = Command {
+            brand: Brand::Samsung,
+            action: choice(),
+        };
+        assert!(app.remote.request(4, again).is_some());
+        let (text, _) = properties(&mut app);
+        assert!(!text.contains("Macro choice refused"), "{text}");
     }
 
     /// The box that keeps a panel's inputs apart: shown for the monitors the agent's

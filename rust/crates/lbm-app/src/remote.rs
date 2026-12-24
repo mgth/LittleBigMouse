@@ -8,6 +8,9 @@ pub struct Controller {
     pending: Option<(u64, u64, bool)>,
     pub state: Option<State>,
     pub error: Option<String>,
+    /// Whether the last request gave a source its macro: asked under "Shared screen",
+    /// where the remote's own error is not shown (#870 review).
+    source_macro: bool,
     pub panel: lbm_ui::remote::Panel,
     /// The macro being written for a monitor, by layout and monitor id, while another
     /// key is selected: a rebuild selects none, then the same monitor at another
@@ -68,6 +71,7 @@ impl Controller {
             command.action,
             Action::Info | Action::Save { .. } | Action::Pair { .. } | Action::RequestPin { .. }
         );
+        self.source_macro = matches!(command.action, Action::SetSourceMacro { .. });
         self.pending = Some((id, self.generation, load));
         self.error = None;
         Some(
@@ -99,6 +103,12 @@ impl Controller {
             }
         }
         true
+    }
+    /// Why the last choice of a source's macro was refused, for `monitor`.
+    pub fn source_macro_refused(&self, monitor: &str) -> Option<&str> {
+        self.error
+            .as_deref()
+            .filter(|_| self.source_macro && self.monitor() == Some(monitor))
     }
     /// Whether the agent has a remote of either brand paired with the selected monitor.
     pub fn paired(&self) -> bool {

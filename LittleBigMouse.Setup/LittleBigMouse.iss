@@ -373,10 +373,15 @@ begin
     if not InProgramFiles then
       Principal.RunLevel := 0;
     { TASK_CREATE_OR_UPDATE, the account and logon type the task already has, no
-      password: Unassigned leaves the arguments out (Null would pass VT_NULL). }
+      password: Unassigned leaves the arguments out (Null would pass VT_NULL).
+      The definition goes as its XML, not as the object (RegisterTaskDefinition): before
+      Inno Setup 6.7.4, a COM object passed as an argument to a COM method is released
+      once too often, which freed Definition while it was still held here and could end
+      the setup on a heap corruption (0xC0000374). Pass no COM object to a COM method in
+      this section. }
     RetargetStep := 'registering ' + Name + ' through COM';
-    Folder.RegisterTaskDefinition(Name, Definition, 6, Unassigned, Unassigned,
-                                  Principal.LogonType);
+    Folder.RegisterTask(Name, Definition.XmlText, 6, Unassigned, Unassigned,
+                        Principal.LogonType);
     Log('Logon task ' + Name + ' now launches the agent');
   except
     { Seen on a GitHub runner: the registration throws, with no message. schtasks

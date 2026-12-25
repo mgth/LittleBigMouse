@@ -180,6 +180,33 @@ pub fn reads(layout: &Layout, publishing: bool) -> Vec<InputRead> {
         .collect()
 }
 
+/// Whether `value`, read while `source` is taken for the one `monitor` shows, may become
+/// that source's. A panel that detaches its hidden machines is switched, and another
+/// machine detached, on that value's word: a reading from before the panel moved — a
+/// remote reads on its display events, not after a switch — is the input of another
+/// machine. There, a value once known stays, unless it is another machine's as well; and
+/// one a remote `published` is taken only once the inputs of the other machines are
+/// known, which it could be.
+fn may_learn(layout: &Layout, monitor: &str, source: &str, value: u16, published: bool) -> bool {
+    let (Some(panel), Some(this)) = (layout.monitor(monitor), layout.source(source)) else {
+        return false;
+    };
+    if !panel.detach_when_hidden {
+        return true;
+    }
+    let others: Vec<Option<u16>> = panel
+        .sources
+        .iter()
+        .filter_map(|id| layout.source(id))
+        .filter(|s| s.source.host != this.source.host)
+        .map(|s| s.source.input_source)
+        .collect();
+    let taken = |value: u16| others.contains(&Some(value));
+    !taken(value)
+        && this.source.input_source.is_none_or(taken)
+        && !(published && others.contains(&None))
+}
+
 /// Remembers what was read, for the sources still shown as they were when read.
 /// Whether a value changed.
 pub fn learn(layout: &mut Layout, readings: &[(InputRead, u16)]) -> bool {
@@ -193,7 +220,10 @@ pub fn learn(layout: &mut Layout, readings: &[(InputRead, u16)]) -> bool {
         let known = layout
             .source(&read.source)
             .and_then(|s| s.source.input_source);
-        if still_shown && known != Some(*value) {
+        if still_shown
+            && known != Some(*value)
+            && may_learn(layout, &read.monitor, &read.source, *value, false)
+        {
             layout.set_source_input(&read.source, Some(*value));
             changed = true;
         }
@@ -223,8 +253,13 @@ pub fn without_inputs(remotes: &[RemoteScreens]) -> Vec<RemoteScreens> {
 
 /// What a remote read of its panels, adopted for its sources that their panels show. A
 /// remote cannot tell whether the panel it reads shows it or the other machine, when
-/// the monitor keeps both inputs alive; the layout can. Whether a value changed.
-pub fn adopt_published(layout: &mut Layout, remotes: &[RemoteScreens]) -> bool {
+/// the monitor keeps both inputs alive; the layout can. Not for the monitors `moving`,
+/// which may not show yet what the layout says. Whether a value changed.
+pub fn adopt_published(
+    layout: &mut Layout,
+    remotes: &[RemoteScreens],
+    moving: impl Fn(&str) -> bool,
+) -> bool {
     let mut adopted = Vec::new();
     for remote in remotes {
         for display in &remote.displays {
@@ -236,7 +271,11 @@ pub fn adopt_published(layout: &mut Layout, remotes: &[RemoteScreens]) -> bool {
                 continue;
             };
             let known = layout.source(&source).and_then(|s| s.source.input_source);
-            if shown(layout, &monitor, &source) && known != Some(value) {
+            if shown(layout, &monitor, &source)
+                && known != Some(value)
+                && !moving(&monitor)
+                && may_learn(layout, &monitor, &source, value, true)
+            {
                 adopted.push((source, value));
             }
         }
@@ -401,6 +440,11 @@ impl Failures {
         true
     }
 
+    /// Whether `attempt` is still the latest choice at `monitor`.
+    pub fn is_latest(&self, monitor: &str, attempt: u64) -> bool {
+        self.latest.get(monitor) == Some(&attempt)
+    }
+
     /// Nobody could switch the panel, for `why`.
     pub fn failed(&mut self, switch: &InputSwitch, why: &str) {
         self.failed.insert(
@@ -420,6 +464,16 @@ impl Failures {
         );
     }
 
+    /// Whether the remote `from` was asked to switch a panel as the attempt numbered
+    /// `request`, not answered yet and still the latest there.
+    pub fn awaits(&self, from: &str, request: u64) -> bool {
+        self.asked
+            .get(&request)
+            .is_some_and(|(machine, switch, _)| {
+                machine == from && self.latest.get(&switch.monitor) == Some(&request)
+            })
+    }
+
     /// What the remote `from` answered to the attempt numbered `request`: `error` is why
     /// it could not. The switch it answered for, when it failed — `None` when it worked,
     /// or when the answer is not about the latest attempt at that panel, or carries no
@@ -431,10 +485,7 @@ impl Failures {
         error: Option<String>,
     ) -> Option<InputSwitch> {
         let request = request?;
-        let current = |(machine, switch, _): &(String, InputSwitch, String)| {
-            machine == from && self.latest.get(&switch.monitor) == Some(&request)
-        };
-        if !self.asked.get(&request).is_some_and(current) {
+        if !self.awaits(from, request) {
             return None;
         }
         let (_, switch, why) = self.asked.remove(&request).expect("checked above");
@@ -499,6 +550,26 @@ impl Failures {
         true
     }
 
+    /// The output that was to bring `source` to `monitor` could not be attached, for
+    /// `why`: nothing was switched. `value` is then 0, and there is no macro.
+    pub fn output_failed(&mut self, monitor: &str, source: &str, why: &str) {
+        self.failed.insert(
+            monitor.to_owned(),
+            Failure {
+                monitor: monitor.to_owned(),
+                source: source.to_owned(),
+                value: 0,
+                error: why.to_owned(),
+                remote: None,
+                remote_error: None,
+                r#macro: None,
+                restored: None,
+                attempt: None,
+                run: None,
+            },
+        );
+    }
+
     /// The choice that failed at `monitor` was given up, and the panel shows `now`
     /// again: said with the failure, for the frontends that took the choice.
     pub fn restored(&mut self, monitor: &str, now: Option<String>) {
@@ -525,7 +596,7 @@ impl Failures {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use lbm_ipc::peer::PeerDisplay;
     use lbm_layout::linux::{add_monitor, LinuxEdid, LinuxMonitor};
     use lbm_layout::model::LayoutOptions;
@@ -534,21 +605,21 @@ mod tests {
     use super::*;
     use crate::vcp::{DdcCall, FakeDdc};
 
-    const LAPTOP: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    pub(crate) const LAPTOP: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
     const DP: u16 = 0x0f;
     const HDMI: u16 = 0x11;
 
     /// This machine with the Dell on DP-1, and the laptop with it on HDMI-1, both
     /// attached as given: the layout and what the laptop reported.
-    struct Desk {
-        layout: Layout,
-        remotes: Vec<RemoteScreens>,
-        dell: String,
-        here: String,
-        there: String,
+    pub(crate) struct Desk {
+        pub(crate) layout: Layout,
+        pub(crate) remotes: Vec<RemoteScreens>,
+        pub(crate) dell: String,
+        pub(crate) here: String,
+        pub(crate) there: String,
     }
 
-    fn desk(vcp_control: bool, here_attached: bool, there_attached: bool) -> Desk {
+    pub(crate) fn desk(vcp_control: bool, here_attached: bool, there_attached: bool) -> Desk {
         let mut layout = Layout::new(LayoutOptions {
             vcp_control,
             ..Default::default()
@@ -767,14 +838,14 @@ mod tests {
         // on HDMI-1 is then this machine's input, and must not become the laptop's.
         let mut d = desk(true, true, true);
         d.remotes[0].displays[0].input_source = Some(DP);
-        assert!(!adopt_published(&mut d.layout, &d.remotes));
+        assert!(!adopt_published(&mut d.layout, &d.remotes, |_| false));
         assert_eq!(d.layout.source(&d.there).unwrap().source.input_source, None);
 
         // The laptop alone has it: its reading is its input.
         let mut d = desk(true, false, true);
         d.layout.resolve_active_sources();
         d.remotes[0].displays[0].input_source = Some(HDMI);
-        assert!(adopt_published(&mut d.layout, &d.remotes));
+        assert!(adopt_published(&mut d.layout, &d.remotes, |_| false));
         assert_eq!(
             d.layout.source(&d.there).unwrap().source.input_source,
             Some(HDMI)
@@ -1035,5 +1106,50 @@ mod tests {
         tried(&mut failures, &switch, Outcome::Failed("here".into()));
         let json = serde_json::to_value(failures.current()).unwrap();
         assert!(json[0].get("Remote").is_none(), "{json}");
+    }
+
+    #[test]
+    fn a_panel_that_detaches_learns_no_input_of_another_machine() {
+        let publish = |d: &mut Desk, value| {
+            for display in d.remotes.iter_mut().flat_map(|r| &mut r.displays) {
+                display.input_source = Some(value);
+            }
+        };
+        let mut d = desk(true, true, true);
+        d.layout.set_detach_when_hidden(&d.dell, true);
+        d.layout.set_active_source(&d.dell, Some(d.there.clone()));
+        d.layout.set_source_input(&d.here, Some(0x0f));
+        d.layout.set_source_input(&d.there, None);
+        let value = |d: &Desk, id: &str| d.layout.source(id).unwrap().source.input_source;
+
+        // Read by the laptop while the panel still showed this machine: known by its
+        // value, or not to be told while this machine's is not known.
+        publish(&mut d, 0x0f);
+        assert!(!adopt_published(&mut d.layout, &d.remotes, |_| false));
+        d.layout.set_source_input(&d.here, None);
+        assert!(!adopt_published(&mut d.layout, &d.remotes, |_| false));
+        d.layout.set_source_input(&d.here, Some(0x0f));
+        // The panel is moving: whose input it is, nobody knows.
+        publish(&mut d, 0x11);
+        assert!(!adopt_published(&mut d.layout, &d.remotes, |_| true));
+        assert_eq!(value(&d, &d.there), None);
+        assert!(adopt_published(&mut d.layout, &d.remotes, |_| false));
+        // Once known it stays, whatever is read next.
+        for stale in [0x0f, 0x12] {
+            publish(&mut d, stale);
+            assert!(!adopt_published(&mut d.layout, &d.remotes, |_| false));
+            assert_eq!(value(&d, &d.there), Some(0x11));
+        }
+        // Unless it was wrong: the input of this machine, learnt before.
+        d.layout.set_source_input(&d.there, Some(0x0f));
+        publish(&mut d, 0x12);
+        assert!(adopt_published(&mut d.layout, &d.remotes, |_| false));
+        assert_eq!(value(&d, &d.there), Some(0x12));
+
+        // Without the option, a new reading is taken as before.
+        d.layout.set_detach_when_hidden(&d.dell, false);
+        publish(&mut d, 0x0f);
+        assert!(adopt_published(&mut d.layout, &d.remotes, |_| false));
+        assert_eq!(value(&d, &d.there), Some(0x0f));
     }
 }

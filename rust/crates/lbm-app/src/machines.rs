@@ -245,16 +245,30 @@ pub fn given_back(layout: &Layout, failure: &SwitchFailure) -> Option<Option<Str
     (shown.as_deref() == Some(failure.source.as_str()) && shown != restored).then_some(restored)
 }
 
+/// What an agent's state says of a panel shared by several machines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownSource {
+    pub monitor: String,
+    /// The source it shows.
+    pub active: Option<String>,
+    /// Whether the machines it does not show are detached from it.
+    pub detach_when_hidden: bool,
+}
+
 /// The source each panel shared by several machines shows, in an agent's state; none from
 /// an agent that says nothing of them.
-pub fn shown_sources(snapshot: &Value) -> Vec<(String, Option<String>)> {
+pub fn shown_sources(snapshot: &Value) -> Vec<ShownSource> {
     snapshot["SharedScreens"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|s| {
             let monitor = s["Monitor"].as_str().filter(|m| !m.is_empty())?;
-            Some((monitor.to_owned(), s["Active"].as_str().map(str::to_owned)))
+            Some(ShownSource {
+                monitor: monitor.to_owned(),
+                active: s["Active"].as_str().map(str::to_owned),
+                detach_when_hidden: s["DetachWhenHidden"] == true,
+            })
         })
         .collect()
 }
@@ -296,6 +310,11 @@ pub fn switch_failure_text(
     let mut text = match &failure.r#macro {
         Some(name) => format!(
             "Could not switch this screen to {machine} (remote macro \"{name}\"): {}",
+            failure.error
+        ),
+        // Its output could not be attached: no input was to be written yet.
+        None if failure.value == 0 => format!(
+            "Could not switch this screen to {machine}: {}",
             failure.error
         ),
         None => format!(

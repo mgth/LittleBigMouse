@@ -79,8 +79,9 @@ the Windows secure desktop (UAC, lock screen), the portal and X11 backends as ma
     ended — the hook restarted, crashed, or failed to read in time — or a crossing found
     no hook to take it); the master brings its pointer home (see "The end of a hop"). Added after protocol 1 without a new version, an older
     master ignores it as an unknown type
-  - `InputSwitched { Display, Value, Request?, Error? }` — remote → master: how the
-    `SelectInput` numbered `Request` went, `Error` saying why it failed; the master
+  - `InputSwitched { Display, Value, Request?, Wrote?, Error? }` — remote → master: how the
+    `SelectInput` numbered `Request` went, `Error` saying why it failed, `Wrote` that the
+    monitor showed another input until then; the master
     numbers each choice it accepts for a panel at once, and heeds only what is said of
     its latest choice for that panel (see "Input
     switching"). Added after protocol 1 without a new version, an older master ignores
@@ -1111,7 +1112,9 @@ What lot 8 does (`lbm-agent/src/input_switch.rs`, `vcp.rs`):
   Active?, Sources: [{ Id, Machine?, Selectable }] }]`, the panels of the current layout
   that more than one machine shows (`Machine` absent for this one). `Selectable` is false
   for a source `SetActiveSource` would refuse: not on its machine's desktop, its input
-  value not known, and no macro of the panel's network remote to show it. The tray offers
+  value not known, and no macro of the panel's network remote to show it. On a
+  panel that detaches its hidden machines, a source not on its desktop can be chosen as long
+  as its machine is linked: its output is attached first. The tray offers
   "Show <machine> on <screen>" for each selectable source a panel does not show; what the agent
   refuses, and a switch that failed afterwards, is said in its tooltip (and in a notice on
   Windows for a refusal). An open window takes `Active` as it changes: a choice made in
@@ -1174,6 +1177,64 @@ edge, then the count to the input, then `KEY_ENTER`.
   pairing), and the window shows it, so the macro that brings the panel back is played
   from its list. The source selector cannot offer this machine's input then, as the
   layout no longer has it.
+
+### Detaching a hidden screen
+
+A panel several machines show stays on the desktop of each while it shows another, when
+the monitor keeps the input it does not show alive (most DisplayPort ones): the desktop
+goes on over a screen nobody sees — the primary one, as often as not, with its panel,
+its notifications and the windows that open there. With `DetachWhenHidden` on the panel
+(the master's layout, saved; `SetDetachWhenHidden { LayoutId, Monitor, Detach }`, the
+window's "Detach from the machine it does not show"), each machine has its output to it
+detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`).
+
+- **On `SetActiveSource`**: the output of the machine chosen is attached first, and the
+  rest waits until its machine says it is. Asked even when the layout has it attached: the
+  layout is behind the outputs (it may be detaching, its machine be gone), and nothing is
+  ever detached on the layout's word alone. Then the input is switched as above (VCP 0x60,
+  a remote macro, or nothing: a monitor that follows the signal by itself); then the
+  outputs of the other machines are detached, once the switch went well (written, already
+  shown, the remote's `InputSwitched` without error, the macro played) — at once when
+  there is nothing to switch. "Went well" is that it was sent: no monitor tells what it
+  shows. A monitor found on the input wanted (already shown, or an `InputSwitched` without
+  `Wrote`) has a machine detached only if that machine's input value is known and is
+  another one: the value may be wrong, and the panel still on that machine. Nor is a
+  machine detached whose input value is the one just written.
+- **The input values** of such a panel are learnt more carefully than above: none while a
+  choice is under way, none that another machine's source has, and a value once known
+  stays. A remote reads its panels at its display events, not after a switch, and what it
+  published may be the input of the machine left: it is taken only once the values of the
+  other machines are known. Until then the outputs alone change, and the monitor has to
+  follow the signal. A cable moved to another input is learnt again with the option off.
+- **When a step fails**, the machine left keeps its output. An attach that fails, a
+  remote that has not answered after 15 s (unlinked, or too old for `SetOutput`), a
+  desktop suspended meanwhile, a remote that has not answered a `SelectInput` after 30 s,
+  or a failed switch gives the choice up: the panel goes back
+  to the source it showed (`Restored` of `InputSwitchFailures`, with `Value` 0 when no
+  switch was tried). Nothing is detached then, not even the output attached for the
+  choice: the machine gone back to may have left since. The next choice detaches it. A
+  choice of a machine that is not linked is refused.
+- **A newer choice of the panel** overtakes the one under way: what that one had still to
+  detach, or had attached, is detached once the newer one shows, unless it is what the
+  panel shows. Refused while the desktop is suspended, or while another display change
+  holds this machine's displays, if its own output is to change.
+- **Turned off**, the option has every other machine linked then attach its output again. It is the layout's: with another set of monitors, hence another layout, an
+  output already detached stays so until its source is attached by hand.
+- **Who**: a machine changes its own outputs only. The master changes its own, and asks
+  a remote with `SetOutput { Display, Attach, Request? }` (`Display` the `Id` of the
+  remote's `PeerDisplay`), answered `OutputSet { Display, Attach, Request?, Error? }`. A
+  remote obeys its paired master only; an older one ignores the message.
+- **While the engine runs**, unlike `ChangeOutput` (the window's monitor actions, which
+  want it stopped): to the engine, a detach is an unplug, which it follows already. Off
+  the event loop like `ChangeOutput`, and against the outputs as read when it runs
+  (`World::change_output_now`), since no frontend listed them; refused while another
+  display change holds the displays.
+- **Never the last screen**: the system's own check (`change_checked`) refuses to
+  detach the last attached output, on Linux and Windows.
+- **Not caused by display events**: only a choice changes an output, so a panel leaving
+  one desktop cannot set off another change. So when the other machine goes away (shut
+  down, unlinked) while the panel shows it, the output here stays detached: it is brought
+  back by the window's monitor actions, or the system's display settings.
 
 ## Lots
 

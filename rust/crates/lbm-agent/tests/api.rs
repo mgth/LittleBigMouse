@@ -25,6 +25,8 @@ struct OutputWorld {
     live: Vec<lbm_layout::linux::LinuxMonitor>,
     commands: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     fail_after_change: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the next choices of a shared panel ask of the outputs, in turn.
+    swaps: std::collections::VecDeque<lbm_agent::output_swap::OutputSwap>,
 }
 impl World for OutputWorld {
     fn display_signature(&mut self) -> String {
@@ -85,6 +87,36 @@ impl AgentWorld for OutputWorld {
             lbm_display::linux::Backend::KScreen,
             self.live.clone(),
         )))
+    }
+    fn change_output_now(
+        &mut self,
+        connector: &str,
+        change: lbm_ipc::displays::Change,
+    ) -> Result<lbm_agent::world::Job<lbm_ipc::displays::Outputs>, String> {
+        let signature =
+            lbm_agent::displays::outputs(lbm_display::linux::Backend::KScreen, self.live.clone())
+                .signature;
+        self.change_output(connector, change, &signature)
+    }
+    fn output_swap(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<lbm_agent::output_swap::OutputSwap>, String> {
+        Ok(self.swaps.front().cloned())
+    }
+    fn hides(&self, _: &str, _: &str) -> bool {
+        true
+    }
+    fn set_active_source(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<Option<lbm_agent::input_switch::InputSwitch>, String> {
+        self.swaps.pop_front();
+        Ok(None)
     }
     fn change_output(
         &mut self,
@@ -1611,6 +1643,129 @@ async fn a_start_waits_for_the_display_change_under_way() {
     }
 }
 
+/// A shared panel that detaches its hidden machines: choosing a source attaches the
+/// output of the machine chosen and detaches the one left, engine running — to the
+/// engine, a detach is an unplug.
+#[tokio::test]
+async fn a_hidden_screen_is_detached_and_brought_back_by_choosing_its_source() {
+    use lbm_agent::output_swap::{Hidden, OutputSwap, Side};
+    use lbm_layout::linux::LinuxMonitor;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
+    let local = |c: &str| Side::Local {
+        connector: c.into(),
+    };
+    let left = |c: &str| Hidden {
+        source: format!("source of {c}"),
+        side: local(c),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (hook_endpoint, api_endpoint) = endpoints(&dir);
+    let _fake = FakeHook::bind(&hook_endpoint).unwrap();
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, _listener) = listen(&api_endpoint);
+    let commands = Arc::new(AtomicUsize::new(0));
+    let world = OutputWorld {
+        state: Enabled(Some(LayoutState {
+            enabled: false,
+            is_virtual: false,
+            saved: true,
+        })),
+        live: vec![
+            LinuxMonitor {
+                connector_name: "DP-1".into(),
+                ..LinuxMonitor::fallback()
+            },
+            LinuxMonitor {
+                connector_name: "DP-3".into(),
+                primary: false,
+                ..LinuxMonitor::fallback()
+            },
+        ],
+        commands: commands.clone(),
+        fail_after_change: Arc::new(AtomicBool::new(false)),
+        swaps: [
+            // The panel goes to the other machine: DP-3, left, goes now (nothing to
+            // switch: no input value, no macro).
+            OutputSwap {
+                attach: local("DP-1"),
+                detach: vec![left("DP-3")],
+                previous: None,
+            },
+            // The last screen is never detached.
+            OutputSwap {
+                attach: local("DP-1"),
+                detach: vec![left("DP-1")],
+                previous: None,
+            },
+            // Back here: DP-3 attached first.
+            OutputSwap {
+                attach: local("DP-3"),
+                detach: vec![],
+                previous: None,
+            },
+        ]
+        .into(),
+    };
+    tokio::spawn(async move {
+        let timings = Timings {
+            debounce: Duration::from_millis(5),
+            stability_step: Duration::from_millis(5),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(world, timings, hook, inputs).with_api(calls);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+    let mut frontend = Frontend::connect(&api_endpoint).await;
+    frontend.ask(json!({"Method":"Subscribe"})).await;
+    frontend.state(|s| s["HookConnected"] == true).await;
+    frontend.ask(json!({"Method":"Start"})).await;
+    frontend.state(|s| s["Engine"] == "Running").await;
+    let enabled = |outputs: &Value, connector: &str| {
+        outputs["Outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["Connector"] == connector)
+            .map(|o| o["Enabled"] == true)
+    };
+    let choose = json!({"Method":"SetActiveSource", "LayoutId":"outputs", "Monitor":"PHL", "Source":"there"});
+    // The outputs once the change is over: the list is refused while a change holds the
+    // displays, and the change runs off the event loop, after the answer.
+    async fn settled(frontend: &mut Frontend, want: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..200 {
+            let outputs = frontend.ask(json!({"Method":"DisplayOutputs"})).await["Result"].clone();
+            if !outputs.is_null() && want(&outputs) {
+                return outputs;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the outputs never settled");
+    }
+    assert!(frontend.ask(choose.clone()).await["Result"].is_null());
+    let outputs = settled(&mut frontend, |o| enabled(o, "DP-3") == Some(false)).await;
+    assert_eq!(enabled(&outputs, "DP-1"), Some(true));
+    assert_eq!(commands.load(SeqCst), 1);
+
+    assert!(frontend.ask(choose.clone()).await["Result"].is_null());
+    let outputs = settled(&mut frontend, |_| true).await;
+    assert_eq!(
+        enabled(&outputs, "DP-1"),
+        Some(true),
+        "the last screen stays"
+    );
+    assert_eq!(commands.load(SeqCst), 1);
+
+    assert!(frontend.ask(choose).await["Result"].is_null());
+    settled(&mut frontend, |o| enabled(o, "DP-3") == Some(true)).await;
+    assert_eq!(commands.load(SeqCst), 2);
+    // The engine ran through it all.
+    frontend.state(|s| s["Engine"] == "Running").await;
+}
+
 #[tokio::test]
 async fn monitor_actions_rebuild_the_layout_and_reject_stale_or_running_requests() {
     use lbm_layout::linux::LinuxMonitor;
@@ -1645,6 +1800,7 @@ async fn monitor_actions_rebuild_the_layout_and_reject_stale_or_running_requests
         ],
         commands: commands.clone(),
         fail_after_change: fail.clone(),
+        swaps: Default::default(),
     };
     tokio::spawn(async move {
         let timings = Timings {
@@ -1758,6 +1914,7 @@ async fn topology_dry_runs_keep_edits_and_failed_real_applications_rebuild() {
         live: vec![lbm_layout::linux::LinuxMonitor::fallback()],
         commands: commands.clone(),
         fail_after_change: fail.clone(),
+        swaps: Default::default(),
     };
     tokio::spawn(async move {
         let timings = Timings {
@@ -4072,6 +4229,7 @@ async fn choosing_the_machine_a_shared_panel_shows_switches_its_input_and_nothin
         display: "HDMI-1".into(),
         value: ON_HDMI,
         request,
+        wrote: false,
         error: error.map(str::to_owned),
     };
     let stale = request.map(|r| r + 100);
@@ -4129,6 +4287,7 @@ async fn choosing_the_machine_a_shared_panel_shows_switches_its_input_and_nothin
             display: "HDMI-1".into(),
             value: ON_DP,
             request: again,
+            wrote: false,
             error: None,
         })
         .await
@@ -4167,6 +4326,7 @@ async fn choosing_the_machine_a_shared_panel_shows_switches_its_input_and_nothin
             display: "HDMI-1".into(),
             value: ON_HDMI,
             request: earlier,
+            wrote: false,
             error: Some("busy".into()),
         })
         .await
@@ -4195,6 +4355,7 @@ async fn choosing_the_machine_a_shared_panel_shows_switches_its_input_and_nothin
             display: "HDMI-1".into(),
             value: ON_DP,
             request: retry,
+            wrote: false,
             error: None,
         })
         .await
@@ -4483,6 +4644,37 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     // The laptop is not on its desktop and nothing is known to bring the panel to it.
     let selectable: Vec<bool> = shared[0].sources.iter().map(|s| s.selectable).collect();
     assert_eq!(selectable, [true, false]);
+
+    // Detaching the hidden machines: off by default, saved when set, and then choosing
+    // the laptop detaches this machine's DP-1 once the panel shows it.
+    assert_eq!(world.output_swap(SHARED_DELL, &dell_there), Ok(None));
+    world
+        .set_detach_when_hidden(&layout_id, SHARED_DELL, true)
+        .unwrap();
+    assert!(world.shared_screens()[0].detach_when_hidden);
+    // The laptop can be brought by attaching its output.
+    assert!(world.shared_screens()[0].sources[1].selectable);
+    let swap = world
+        .output_swap(SHARED_DELL, &dell_there)
+        .unwrap()
+        .expect("a swap");
+    assert_eq!(
+        swap.detach,
+        [lbm_agent::output_swap::Hidden {
+            source: SHARED_DELL.into(),
+            side: lbm_agent::output_swap::Side::Local {
+                connector: "DP-1".into()
+            }
+        }]
+    );
+    assert!(world
+        .set_detach_when_hidden("another layout", SHARED_DELL, false)
+        .is_err());
+    // What the laptop, as master, would name it by.
+    assert_eq!(world.display_connector("DP-1").as_deref(), Ok("DP-1"));
+    world
+        .set_detach_when_hidden(&layout_id, SHARED_DELL, false)
+        .unwrap();
     // Nothing known of the laptop's input: it cannot be chosen, nothing could bring
     // the panel to it.
     assert!(world
@@ -4544,6 +4736,72 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     assert_eq!(shown(&world), dell_there);
     assert!(world.switch_failed(SHARED_DELL, &dell_there).is_none());
     assert_eq!(shown(&world), dell_there);
+}
+
+/// The displays change in the middle of a choice: the laptop attaches its output, and the
+/// layout is rebuilt before the monitor shows it. The choice stays, its input value never
+/// learnt, and can still be given up.
+#[test]
+fn a_choice_brought_by_an_attach_outlives_the_rebuild_it_sets_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let laptop_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let laptop = |attached| {
+        vec![lbm_agent::peers::RemoteScreens {
+            machine_id: laptop_id.into(),
+            name: "laptop".into(),
+            displays: vec![lbm_ipc::peer::PeerDisplay {
+                attached,
+                ..laptop_screen("HDMI-1", Some(dell_edid("ABC123", 2)), 0)
+            }],
+        }]
+    };
+    let there = lbm_layout::remote::remote_source_id(laptop_id, "HDMI-1");
+    let mut world = lbm_agent::world::SystemWorld::new(
+        lbm_agent::discovery::Discovery::Given(dell_here()),
+        persistence(tmp.path()),
+    );
+    let shown = |world: &lbm_agent::world::SystemWorld<_, _>| {
+        let layout = world.layout().unwrap();
+        layout.monitor(SHARED_DELL).unwrap().active_source.clone()
+    };
+    world.set_remote_screens(laptop(false));
+    world.rebuild_layout();
+    let layout_id = world.layout_id().unwrap();
+    world
+        .set_detach_when_hidden(&layout_id, SHARED_DELL, true)
+        .unwrap();
+    assert_eq!(world.hidden_outputs(SHARED_DELL).len(), 1);
+    world
+        .set_active_source(&layout_id, SHARED_DELL, &there, true)
+        .unwrap();
+    // Seen attached, detached — late news of a detach before it — then attached for good:
+    // the choice stays, whether its switch ended before the last of them or not.
+    world.choice_begun(SHARED_DELL, &there);
+    for attached in [true, false] {
+        world.set_remote_screens(laptop(attached));
+        world.rebuild_layout();
+        assert_eq!(shown(&world).as_ref(), Some(&there));
+        assert!(world.hides(SHARED_DELL, SHARED_DELL));
+    }
+    world.choice_ended(SHARED_DELL);
+    world.set_remote_screens(laptop(true));
+    for _ in 0..2 {
+        world.rebuild_layout();
+        assert_eq!(shown(&world).as_ref(), Some(&there));
+    }
+
+    // The macro failed after all: nothing is waited for any more, and still the panel goes
+    // back to what it showed.
+    assert_eq!(world.switch_failed(SHARED_DELL, &there), None);
+    assert!(world.show_again(SHARED_DELL, &there, SHARED_DELL));
+    assert_eq!(shown(&world).as_deref(), Some(SHARED_DELL));
+    world.rebuild_layout();
+    assert_eq!(shown(&world).as_deref(), Some(SHARED_DELL), "saved");
+    // Not over a choice made since, nor to a source its machine has lost.
+    assert!(!world.show_again(SHARED_DELL, &there, SHARED_DELL));
+    world.set_remote_screens(laptop(false));
+    world.rebuild_layout();
+    assert!(!world.show_again(SHARED_DELL, SHARED_DELL, &there));
 }
 
 /// The pointer lock: the hook is told its shortcut only while the mode is on, and the

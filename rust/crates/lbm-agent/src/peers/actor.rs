@@ -103,6 +103,22 @@ pub(super) enum Command {
         display: String,
         value: u16,
         request: Option<u64>,
+        wrote: bool,
+        error: Option<String>,
+    },
+    /// `SetOutput` to a remote of this machine.
+    SetOutput {
+        machine_id: String,
+        display: String,
+        attach: bool,
+        request: Option<u64>,
+    },
+    /// `OutputSet` to this machine's master `machine_id`.
+    OutputSet {
+        machine_id: String,
+        display: String,
+        attach: bool,
+        request: Option<u64>,
         error: Option<String>,
     },
     /// The overlays this machine's editor wants on the screens of its remote
@@ -237,6 +253,9 @@ struct Waiting {
 struct Live {
     id: u64,
     sender: LinkSender,
+    /// The `SetOutput`s for it, sent one after the other: an attach overtaking the detach
+    /// before it would leave the output detached.
+    outputs: mpsc::UnboundedSender<Control>,
     info: PeerInfo,
     /// The screens it last reported, with their revision (a remote's only).
     displays: Option<(u64, Vec<PeerDisplay>)>,
@@ -833,8 +852,46 @@ impl Actor {
                 display,
                 value,
                 request,
+                wrote,
                 error,
-            } => self.input_switched(&machine_id, display, value, request, error),
+            } => self.input_switched(&machine_id, display, value, request, wrote, error),
+            Command::SetOutput {
+                machine_id,
+                display,
+                attach,
+                request,
+            } => match self
+                .links
+                .get(&machine_id)
+                .filter(|live| live.info.hello.role == Role::Remote)
+            {
+                Some(live) => {
+                    let _ = live.outputs.send(Control::SetOutput {
+                        display,
+                        attach,
+                        request,
+                    });
+                }
+                None => eprintln!(
+                    "[lbm-agent] multi-PC: {machine_id} is not linked: {display} not changed"
+                ),
+            },
+            Command::OutputSet {
+                machine_id,
+                display,
+                attach,
+                request,
+                error,
+            } => self.send_to(
+                &machine_id,
+                Role::Master,
+                Control::OutputSet {
+                    display,
+                    attach,
+                    request,
+                    error,
+                },
+            ),
             Command::Overlay {
                 machine_id,
                 bands,
@@ -1223,9 +1280,19 @@ impl Actor {
                 }
             }
         }
+        let (outputs, mut to_send) = mpsc::unbounded_channel::<Control>();
+        let ordered = sender.clone();
+        tokio::spawn(async move {
+            while let Some(message) = to_send.recv().await {
+                if ordered.control(&message).await.is_err() {
+                    return;
+                }
+            }
+        });
         let live = Live {
             id,
             sender,
+            outputs,
             info,
             displays: None,
             wallpapers: None,
@@ -1452,6 +1519,7 @@ impl Actor {
                 display,
                 value,
                 request,
+                wrote,
                 error,
             } if live.info.hello.role == Role::Remote => {
                 let _ = self.notices.send(Notice::InputSwitched {
@@ -1459,8 +1527,47 @@ impl Actor {
                     display,
                     value,
                     request,
+                    wrote,
                     error,
                 });
+            }
+            // Only this machine's master may detach or attach its outputs.
+            Control::SetOutput {
+                display,
+                attach,
+                request,
+            } if live.info.hello.role == Role::Master => {
+                eprintln!(
+                    "[lbm-agent] multi-PC: {} asks to {} {display}",
+                    live.info.hello.name,
+                    if attach { "attach" } else { "detach" }
+                );
+                let _ = self.notices.send(Notice::SetOutput {
+                    from: machine_id.to_owned(),
+                    display,
+                    attach,
+                    request,
+                });
+            }
+            Control::OutputSet {
+                display,
+                attach,
+                request,
+                error,
+            } if live.info.hello.role == Role::Remote => {
+                let _ = self.notices.send(Notice::OutputSet {
+                    from: machine_id.to_owned(),
+                    display,
+                    attach,
+                    request,
+                    error,
+                });
+            }
+            Control::SetOutput { display, .. } => {
+                eprintln!(
+                    "[lbm-agent] multi-PC: {} is not this machine's master: its output change on {display} is ignored",
+                    live.info.hello.name
+                );
             }
             Control::SelectInput { display, .. } => {
                 eprintln!(
@@ -1977,6 +2084,25 @@ impl Actor {
         });
     }
 
+    /// Sends `message` to `machine_id` if it is linked in the role `role` (what it is to
+    /// this machine), in a task of its own as `Displays` is.
+    fn send_to(&mut self, machine_id: &str, role: Role, message: Control) {
+        let Some(live) = self
+            .links
+            .get(machine_id)
+            .filter(|live| live.info.hello.role == role)
+        else {
+            eprintln!(
+                "[lbm-agent] multi-PC: {machine_id} is not linked as {role:?}: {message:?} not sent"
+            );
+            return;
+        };
+        let sender = live.sender.clone();
+        tokio::spawn(async move {
+            let _ = sender.control(&message).await;
+        });
+    }
+
     /// Tells this machine's master `machine_id` how its `SelectInput` went, if it is
     /// still linked as this machine's master.
     fn input_switched(
@@ -1985,6 +2111,7 @@ impl Actor {
         display: String,
         value: u16,
         request: Option<u64>,
+        wrote: bool,
         error: Option<String>,
     ) {
         let Some(live) = self
@@ -1999,6 +2126,7 @@ impl Actor {
             display,
             value,
             request,
+            wrote,
             error,
         };
         tokio::spawn(async move {

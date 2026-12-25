@@ -225,6 +225,25 @@ fn save_then_load_round_trips_monitor_geometry() {
     assert!(restored.saved());
 }
 
+/// Not in C#: a shared panel that detaches its hidden machines says so after a reload.
+#[test]
+fn detaching_the_hidden_machines_survives_save_and_reload() {
+    let store = FakeStore::default();
+    let (_dir, mut persistence) = new_persistence(&store);
+    let mut layout = new_layout();
+    layout.set_detach_when_hidden(MONITOR_ID, true);
+    assert!(persistence.save(&mut layout).unwrap());
+    let mut restored = new_layout();
+    persistence.load(&mut restored).unwrap();
+    assert!(monitor(&restored).detach_when_hidden);
+    // Off is the default, and stored as nothing.
+    layout.set_detach_when_hidden(MONITOR_ID, false);
+    assert!(persistence.save(&mut layout).unwrap());
+    let mut restored = new_layout();
+    persistence.load(&mut restored).unwrap();
+    assert!(!monitor(&restored).detach_when_hidden);
+}
+
 /// C# `Load_StoreReadFailure_DoesNotThrowAndLoadsAsAFirstRun`.
 #[test]
 fn load_store_read_failure_does_not_throw_and_loads_as_a_first_run() {

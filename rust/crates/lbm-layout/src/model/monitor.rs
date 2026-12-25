@@ -82,6 +82,10 @@ pub struct Monitor {
     pub split_sources: bool,
     /// Kept out of the mouse layout: attached, but no zone (#504).
     pub excluded_from_layout: bool,
+    /// A panel several machines show (multi-PC): each machine detaches its output to it
+    /// while the panel shows another, so that no desktop goes on over a screen nobody
+    /// sees — its primary role, its windows and panels move to the screens left.
+    pub detach_when_hidden: bool,
     pub serial_number: Option<String>,
     /// Placement set by the user or by automatic placement.
     pub placed: bool,
@@ -120,6 +124,7 @@ impl Monitor {
             device_id: None,
             split_sources: false,
             excluded_from_layout: false,
+            detach_when_hidden: false,
             serial_number: None,
             placed: false,
             borders: model.physical_size.borders(),

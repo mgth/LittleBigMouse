@@ -239,6 +239,10 @@ pub struct MonitorDto {
     /// C# `MonitorDto.ExcludedFromLayout`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_from_layout: Option<bool>,
+    /// Not in C#: a shared panel's output is detached from the machines it does not
+    /// show (`Monitor::detach_when_hidden`). Written only when on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detach_when_hidden: Option<bool>,
     /// C# `MonitorDto.Sources`, keyed by source id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<IndexMap<String, SourceDto>>,

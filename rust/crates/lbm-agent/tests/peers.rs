@@ -889,6 +889,7 @@ async fn a_switch_asked_of_a_remote_is_answered_back_to_its_master() {
         "DP-1",
         0x11,
         Some(4),
+        false,
         Some("DDC/CI write failed".into())
     ));
     loop {
@@ -897,8 +898,10 @@ async fn a_switch_asked_of_a_remote_is_answered_back_to_its_master() {
                 display,
                 value,
                 request,
+                wrote,
                 error,
             } => {
+                assert!(!wrote);
                 assert_eq!((display.as_str(), value, request), ("DP-1", 0x11, Some(4)));
                 assert_eq!(error.as_deref(), Some("DDC/CI write failed"));
                 break;
@@ -944,6 +947,7 @@ async fn a_switch_asked_of_a_remote_is_answered_back_to_its_master() {
             display: "HDMI-1".into(),
             value: 0x0f,
             request: Some(2),
+            wrote: true,
             error: None,
         })
         .await
@@ -955,10 +959,11 @@ async fn a_switch_asked_of_a_remote_is_answered_back_to_its_master() {
                 display,
                 value,
                 request,
+                wrote,
                 error,
             } = desk.notices.recv().await.expect("notices")
             {
-                return (from, display, value, request, error);
+                return (from, display, value, request, wrote, error);
             }
         }
     })
@@ -971,6 +976,7 @@ async fn a_switch_asked_of_a_remote_is_answered_back_to_its_master() {
             "HDMI-1".to_owned(),
             0x0f,
             Some(2),
+            true,
             None
         )
     );

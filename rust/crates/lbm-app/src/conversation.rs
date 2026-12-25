@@ -71,7 +71,7 @@ pub struct Conversation {
     /// The source each shared panel shows, as the agent last said it, until the window
     /// has taken it: chosen elsewhere (the tray, another window), it changes neither the
     /// layout's id nor its revision.
-    pub shown_sources: Option<Vec<(String, Option<String>)>>,
+    pub shown_sources: Option<Vec<crate::machines::ShownSource>>,
     /// The monitors whose inputs can be kept apart, and whether they are, as the agent
     /// says in its state.
     pub separable_panels: Vec<crate::machines::SeparablePanel>,

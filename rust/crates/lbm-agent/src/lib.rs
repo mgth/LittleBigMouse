@@ -43,6 +43,7 @@ pub mod icons;
 pub mod input_sharing;
 pub mod input_switch;
 pub mod log;
+pub mod output_swap;
 pub mod peers;
 pub mod probe;
 pub mod reconcile;

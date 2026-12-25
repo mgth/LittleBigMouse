@@ -208,6 +208,9 @@ struct App {
     /// The agent can be asked to read the displays again without rebuilding
     /// (capability `ReadDisplays`).
     agent_reads_on_request: bool,
+    /// Whether the agent detaches the machines a shared panel does not show
+    /// (capability `DetachWhenHidden`): the choice is hidden otherwise.
+    agent_detaches_hidden: bool,
     /// The connected agent announced `SeparateInputs`: it builds a layout with other
     /// machines by the rules this window builds it by (the panel memory, the fallback
     /// output). One that predates them builds another, which no read here can match.
@@ -223,6 +226,8 @@ struct App {
     machines: lbm_app::machines::Controller,
     /// A shared panel's switch, while the agent has not answered it.
     switching: Option<lbm_app::machines::Switch>,
+    /// `SetDetachWhenHidden` in flight: its id, the panel and the choice.
+    detaching: Option<(u64, String, bool)>,
     /// What became of the last switch, when it is worth saying.
     switch_note: Option<String>,
     /// The attempts whose given-back source this window has seen, by monitor: each is
@@ -761,10 +766,12 @@ impl App {
             detected: Default::default(),
             agent_keeps_intrinsic_size: false,
             agent_reads_on_request: false,
+            agent_detaches_hidden: false,
             agent_merges_as_here: false,
             split_here: None,
             machines: Default::default(),
             switching: None,
+            detaching: None,
             separating: None,
             separate_refused: None,
             separate_from: None,
@@ -859,6 +866,7 @@ impl App {
             } => {
                 self.agent_keeps_intrinsic_size = capabilities.iter().any(|c| c == "IntrinsicSize");
                 self.agent_reads_on_request = capabilities.iter().any(|c| c == "ReadDisplays");
+                self.agent_detaches_hidden = capabilities.iter().any(|c| c == "DetachWhenHidden");
                 // Read again with this agent before saying it builds otherwise.
                 self.split_here = None;
                 self.agent_merges_as_here = capabilities
@@ -908,6 +916,7 @@ impl App {
                 self.remote_wallpapers.connected(&capabilities);
                 self.remote_rulers.connected(&capabilities);
                 self.switching = None;
+                self.detaching = None;
                 self.separating = None;
                 self.separate_from = None;
                 // Whatever became of a change asked before: read again what the layout is.
@@ -933,11 +942,13 @@ impl App {
                 self.requests = None;
                 self.agent_keeps_intrinsic_size = false;
                 self.agent_reads_on_request = false;
+                self.agent_detaches_hidden = false;
                 self.agent_merges_as_here = false;
                 self.machines.disconnected();
                 self.remote_wallpapers.disconnected();
                 self.remote_rulers.disconnected();
                 self.switching = None;
+                self.detaching = None;
                 self.separating = None;
                 self.separate_from = None;
                 // The change may have been made, or half made: the layout shown is not
@@ -1533,7 +1544,7 @@ impl App {
     /// again, and the next Save would put the old one back. Each state is taken once, and
     /// not while a switch is in flight: it may predate the answer.
     fn take_shown_sources(&mut self) {
-        if self.switching.is_some() {
+        if self.switching.is_some() || self.detaching.is_some() {
             self.agent.shown_sources = None;
             return;
         }
@@ -1544,7 +1555,20 @@ impl App {
             return;
         };
         let mut changed = false;
-        for (monitor, shown) in self.agent.shown_sources.take().into_iter().flatten() {
+        for said in self.agent.shown_sources.take().into_iter().flatten() {
+            let (monitor, shown) = (said.monitor, said.active);
+            // Set from another window, it is not in this one's document either.
+            let detach = said.detach_when_hidden;
+            if self.agent_detaches_hidden
+                && layout
+                    .monitor(&monitor)
+                    .is_some_and(|m| m.detach_when_hidden != detach)
+            {
+                layout.set_detach_when_hidden(&monitor, detach);
+                if let Some(reference) = self.saved.as_mut() {
+                    reference.also(|l| l.set_detach_when_hidden(&monitor, detach));
+                }
+            }
             let known = layout.monitor(&monitor).is_some_and(|m| {
                 m.active_source != shown && shown.iter().all(|s| m.sources.contains(s))
             });
@@ -1618,12 +1642,14 @@ impl App {
         // Asleep, the agent plays no macro (#870 review): the choices it would play one
         // for wait for the desktop to come back.
         let asleep = self.agent.suspended && macros.is_some_and(|m| !m.chosen.is_empty());
+        let detach = layout.monitor(&id).map(|m| m.detach_when_hidden);
         let did = lbm_ui::machines::source_switch(
             ui,
             &sources,
             active.as_deref(),
-            enabled && !asleep,
+            enabled && !asleep && self.detaching.is_none(),
             macros,
+            detach.filter(|_| self.agent_detaches_hidden),
         );
         if asleep {
             ui.small("The desktop is suspended: switching by the network remote waits for it.");
@@ -1643,6 +1669,26 @@ impl App {
         ui.separator();
         match did {
             Some(lbm_ui::machines::SwitchDid::Show(source)) => self.switch_source(&id, &source),
+            Some(lbm_ui::machines::SwitchDid::DetachWhenHidden(detach)) => {
+                let Some(requests) = &self.requests else {
+                    return;
+                };
+                let layout_id = self
+                    .layout
+                    .as_deref()
+                    .map(|l| l.id.clone())
+                    .unwrap_or_default();
+                let request_id = self.next_id;
+                self.next_id += 1;
+                let extra =
+                    serde_json::json!({"LayoutId": layout_id, "Monitor": id, "Detach": detach});
+                if requests
+                    .send((request_id, "SetDetachWhenHidden", extra))
+                    .is_ok()
+                {
+                    self.detaching = Some((request_id, id.clone(), detach));
+                }
+            }
             Some(lbm_ui::machines::SwitchDid::Macro { source, macro_id }) => {
                 self.remote_request(lbm_ipc::remote::Command {
                     brand: self.remote.panel.brand,
@@ -2086,6 +2132,22 @@ impl App {
             }
             if self.switching.as_ref().is_some_and(|s| s.id == *id) {
                 self.switched(result);
+                return;
+            }
+            if self.detaching.as_ref().is_some_and(|d| d.0 == *id) {
+                let (_, monitor, detach) = self.detaching.take().expect("checked");
+                match result {
+                    // The agent holds it, and saved it: the reference follows.
+                    Ok(_) => {
+                        if let Some(layout) = self.layout.as_mut() {
+                            layout.set_detach_when_hidden(&monitor, detach);
+                        }
+                        if let Some(reference) = self.saved.as_mut() {
+                            reference.also(|l| l.set_detach_when_hidden(&monitor, detach));
+                        }
+                    }
+                    Err(error) => self.switch_note = Some(format!("Not changed: {error}")),
+                }
                 return;
             }
             if self
@@ -7369,7 +7431,8 @@ mod machines_tests {
         };
         let state = |layout: &str, active: &str| {
             serde_json::json!({ "Engine": "Stopped", "LayoutId": layout, "LayoutRevision": 1,
-                "SharedScreens": [{ "Monitor": dell, "Name": "DELL", "Active": active }] })
+                "SharedScreens": [{ "Monitor": dell, "Name": "DELL", "Active": active,
+                    "DetachWhenHidden": true }] })
         };
         let say = |app: &mut App, state: serde_json::Value| {
             app.agent.layout = Some(lbm_app::refresh::Stamp::from_snapshot(&state));
@@ -7397,6 +7460,22 @@ mod machines_tests {
         say(&mut app, state(&id, &there));
         assert_eq!(shown(&app).as_deref(), Some(there.as_str()));
         assert!(!app.dirty(), "the reference follows the agent");
+
+        // An agent that detaches the machines not shown: the option follows too.
+        let detaches = |app: &App| {
+            let layout = app.layout.as_ref().unwrap();
+            layout.monitor(&dell).unwrap().detach_when_hidden
+        };
+        assert!(!detaches(&app), "an older agent's word on it is no word");
+        app.agent_detaches_hidden = true;
+        say(&mut app, state(&id, &there));
+        assert!(detaches(&app));
+        assert!(!app.dirty());
+
+        // A request the connection took along blocks nothing.
+        app.detaching = Some((9, dell.clone(), true));
+        app.session_event(lbm_app::session::Event::Disconnected("dropped".into()));
+        assert!(app.detaching.is_none() && !app.agent_detaches_hidden);
     }
 
     #[test]

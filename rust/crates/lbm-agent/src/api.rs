@@ -130,6 +130,9 @@ pub const PROTOCOL: u32 = 3;
 ///   event would, the layout made again only if they differ from those it was made of.
 ///   Unlike `Refresh`, which rebuilds whatever they are (ending a preview and stopping
 ///   an engine a disabled profile does not run).
+/// - `DetachWhenHidden`: the `SetDetachWhenHidden` request — a panel several machines show
+///   detached from those it does not show (docs/multi-pc.md, "Detaching a hidden
+///   screen"). An agent without it would drop the choice when it saves the layout.
 pub const CAPABILITIES: &[&str] = &[
     "IntrinsicSize",
     "MultiPc",
@@ -139,6 +142,7 @@ pub const CAPABILITIES: &[&str] = &[
     "PeerDiscovery",
     "SeparateInputs",
     "ReadDisplays",
+    "DetachWhenHidden",
 ];
 
 //==================//
@@ -418,6 +422,17 @@ pub enum Request {
         #[serde(rename = "Source")]
         source: String,
     },
+    /// Whether the machines detach their output to the shared panel `Monitor` while it
+    /// shows another (docs/multi-pc.md, "Detaching a hidden screen"). Saved. Refused for
+    /// another layout than the current one, as an edit is.
+    SetDetachWhenHidden {
+        #[serde(rename = "LayoutId")]
+        layout_id: String,
+        #[serde(rename = "Monitor")]
+        monitor: String,
+        #[serde(rename = "Detach")]
+        detach: bool,
+    },
     /// Keeps the inputs of the panel `Monitor` shows apart, each machine's a monitor of
     /// its own, or lets them merge again (`MultiPc`, picture-by-picture). Remembered for
     /// the panel; the layout is rebuilt, under another id. Refused for another layout than
@@ -482,6 +497,9 @@ pub struct SharedScreen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     pub sources: Vec<ScreenSource>,
+    /// The machines it does not show have their output to it detached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach_when_hidden: bool,
 }
 
 /// A source of a [`SharedScreen`].
@@ -516,6 +534,7 @@ pub fn shared_screens(layout: &lbm_layout::model::Layout) -> Vec<SharedScreen> {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| m.id.clone()),
             active: m.active_source.clone(),
+            detach_when_hidden: m.detach_when_hidden,
             sources: m
                 .sources
                 .iter()

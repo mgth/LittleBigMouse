@@ -193,6 +193,14 @@ fn frame_rehooks(commands: &[Command]) -> bool {
         .any(|command| matches!(command, Command::Run))
 }
 
+/// Ask for the hook to come down on account of a `Load`. Whatever `hooked` says: an
+/// earlier `Run` may still be waiting for the hook loop, and would put the hook up over
+/// the layout just swapped.
+fn take_down(shared: &Shared) {
+    shared.unhook_requests.fetch_add(1, Ordering::SeqCst);
+    hook::request_unhook(shared);
+}
+
 /// C++ `LittleBigMouseDaemon::ReceiveLoadMessage`: stop hooking, parse the
 /// layout into the engine, and adopt its priorities for the next hook.
 ///
@@ -201,9 +209,8 @@ fn frame_rehooks(commands: &[Command]) -> bool {
 /// callback takes the same lock), the teardown was only ever there because the
 /// hook had no reason to stay up across a layout it no longer knew.
 fn load_layout(shared: &Shared, xml: &str, keep_hooked: bool) -> Option<LoadInfo> {
-    if shared.hooked.load(Ordering::SeqCst) && !keep_hooked {
-        shared.unhook_requests.fetch_add(1, Ordering::SeqCst);
-        hook::request_unhook(shared);
+    if !keep_hooked {
+        take_down(shared);
     }
     if let Some(layout) = ZonesLayout::from_xml(xml) {
         let info = LoadInfo {
@@ -265,9 +272,8 @@ fn load_layout(shared: &Shared, xml: &str, keep_hooked: bool) -> Option<LoadInfo
         // carrying a Run kept the hook up for a swap that is not going to happen:
         // take it down rather than keep confining the cursor to a geometry the UI
         // has already moved on from (#607).
-        if keep_hooked && shared.hooked.load(Ordering::SeqCst) {
-            shared.unhook_requests.fetch_add(1, Ordering::SeqCst);
-            hook::request_unhook(shared);
+        if keep_hooked {
+            take_down(shared);
         }
         None
     }
@@ -328,16 +334,20 @@ fn run(shared: &Shared) {
     // (re)read, and `Run` is the one moment the daemon decides to hook — reading
     // a pause flag that only a focus *change* ever sets is what let the engine
     // hook straight over an excluded game that was already running (#541).
-    if hook::adopt_foreground(shared) {
-        // An excluded app holds the foreground: do not hook over it, and let go
-        // if an earlier Run already did.
-        if shared.hooked.load(Ordering::SeqCst) {
-            hook::request_unhook(shared);
-        }
-        return;
-    }
+    let excluded = hook::adopt_foreground(shared);
+    hook_unless(shared, excluded);
+}
 
-    hook::request_hook(shared);
+/// The end of [`run`]: hook, unless an excluded application has the foreground. Split
+/// from that question so the decision can be tested without a desktop.
+fn hook_unless(shared: &Shared, excluded: bool) {
+    if excluded {
+        // Do not hook over it, and let go if an earlier Run already did — or is about
+        // to, its request still waiting for the hook loop.
+        hook::request_unhook(shared);
+    } else {
+        hook::request_hook(shared);
+    }
 }
 
 /// Decline a `Run`, out loud. Whatever the reason, an engine that is up is running a
@@ -345,9 +355,8 @@ fn run(shared: &Shared) {
 /// and keeps the hook alive for the Run — so it comes down as well.
 fn refuse_run(shared: &Shared, reason: &str) {
     eprintln!("[LittleBigMouse.Hook] Run refused: {reason}");
-    if shared.hooked.load(Ordering::SeqCst) {
-        hook::request_unhook(shared);
-    }
+    // One still waiting for the hook loop would come up on it, so it is taken back too.
+    hook::request_unhook(shared);
     shared.broadcast(&protocol::run_refused(reason));
 }
 
@@ -578,6 +587,66 @@ mod tests {
 
         assert_eq!(shared.unhook_requests.load(Ordering::SeqCst), 1);
         assert!(!shared.want_hook.load(Ordering::SeqCst));
+    }
+
+    /// A Load alone behind a Run the hook loop has not honoured yet: nothing is putting
+    /// the hook back for this layout, so the one about to come up is taken back.
+    #[test]
+    fn a_load_on_its_own_takes_back_a_hook_not_installed_yet() {
+        let shared = Shared::new();
+        hook::request_hook(&shared);
+
+        assert!(load_layout(&shared, ZONES_XML, false).is_some());
+
+        assert!(!shared.want_hook.load(Ordering::SeqCst));
+    }
+
+    /// The same for a Run that finds an excluded application in front.
+    #[test]
+    fn a_run_over_an_excluded_application_takes_back_a_hook_not_installed_yet() {
+        let shared = Shared::new();
+        hook::request_hook(&shared);
+        shared.paused.store(true, Ordering::SeqCst);
+
+        hook_unless(&shared, true);
+
+        assert!(!shared.want_hook.load(Ordering::SeqCst));
+        assert!(
+            shared.paused.load(Ordering::SeqCst),
+            "paused, so that leaving the application resumes"
+        );
+    }
+
+    /// Stopped by the user after such a Run: leaving the application, or loading a
+    /// layout, starts nothing.
+    #[test]
+    fn a_stop_after_a_refused_run_stays_a_stop() {
+        let shared = Shared::new();
+        shared.paused.store(true, Ordering::SeqCst);
+        hook_unless(&shared, true);
+        // `Command::Stop`
+        hook::request_unhook(&shared);
+        shared.paused.store(false, Ordering::SeqCst);
+
+        hook::on_focus_changed(&shared, r"C:\Windows\explorer.exe".to_string());
+        assert!(load_layout(&shared, ZONES_XML, false).is_some());
+
+        assert!(!shared.want_hook.load(Ordering::SeqCst));
+    }
+
+    /// A refused Run, or a frame whose layout does not parse, over a hook that has not
+    /// been installed yet: it would come up on a layout just judged unfit (#607).
+    #[test]
+    fn an_unfit_layout_takes_back_a_hook_not_installed_yet() {
+        let mut shared = Shared::new();
+        shared.monitors_now = laptop_alone;
+        hook::request_hook(&shared);
+        receive(&shared, &docked_frame());
+        assert!(!shared.want_hook.load(Ordering::SeqCst), "refused");
+
+        hook::request_hook(&shared);
+        assert!(load_layout(&shared, "not a layout", true).is_none());
+        assert!(!shared.want_hook.load(Ordering::SeqCst), "not parsed");
     }
 
     #[test]

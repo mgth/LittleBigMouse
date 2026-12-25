@@ -83,21 +83,21 @@ pub static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 
 // --- Event actions, shared by the backend callbacks (C++ LittleBigMouseDaemon) --
 
+// Taking the hook down is asked for whatever `hooked` says: hooking is a request too,
+// and one the loop has not honoured yet would land after the event that condemns it.
+// `request_unhook` costs nothing when the hook is neither up nor wanted.
+
 /// A display was added/removed/reconfigured: stop hooking and tell the UI to
 /// recompute and reload the layout (C++ `LittleBigMouseDaemon::DisplayChanged`).
 pub(crate) fn on_display_changed(shared: &Shared) {
-    if shared.hooked.load(Ordering::SeqCst) {
-        request_unhook(shared);
-    }
+    request_unhook(shared);
     shared.broadcast(protocol::DISPLAY_CHANGED);
 }
 
 /// The work area changed (C++ `SettingChanged`).
 #[cfg_attr(not(windows), allow(dead_code))] // raised by the Windows display/WinEvent hooks only
 pub(crate) fn on_setting_changed(shared: &Shared) {
-    if shared.hooked.load(Ordering::SeqCst) {
-        request_unhook(shared);
-    }
+    request_unhook(shared);
     shared.broadcast(protocol::SETTING_CHANGED);
 }
 
@@ -117,9 +117,7 @@ pub(crate) fn on_suspend(shared: &Shared) {
     if shared.suspended.swap(true, Ordering::SeqCst) {
         return; // already suspended — ignore the repeated current-state push
     }
-    if shared.hooked.load(Ordering::SeqCst) {
-        request_unhook(shared);
-    }
+    request_unhook(shared);
     shared.broadcast(protocol::SUSPENDED);
 }
 
@@ -260,6 +258,13 @@ mod tests {
         shared
     }
 
+    /// An engine asked to start whose hook the loop has not installed yet.
+    fn starting_engine() -> Shared {
+        let shared = shared_excluding(&[r"\Riot Games\"]);
+        request_hook(&shared);
+        shared
+    }
+
     /// What the hook loop does once it gets to a request.
     fn settle(shared: &Shared) {
         let want = shared.want_hook.load(Ordering::SeqCst);
@@ -330,6 +335,59 @@ mod tests {
             settle(&shared);
 
             assert_eq!(wanted_and_paused(&shared), (false, false), "{landed}");
+        }
+    }
+
+    /// The displays move while a start is pending: the hook must not land on the
+    /// desktop that just went away.
+    #[test]
+    fn a_display_change_takes_back_a_hook_not_installed_yet() {
+        let shared = starting_engine();
+        on_display_changed(&shared);
+        settle(&shared);
+        assert_eq!(wanted_and_paused(&shared), (false, false));
+    }
+
+    #[test]
+    fn a_work_area_change_takes_back_a_hook_not_installed_yet() {
+        let shared = starting_engine();
+        on_setting_changed(&shared);
+        settle(&shared);
+        assert_eq!(wanted_and_paused(&shared), (false, false));
+    }
+
+    /// The one with no second chance: a suspend is only acted on once.
+    #[test]
+    fn the_screen_going_off_takes_back_a_hook_not_installed_yet() {
+        let shared = starting_engine();
+        on_suspend(&shared);
+        settle(&shared);
+        assert_eq!(wanted_and_paused(&shared), (false, false));
+    }
+
+    /// None of them starts anything: an engine the user stopped stays stopped, landed
+    /// or not, through every event and the screen coming back.
+    #[test]
+    fn display_events_never_restart_a_stopped_engine() {
+        let events: [fn(&Shared); 4] = [
+            on_display_changed,
+            on_setting_changed,
+            on_suspend,
+            on_resume,
+        ];
+        for landed in [true, false] {
+            let shared = running_engine();
+            request_unhook(&shared);
+            if landed {
+                settle(&shared);
+            }
+            for event in events {
+                event(&shared);
+                on_focus_changed(&shared, GAME.to_string());
+                on_focus_changed(&shared, DESKTOP.to_string());
+                settle(&shared);
+                assert_eq!(wanted_and_paused(&shared), (false, false), "{landed}");
+            }
         }
     }
 }

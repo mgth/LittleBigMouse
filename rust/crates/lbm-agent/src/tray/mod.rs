@@ -157,6 +157,9 @@ pub struct TrayModel {
     swaps: Vec<Entry>,
     /// Why the agent refused what the menu last asked, until something else is asked.
     refusal: Option<String>,
+    /// The refusal is still to be shown as a notice. Beside the check's, which it must
+    /// not replace, and only as long as the refusal is said at all.
+    refusal_due: bool,
     /// What the notices displayed in this run told ([`Notice::shown`]): an automatic
     /// notice telling it again is not shown.
     told: Vec<update::Command>,
@@ -189,6 +192,7 @@ impl TrayModel {
             clicked: None,
             swaps: Vec::new(),
             refusal: None,
+            refusal_due: false,
             told: Vec::new(),
             unseen: None,
         }
@@ -217,12 +221,25 @@ impl TrayModel {
     /// for the agent's next start; it was never acknowledged, so the check tells it
     /// again then.
     ///
+    /// A refusal goes before what the check found: it is about what was just asked.
+    ///
     /// A notice taken changes nothing until the platform hands it to
     /// [`TrayModel::notice_shown`]: one it could not show leaves the click of the one
     /// before in place.
     pub fn next_notice(&mut self) -> Option<Notice> {
         if self.on_screen {
             return None;
+        }
+        let due = std::mem::take(&mut self.refusal_due);
+        if let Some(why) = self.refusal.as_ref().filter(|_| due) {
+            return Some(Notice {
+                title: "LittleBigMouse".to_owned(),
+                text: refused(why),
+                click: None,
+                shown: None,
+                automatic: false,
+                warning: true,
+            });
         }
         self.notice.take()
     }
@@ -426,14 +443,7 @@ impl TrayModel {
     pub fn refuse(&mut self, why: &str) {
         eprintln!("[lbm-agent] tray: {}", refused(why));
         self.refusal = Some(why.to_owned());
-        self.tell(Notice {
-            title: "LittleBigMouse".to_owned(),
-            text: refused(why),
-            warning: true,
-            click: None,
-            shown: None,
-            automatic: false,
-        });
+        self.refusal_due = true;
     }
 
     pub fn icon(&self) -> TrayIcon {
@@ -713,6 +723,25 @@ mod tests {
         let notice = tray.next_notice().expect("a notice");
         assert!(notice.warning);
         assert_eq!(notice.text, "Refused: A network remote is busy.");
+        assert_eq!(tray.next_notice(), None, "shown once");
+        // Behind a balloon still on screen: neither the refusal nor what the check found
+        // takes the place of the other.
+        let found = Notice {
+            title: "found".into(),
+            ..notice.clone()
+        };
+        tray.notice_shown(notice);
+        tray.tell(found.clone());
+        tray.refuse("behind");
+        assert_eq!(tray.next_notice(), None);
+        tray.notice_gone();
+        let behind = tray.next_notice().expect("the refusal");
+        assert_eq!(behind.text, "Refused: behind");
+        assert_eq!(tray.next_notice(), Some(found));
+        // No longer said, a refusal still waiting is not shown either.
+        tray.refuse("past");
+        tray.swap("l", "DEL_1", "a");
+        assert_eq!(tray.next_notice(), None);
         // Asked again: only the last refusal is said, whatever came between.
         tray.swap("l", "DEL_1", "a");
         assert_eq!(tray.state(), "Running");

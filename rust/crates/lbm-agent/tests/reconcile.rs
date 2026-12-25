@@ -596,6 +596,30 @@ fn the_display_going_off_drops_the_re_read_and_its_return_takes_it_up() {
     assert_eq!(h.world.rebuilds, 2);
 }
 
+/// Given up on at one wake, a display is looked for again at the next: a wake is when
+/// the devices lag, and nothing else may say that they caught up (#878 review).
+#[test]
+fn a_wake_gives_a_display_given_up_on_another_chance() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.settle();
+    let reads = h.world.signature_reads;
+
+    h.send(Input::Hook(HookEvent::Suspended));
+    h.send(Input::Hook(HookEvent::Resumed));
+    h.settle();
+    assert_eq!(h.world.signature_reads, reads + 2 + 3, "capped again");
+    assert_eq!(h.world.rebuilds, 1);
+
+    h.send(Input::Hook(HookEvent::Suspended));
+    h.send(Input::Hook(HookEvent::Resumed));
+    h.advance(Duration::from_millis(50));
+    now.set("three");
+    h.settle();
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+    assert_eq!(h.world.rebuilds, 2);
+}
+
 /// After a wake the engine is watched over at once, not once the re-reads are done:
 /// the layout is short, the mice still have to be hooked.
 #[test]

@@ -274,7 +274,8 @@ pub struct Reconciler {
     /// or start ([`Timings::incomplete_max_checks`]).
     rechecks: u32,
     /// The built signature whose missing displays never came: no other round of
-    /// re-reads for it, whatever the number of display events (#412).
+    /// re-reads for it, whatever the number of display events (#412), until a wake or
+    /// a Refresh.
     gave_up_on: Option<String>,
     /// The user stopped or started before there was a layout to record it in — the
     /// displays not read yet: recorded in the first one made, so that its profile does
@@ -446,6 +447,9 @@ impl Reconciler {
             // The display is back: rebuild only if the configuration changed while it was
             // off, then keep re-hooking through the post-resume re-enumeration storm.
             HookEvent::Resumed => {
+                // A wake is when the devices lag behind the desktop: displays given up
+                // on at an earlier one are looked for again (#878 review).
+                self.gave_up_on = None;
                 if self.display_changed(out) {
                     self.resume_after.push(self.display_generation);
                 } else {

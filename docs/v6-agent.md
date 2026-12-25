@@ -40,7 +40,8 @@ Les tests C# de `DisplayChangeCoordinator` et `EngineController` sont la spécif
   l'arbre des périphériques n'a pas encore, surtout au réveil. La mise en page est accrochée
   telle quelle, puis les écrans sont relus toutes les secondes, cinq fois au plus, et elle
   n'est reconstruite que si la lecture a changé. Un écran jamais listé est abandonné : les
-  notifications suivantes de la même configuration ne relancent pas ces relectures ;
+  notifications suivantes de la même configuration ne relancent pas ces relectures, seuls un
+  réveil ou un Refresh le font ;
 - **Refresh** (#443) : reconstruit sans anti-rebond ni garde, puis réaligne la garde ;
 - **Start utilisateur** : enregistre Enabled avant d'accrocher (sauvegarde complète si
   l'éditeur a une géométrie non sauvegardée) ; une mise en page étrangère est simulée, jamais

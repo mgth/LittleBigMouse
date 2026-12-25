@@ -429,6 +429,11 @@ fn hook_unless(shared: &Shared, excluded: bool) {
     refuse(shared, "an excluded application has the foreground");
     // This Run is honoured once the application is left.
     shared.resume.store(true, Ordering::SeqCst);
+    // Left since that was asked: `on_focus_changed` cleared `paused` before looking at
+    // `resume`, so one of the two sees the other. Its hook was taken back just above.
+    if !shared.paused.load(Ordering::SeqCst) && shared.resume.swap(false, Ordering::SeqCst) {
+        hook::request_hook(shared);
+    }
 }
 
 /// What this daemon is doing, as one event: `Running` when hooked, else `Paused`
@@ -741,6 +746,21 @@ mod tests {
             let zone = &engine.layout.arena[engine.layout.main_zones[0]];
             assert_eq!(zone.pixels_bounds().width(), 2560, "the new layout");
         }
+    }
+
+    /// The application left between the question and the answer: the focus thread put the
+    /// hook back, and refusing the Run must not take that away for good.
+    #[test]
+    fn an_application_left_while_its_run_is_refused_still_gives_the_engine_back() {
+        let shared = Shared::new();
+        shared.paused.store(true, Ordering::SeqCst);
+        shared.resume.store(true, Ordering::SeqCst);
+
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
+        hook_unless(&shared, true);
+
+        assert!(shared.want_hook.load(Ordering::SeqCst));
+        assert!(!shared.resume.load(Ordering::SeqCst));
     }
 
     /// Stopped by the user after such a Run: leaving the application, or loading a

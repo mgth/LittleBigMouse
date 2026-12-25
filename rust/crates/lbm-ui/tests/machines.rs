@@ -10,7 +10,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use lbm_layout::geo::Rect;
 use lbm_ui::frame::{self, Host};
-use lbm_ui::machines::{self, Did, Discovered, Panel, Peer, Role, Source, State};
+use lbm_ui::machines::{self, Did, Discovered, Panel, Peer, Refusal, Role, Source, State};
 use lbm_ui::map::{self, MapMonitor};
 use lbm_ui::options::{self, Page};
 
@@ -54,6 +54,7 @@ struct Shown {
     state: Option<State>,
     draft: Panel,
     did: Option<Did>,
+    error: Option<Refusal>,
     sharing: Vec<lbm_ipc::sharing::Running>,
 }
 
@@ -69,7 +70,7 @@ fn page(state: Option<State>) -> Harness<'static, Shown> {
                     lbm_ipc::shortcut::DEFAULT,
                     &mut page.draft,
                     false,
-                    None,
+                    page.error.as_ref(),
                     &page.sharing,
                 ) {
                     page.did = Some(did);
@@ -79,6 +80,7 @@ fn page(state: Option<State>) -> Harness<'static, Shown> {
                 state,
                 draft: Panel::default(),
                 did: None,
+                error: None,
                 sharing: Vec::new(),
             },
         )
@@ -349,6 +351,27 @@ fn a_machine_whose_link_failed_says_why() {
     let mut h = page(Some(state(vec![laptop(false)])));
     h.run();
     assert!(h.query_by_label_contains("refused").is_none());
+}
+
+/// Reported on 2026-12-24: a refused connection was said at the bottom of the page, out
+/// of sight of the button. It is said right under it; other refusals stay at the bottom.
+#[test]
+fn a_refused_connection_is_said_under_the_connect_button() {
+    let why = "PeerConnect refused: cannot connect to 10.0.0.2:24817: Connection refused";
+    let mut h = page(Some(state(vec![laptop(false)])));
+    h.state_mut().error = Some(Refusal::Connect(why.into()));
+    h.run();
+    let said = h.get_by_label(why).rect();
+    let button = h.get_by_label("Connect").rect();
+    let next = h.get_by_label("Forget laptop").rect();
+    assert!(said.top() >= button.bottom());
+    assert!(said.top() - button.bottom() < 20.0, "{said:?} {button:?}");
+    assert!(said.bottom() < next.top());
+
+    let why = "PeerForget refused: unknown machine";
+    h.state_mut().error = Some(Refusal::Other(why.into()));
+    h.run();
+    assert!(h.get_by_label(why).rect().top() >= h.get_by_label("Forget laptop").rect().bottom());
 }
 
 #[test]

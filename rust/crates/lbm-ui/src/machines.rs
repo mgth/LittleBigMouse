@@ -160,6 +160,15 @@ pub struct Panel {
     pub recording_lock: bool,
 }
 
+/// A request the agent refused, and where on the page it is said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The connection to a machine: said under the button that asks for it.
+    Connect(String),
+    /// Any other request: said at the bottom of the page.
+    Other(String),
+}
+
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Did {
@@ -404,7 +413,7 @@ pub fn panel(
     rescue: &str,
     draft: &mut Panel,
     busy: bool,
-    error: Option<&str>,
+    error: Option<&Refusal>,
     sharing: &[lbm_ipc::sharing::Running],
 ) -> Option<Did> {
     let mut did = None;
@@ -504,6 +513,9 @@ pub fn panel(
                     did = Some(Did::Connect(address));
                 }
             });
+            if let Some(Refusal::Connect(why)) = error {
+                ui.colored_label(ui.visuals().error_fg_color, why);
+            }
             if !state.enabled {
                 crate::options::note(ui, "Turn the mode on to connect.");
             }
@@ -531,7 +543,7 @@ pub fn panel(
             }
         });
     });
-    if let Some(why) = error {
+    if let Some(Refusal::Other(why)) = error {
         ui.colored_label(ui.visuals().error_fg_color, why);
     }
     did

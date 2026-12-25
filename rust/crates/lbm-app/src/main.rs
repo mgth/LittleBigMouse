@@ -4328,7 +4328,7 @@ impl eframe::App for App {
                         rescue,
                         &mut self.machines.panel,
                         busy,
-                        self.machines.error.as_deref(),
+                        self.machines.error.as_ref(),
                         &self.agent.sharing,
                     );
                     return;

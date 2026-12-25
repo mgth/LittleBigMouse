@@ -493,7 +493,7 @@ pub struct ScreenSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     /// Whether `SetActiveSource` may take it: on its machine's desktop, or something can
-    /// bring the panel to it (a known input value, a paired network remote).
+    /// bring the panel to it (a known input value, a macro of its network remote).
     #[serde(default)]
     pub selectable: bool,
 }

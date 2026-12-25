@@ -296,8 +296,13 @@ impl Service {
         }
         Ok(())
     }
-    /// The monitors with a remote, as known while this service is held.
-    pub fn pairings(&self) -> Pairings {
+    /// The monitors with a remote and the sources its macros show, kept up to date while
+    /// this service lives. Read now: what the state says of them must not wait for the first
+    /// command. Unreadable, they stay unknown, and each command says why.
+    pub fn pairings(&mut self) -> Pairings {
+        if let Err(error) = self.store.read_pairings() {
+            eprintln!("[lbm-agent] the network remotes could not be read: {error}");
+        }
         self.store.pairings.clone()
     }
     /// Whether a remote of `brand` is paired with `monitor`.

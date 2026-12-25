@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use lbm_ipc::remote::{Brand, Config, Macro};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -116,22 +116,33 @@ struct Data {
     samsung: BTreeMap<String, Saved>,
     hisense: BTreeMap<String, Saved>,
 }
+/// By monitor with a remote, the sources a macro of it shows.
+type Paired = HashMap<String, HashSet<String>>;
 impl Data {
-    fn paired(&self) -> HashSet<String> {
-        [
+    fn paired(&self) -> Paired {
+        let mut paired = Paired::new();
+        for (brand, saved) in [
             (Brand::Samsung, &self.samsung),
             (Brand::Hisense, &self.hisense),
-        ]
-        .into_iter()
-        .flat_map(|(brand, saved)| saved.iter().filter(move |(_, c)| c.paired(brand)))
-        .map(|(monitor, _)| monitor.clone())
-        .collect()
+        ] {
+            for (monitor, c) in saved.iter().filter(|(_, c)| c.paired(brand)) {
+                let macros = c.macros(brand);
+                let shown = c
+                    .source_macros
+                    .iter()
+                    .filter(|(_, id)| macros.iter().any(|m| m.id == **id))
+                    .map(|(source, _)| source.clone());
+                paired.entry(monitor.clone()).or_default().extend(shown);
+            }
+        }
+        paired
     }
 }
-/// The monitors a network remote is paired with, kept up to date by the [`Store`] and
-/// read without holding the service: one command on one remote holds it for all of them.
+/// The monitors a network remote is paired with and the sources its macros show, kept up
+/// to date by the [`Store`] and read without holding the service: one command on one
+/// remote holds it for all of them.
 #[derive(Clone, Default)]
-pub struct Pairings(Arc<Mutex<Option<HashSet<String>>>>);
+pub struct Pairings(Arc<Mutex<Option<Paired>>>);
 impl Pairings {
     /// Whether `monitor` has a remote, so may have a source macro. Yes as long as the
     /// associations have not been read: nothing says it has none.
@@ -140,7 +151,17 @@ impl Pairings {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .is_none_or(|paired| paired.contains(monitor))
+            .is_none_or(|paired| paired.contains_key(monitor))
+    }
+    /// Whether a remote of `monitor` has a macro that shows `source`. No as long as the
+    /// associations have not been read: only what is known is offered.
+    pub fn has_source_macro(&self, monitor: &str, source: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|paired| paired.get(monitor))
+            .is_some_and(|sources| sources.contains(source))
     }
     fn set(&self, data: &Data) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(data.paired());
@@ -163,6 +184,10 @@ impl Store {
     }
     pub fn directory(&self) -> &Path {
         &self.dir
+    }
+    /// Reads the associations, so that [`Self::pairings`] speaks for them.
+    pub fn read_pairings(&mut self) -> Result<(), String> {
+        self.load().map(|_| ())
     }
     fn load(&mut self) -> Result<&mut Data, String> {
         if self.data.is_none() {
@@ -357,7 +382,7 @@ mod tests {
         let pairings = store.pairings.clone();
         // Not read yet: any panel may have one.
         assert!(pairings.may_have_remote("NONE"));
-        store.get("NONE", Brand::Samsung).unwrap();
+        store.read_pairings().unwrap();
         assert!(pairings.may_have_remote("OLD"));
         assert!(!pairings.may_have_remote("NONE"));
         assert!(!pairings.may_have_remote("ADDRESS"), "an address alone");
@@ -365,8 +390,25 @@ mod tests {
             access_token: "t".into(),
             ..Default::default()
         };
-        store.save("NEW", Brand::Hisense, paired).unwrap();
+        store.save("NEW", Brand::Hisense, paired.clone()).unwrap();
         assert!(pairings.may_have_remote("NEW"));
+        // A source is shown by a macro its remote still has.
+        assert!(!pairings.has_source_macro("NEW", "there"));
+        let mut with_macro = paired;
+        with_macro.source_macros.insert("there".into(), "7".into());
+        store
+            .save("NEW", Brand::Hisense, with_macro.clone())
+            .unwrap();
+        assert!(!pairings.has_source_macro("NEW", "there"), "deleted");
+        with_macro.macros.push(Macro {
+            id: "7".into(),
+            name: "HDMI".into(),
+            sequence: "KEY_SOURCE".into(),
+        });
+        store.save("NEW", Brand::Hisense, with_macro).unwrap();
+        assert!(pairings.has_source_macro("NEW", "there"));
+        assert!(!pairings.has_source_macro("NEW", "here"));
+        assert!(!pairings.has_source_macro("OLD", "there"));
         store.save("NEW", Brand::Hisense, Saved::default()).unwrap();
         assert!(!pairings.may_have_remote("NEW"));
     }

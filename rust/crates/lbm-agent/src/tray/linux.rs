@@ -40,7 +40,7 @@ impl ksni::Tray for AgentTray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: "LittleBigMouse".to_owned(),
-            description: self.0.state().to_owned(),
+            description: self.0.state(),
             ..Default::default()
         }
     }
@@ -111,8 +111,8 @@ pub async fn run(calls: UnboundedSender<Call>, open: Arc<dyn Fn() + Send + Sync>
     let showing = async {
         let mut shown: Option<ksni::Handle<AgentTray>> = None;
         while let Some(told) = pending.recv().await {
-            // Refused what a menu asked: the menu's tray says so, and stays.
-            if matches!(told, Told::Refused(_)) {
+            // About what a menu asked: the menu's tray says so, and stays.
+            if !matches!(told, Told::State(_)) {
                 if let Some(handle) = &shown {
                     let _ = handle.update(|t: &mut AgentTray| t.0.told(&told)).await;
                 }

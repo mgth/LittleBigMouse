@@ -348,10 +348,15 @@ impl TrayModel {
     pub fn show(&mut self, state: &Value) {
         let shared: Vec<api::SharedScreen> =
             serde_json::from_value(state["SharedScreens"].clone()).unwrap_or_default();
-        self.swaps = state["LayoutId"]
+        let swaps = state["LayoutId"]
             .as_str()
             .map(|layout| swaps(layout, &shared))
             .unwrap_or_default();
+        if swaps != self.swaps {
+            // What was refused may be done since, from the window, or be possible now.
+            self.refusal = None;
+        }
+        self.swaps = swaps;
         // Absent means "not hidden": a state from an agent holding no layout yet has no
         // app options to report, and starting invisible would be the worse guess.
         self.hidden = state["HideTrayIcon"] == true;
@@ -414,18 +419,12 @@ impl TrayModel {
             let why = failure["Error"].as_str().unwrap_or("no reason given");
             self.state = format!("{}\n{name} could not be switched: {why}", self.state);
         }
-        if let Some(why) = &self.refusal {
-            self.state = format!("{}\n{}", self.state, refused(why));
-        }
     }
 
     /// The agent refused what the menu asked, for `why`: said under the state, and as a
     /// notice where the tray shows some.
     pub fn refuse(&mut self, why: &str) {
         eprintln!("[lbm-agent] tray: {}", refused(why));
-        if self.refusal.is_none() {
-            self.state = format!("{}\n{}", self.state, refused(why));
-        }
         self.refusal = Some(why.to_owned());
         self.tell(Notice {
             title: "LittleBigMouse".to_owned(),
@@ -447,8 +446,11 @@ impl TrayModel {
     }
 
     /// The engine's state in words.
-    pub fn state(&self) -> &str {
-        &self.state
+    pub fn state(&self) -> String {
+        match &self.refusal {
+            Some(why) => format!("{}\n{}", self.state, refused(why)),
+            None => self.state.clone(),
+        }
     }
 
     /// Whether the user asked for no icon (C#'s `HideTrayIcon`).
@@ -464,6 +466,8 @@ pub enum Told {
     State(Value),
     /// Why it refused what the menu asked.
     Refused(String),
+    /// It did what the menu asked: an earlier refusal is no longer said.
+    Done,
 }
 
 impl TrayModel {
@@ -472,6 +476,8 @@ impl TrayModel {
         match told {
             Told::State(state) => self.show(state),
             Told::Refused(why) => self.refuse(why),
+            // Cleared when it was asked: only the tooltip is to be drawn again.
+            Told::Done => {}
         }
     }
 }
@@ -502,6 +508,8 @@ pub async fn follow(
             Told::State(frame["Result"].take())
         } else if let Some(why) = frame["Error"].as_str() {
             Told::Refused(why.to_owned())
+        } else if frame["Id"].is_u64() {
+            Told::Done
         } else {
             continue;
         };
@@ -705,8 +713,19 @@ mod tests {
         let notice = tray.next_notice().expect("a notice");
         assert!(notice.warning);
         assert_eq!(notice.text, "Refused: A network remote is busy.");
+        // Asked again: only the last refusal is said, whatever came between.
         tray.swap("l", "DEL_1", "a");
-        tray.show(&running);
+        assert_eq!(tray.state(), "Running");
+        tray.told(&Told::Refused("one".into()));
+        tray.told(&Told::Refused("two".into()));
+        assert_eq!(tray.state(), "Running\nRefused: two");
+        // The screens change hands, from the window say: what was refused is past.
+        tray.show(
+            &json!({ "Engine": "Running", "LayoutId": "l", "SharedScreens": [{
+                "Monitor": "DEL_1", "Name": "DELL", "Active": "here",
+                "Sources": [{ "Id": "a", "Selectable": true }]
+            }]}),
+        );
         assert_eq!(tray.state(), "Running");
     }
 
@@ -753,6 +772,7 @@ mod tests {
             told,
             [
                 Told::State(json!({ "Engine": "Running" })),
+                Told::Done,
                 Told::Refused("no".into())
             ]
         );
@@ -1163,7 +1183,10 @@ mod tests {
         let (mut tray, _calls, _) = model();
         assert_eq!(tray.icon(), TrayIcon::Dead);
         tray.show(&json!({ "Engine": "Running", "Suspended": false }));
-        assert_eq!((tray.icon(), tray.state()), (TrayIcon::On, "Running"));
+        assert_eq!(
+            (tray.icon(), tray.state().as_str()),
+            (TrayIcon::On, "Running")
+        );
         tray.show(&json!({ "Engine": "Running", "Suspended": true }));
         assert_eq!(tray.icon(), TrayIcon::Paused);
     }
@@ -1196,7 +1219,10 @@ mod tests {
         assert_eq!((tray.icon(), tray.badge()), (TrayIcon::On, Badge::Driven));
         assert_eq!(tray.state(), "Running · driven by desk");
         tray.show(&json!({ "Engine": "Running", "DrivenBy": null }));
-        assert_eq!((tray.badge(), tray.state()), (Badge::None, "Running"));
+        assert_eq!(
+            (tray.badge(), tray.state().as_str()),
+            (Badge::None, "Running")
+        );
         // A badge over any state of the engine: the laptop's hook may be stopped.
         tray.show(&json!({ "Engine": "Stopped", "DrivenBy": "desk" }));
         assert_eq!((tray.icon(), tray.badge()), (TrayIcon::Off, Badge::Driven));
@@ -1287,10 +1313,11 @@ mod tests {
         });
         let mut seen = Vec::new();
         follow(&calls, client, frames, |told| {
-            let Told::State(state) = told else {
-                panic!("nothing was refused");
-            };
-            seen.push(state["Engine"].as_str().unwrap().to_owned());
+            match told {
+                Told::State(state) => seen.push(state["Engine"].as_str().unwrap().to_owned()),
+                Told::Done => {}
+                Told::Refused(why) => panic!("nothing was refused: {why}"),
+            }
             true
         })
         .await;

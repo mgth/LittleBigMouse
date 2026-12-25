@@ -44,7 +44,11 @@ function Invoke-Setup([string] $program, [string[]] $arguments) {
     $process = Start-Process -FilePath $program -Wait -PassThru `
         -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $arguments)
     if (Test-Path $log) { Get-Content $log | Select-String 'Logon task|logon task|rror|xception' | ForEach-Object { "  log: $_" } }
-    if ($process.ExitCode -ne 0) { throw "$program exited with $($process.ExitCode)" }
+    if ($process.ExitCode -ne 0) {
+        # The whole end of it: the lines picked above do not say where a crash happened.
+        if (Test-Path $log) { Get-Content $log -Tail 40 | ForEach-Object { "  log: $_" } }
+        throw "$program exited with $($process.ExitCode) (0x$('{0:X8}' -f $process.ExitCode))"
+    }
 }
 
 function Assert-Task([string] $name, [string] $program, [string] $runLevel) {

@@ -541,6 +541,22 @@ impl DisplayTree {
         Some(connections[chosen])
     }
 
+    /// Those of `desktop` (`EnumDisplayMonitors`' source names) no monitor of the tree
+    /// takes part in the desktop on: a source becomes a screen of the layout through
+    /// its monitor's active connection, attached to the desktop.
+    pub fn missing_from(&self, desktop: Vec<String>) -> Vec<String> {
+        let covered: Vec<&str> = self
+            .monitors()
+            .filter_map(|m| self.active_connection(m))
+            .filter(|(_, connection)| connection.attached_to_desktop())
+            .map(|(adapter, _)| adapter.adapter.device_name.as_str())
+            .collect();
+        desktop
+            .into_iter()
+            .filter(|name| !covered.iter().any(|c| c.eq_ignore_ascii_case(name)))
+            .collect()
+    }
+
     /// The monitors in `AllMonitorDevices` order as the layout model takes them.
     pub fn layout_input(&self) -> Vec<WindowsMonitor> {
         self.monitors()

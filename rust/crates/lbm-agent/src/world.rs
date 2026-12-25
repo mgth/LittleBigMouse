@@ -436,6 +436,9 @@ pub struct SystemWorld<S, P> {
     /// [`Discovery::signature_and_panels`] of [`Self::adopted`], taken when it was: the
     /// panels' EDIDs read then, not at the comparison.
     adopted_signature: Option<(String, Vec<String>)>,
+    /// The desktop's displays the last rebuild had no screen for
+    /// ([`World::missing_displays`]), whether it made a layout or failed.
+    missing: Vec<String>,
     /// What the fresh probe read for the topology change handled next
     /// ([`AgentWorld::fresh_report`]); `Some(None)` when the tools did not answer.
     fresh: Option<Option<lbm_display::linux::Report>>,
@@ -513,6 +516,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             panels_read: false,
             adopted: Default::default(),
             adopted_signature: None,
+            missing: Vec::new(),
             fresh: None,
             stale_displays: false,
         }
@@ -835,6 +839,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
         // of machines, and the store restores the remote monitors as it restores the
         // others.
         let report = self.discovery.read();
+        self.missing = report.missing.clone();
         let loaded = self.discovery.populate_merged(
             &report,
             &mut layout,
@@ -896,6 +901,10 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
 
     fn rebuild_layout(&mut self) {
         self.rebuild_from_displays();
+    }
+
+    fn missing_displays(&self) -> Vec<String> {
+        self.missing.clone()
     }
 
     fn layout(&self) -> Option<LayoutState> {

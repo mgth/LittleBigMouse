@@ -161,14 +161,50 @@ pub fn discover() -> Result<DisplayTree, DiscoveryError> {
     DisplayTree::assemble(sys::read())
 }
 
-/// The device tree and its [`display_signature`], from one read of the system: the
-/// signature describes the tree it comes with, never another enumeration that could see
-/// a dock changed meanwhile (#849 review).
+/// One read of the system: the device tree, and what the desktop says of it.
+#[derive(Clone, Debug)]
+pub struct Discovered {
+    /// The device tree; fails only where C# throws.
+    pub tree: Result<DisplayTree, DiscoveryError>,
+    /// [`display_signature`] of the same read, never of another enumeration that could
+    /// see a dock changed meanwhile (#849 review), followed by [`Self::missing`] when
+    /// there is any: the tree catching up is a change, though the desktop did not move.
+    pub signature: String,
+    /// The desktop's displays (`\\.\DISPLAYn`) no monitor of the tree is attached to, so
+    /// that the layout made of it has no screen there: `EnumDisplayMonitors` and
+    /// `EnumDisplayDevices` are two sources, and after a wake the second can lag behind
+    /// the first (#855). All of them when there is no tree.
+    pub missing: Vec<String>,
+}
+
+impl Discovered {
+    pub fn from_raw(raw: RawDisplays) -> Self {
+        let mut signature = display_signature(&raw.monitor_infos);
+        let desktop: Vec<String> = raw
+            .monitor_infos
+            .iter()
+            .map(|info| info.device_name.clone())
+            .collect();
+        let tree = DisplayTree::assemble(raw);
+        let missing = match &tree {
+            Ok(tree) => tree.missing_from(desktop),
+            Err(_) => desktop,
+        };
+        if !missing.is_empty() {
+            signature.push_str(&format!("|missing:{}", missing.join(",")));
+        }
+        Discovered {
+            tree,
+            signature,
+            missing,
+        }
+    }
+}
+
+/// The device tree with its signature, from one read of the system.
 #[cfg(windows)]
-pub fn discover_with_signature() -> Result<(DisplayTree, String), DiscoveryError> {
-    let raw = sys::read();
-    let signature = display_signature(&raw.monitor_infos);
-    DisplayTree::assemble(raw).map(|tree| (tree, signature))
+pub fn discover_with_signature() -> Discovered {
+    Discovered::from_raw(sys::read())
 }
 
 /// [`display_signature`] of this machine now.

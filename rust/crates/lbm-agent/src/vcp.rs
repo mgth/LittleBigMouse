@@ -168,7 +168,13 @@ pub struct Target {
     pub model: Option<String>,
 }
 
-pub fn target(layout: &Layout, monitor: &str) -> Result<Target, String> {
+/// Whether `monitor` may be driven by a network remote, which goes over the network,
+/// not the panel's cable: refused as [`target`] is, but for the panel being on another
+/// machine. Whether this machine is wired to it now — when it is not, only a remote it
+/// paired with that panel may be driven (#870 review: a panel whose DisplayPort drops
+/// once it shows the other machine leaves the layout with the other machine's input
+/// alone, and the macro that brings it back must still be played from here).
+pub fn remote_target(layout: &Layout, monitor: &str) -> Result<bool, String> {
     if layout.is_virtual() {
         return Err("A foreign layout cannot control physical monitors.".into());
     }
@@ -178,16 +184,21 @@ pub fn target(layout: &Layout, monitor: &str) -> Result<Target, String> {
     let m = layout
         .monitor(monitor)
         .ok_or("This monitor is no longer connected.")?;
+    Ok(m.sources
+        .iter()
+        .any(|s| layout.source(s).is_some_and(|s| s.source.is_local())))
+}
+
+pub fn target(layout: &Layout, monitor: &str) -> Result<Target, String> {
     // Only a panel this machine is wired to can be reached over its DDC bus. A remote
     // machine's monitor names a connector of that machine, which may well be the name
     // of another monitor here.
-    if !m
-        .sources
-        .iter()
-        .any(|s| layout.source(s).is_some_and(|s| s.source.is_local()))
-    {
+    if !remote_target(layout, monitor)? {
         return Err("This monitor is on another machine.".into());
     }
+    let m = layout
+        .monitor(monitor)
+        .ok_or("This monitor is no longer connected.")?;
     let connector = m
         .device_id
         .clone()
@@ -242,6 +253,13 @@ mod tests {
             target(&layout, &there),
             Err("This monitor is on another machine.".to_owned())
         );
+        // A network remote goes over the network: it may still be driven, by the
+        // remote this machine paired with it, once its input here has gone (#870
+        // review), and the caller is told this machine is not wired to it now.
+        assert_eq!(remote_target(&layout, "FALLBACK"), Ok(true));
+        assert_eq!(remote_target(&layout, &there), Ok(false));
+        layout.options.vcp_control = false;
+        assert!(remote_target(&layout, &there).is_err());
     }
 }
 

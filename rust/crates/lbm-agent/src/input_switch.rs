@@ -295,6 +295,37 @@ pub struct Failure {
     /// Why that machine could not either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_error: Option<String>,
+    /// The network remote macro that was to show the source, when it was one (`value`
+    /// is then 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#macro: Option<String>,
+    /// The source the panel was given back once the choice was given up, when it was
+    /// (`Some(None)`, said `null`: no source): a frontend that took the choice shows
+    /// this one again (#870 review).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub restored: Option<Option<String>>,
+    /// The attempt that was given up, said with `restored`: a frontend gives a choice
+    /// back once per attempt, not every time the panel shows that source again (#870
+    /// review: the user may show it later by other means, the TV's own remote say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    /// The agent's run the attempt belongs to, said with `attempt`: the next agent
+    /// numbers its attempts from 1 again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+}
+
+/// A field that is there, even `null`, is `Some`: what an absent one is not.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The switches that failed, one per panel, until the panel is chosen again, switched or
@@ -305,7 +336,7 @@ pub struct Failure {
 /// a while: what is said meanwhile of an earlier attempt, on this machine or by a remote,
 /// is no news about the latest and must not give it up. The number is also the one a
 /// remote is sent with `SelectInput` and gives back with its answer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Failures {
     failed: BTreeMap<String, Failure>,
     /// The latest attempt at each panel, by monitor id.
@@ -314,6 +345,24 @@ pub struct Failures {
     /// this machine could not make it.
     asked: HashMap<u64, (String, InputSwitch, String)>,
     last_attempt: u64,
+    /// This agent's run, drawn at its start: attempts are numbered from 1 again by the
+    /// next one, so a give-back is told apart by both (#870 review).
+    run: u64,
+}
+
+impl Default for Failures {
+    fn default() -> Self {
+        let mut b = [0; 8];
+        let _ = getrandom::fill(&mut b);
+        Self {
+            failed: BTreeMap::new(),
+            latest: HashMap::new(),
+            asked: HashMap::new(),
+            last_attempt: 0,
+            // Under 2^53: read exactly as a number by any JSON reader.
+            run: u64::from_le_bytes(b) >> 11,
+        }
+    }
 }
 
 impl Failures {
@@ -363,6 +412,10 @@ impl Failures {
                 error: why.to_owned(),
                 remote: None,
                 remote_error: None,
+                r#macro: None,
+                restored: None,
+                attempt: None,
+                run: None,
             },
         );
     }
@@ -398,9 +451,62 @@ impl Failures {
                 error: why,
                 remote: Some(from.to_owned()),
                 remote_error: Some(remote_error),
+                r#macro: None,
+                restored: None,
+                attempt: None,
+                run: None,
             },
         );
         Some(switch)
+    }
+
+    /// How the remote macro `name`, played to show `source` on `monitor` as the attempt
+    /// numbered `attempt`, went. Whether it is the latest at its panel: when it is not,
+    /// nothing is recorded.
+    pub fn played(
+        &mut self,
+        monitor: &str,
+        source: &str,
+        name: &str,
+        attempt: u64,
+        result: &Result<(), String>,
+    ) -> bool {
+        if self.latest.get(monitor) != Some(&attempt) {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                self.failed.remove(monitor);
+            }
+            Err(why) => {
+                self.failed.insert(
+                    monitor.to_owned(),
+                    Failure {
+                        monitor: monitor.to_owned(),
+                        source: source.to_owned(),
+                        value: 0,
+                        error: why.clone(),
+                        remote: None,
+                        remote_error: None,
+                        r#macro: Some(name.to_owned()),
+                        restored: None,
+                        attempt: None,
+                        run: None,
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    /// The choice that failed at `monitor` was given up, and the panel shows `now`
+    /// again: said with the failure, for the frontends that took the choice.
+    pub fn restored(&mut self, monitor: &str, now: Option<String>) {
+        if let Some(failure) = self.failed.get_mut(monitor) {
+            failure.restored = Some(now);
+            failure.attempt = self.latest.get(monitor).copied();
+            failure.run = Some(self.run);
+        }
     }
 
     /// Forgets every panel `exists` no longer knows: its failure, and its attempts. A
@@ -712,6 +818,27 @@ mod tests {
     fn tried(failures: &mut Failures, switch: &InputSwitch, outcome: Outcome) {
         let attempt = failures.begin(&switch.monitor);
         assert!(failures.switched(switch, attempt, &outcome));
+    }
+
+    #[test]
+    fn a_failed_macro_is_said_with_its_name_until_one_plays() {
+        let mut failures = Failures::default();
+        let first = failures.begin("SAM_G80SD");
+        let second = failures.begin("SAM_G80SD");
+        let failed = Err("Samsung disconnected; try again.".to_string());
+        assert!(!failures.played("SAM_G80SD", "laptop/HDMI", "HDMI 1", first, &failed));
+        assert!(
+            failures.current().is_empty(),
+            "an overtaken macro says nothing"
+        );
+        assert!(failures.played("SAM_G80SD", "laptop/HDMI", "HDMI 1", second, &failed));
+        let said = failures.current();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].r#macro.as_deref(), Some("HDMI 1"));
+        assert_eq!(said[0].source, "laptop/HDMI");
+        let third = failures.begin("SAM_G80SD");
+        assert!(failures.played("SAM_G80SD", "laptop/HDMI", "HDMI 1", third, &Ok(())));
+        assert!(failures.current().is_empty());
     }
 
     #[test]

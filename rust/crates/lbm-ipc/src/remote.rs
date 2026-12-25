@@ -1,5 +1,6 @@
 //! Network remotes, independent of DDC/CI availability.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Brand {
     #[default]
@@ -42,8 +43,29 @@ pub enum Action {
         key: String,
     },
     Wake,
+    /// Plays `sequence` once, without keeping it.
     Macro {
         sequence: String,
+    },
+    /// Adds a macro (`id` empty) or replaces the one named by `id`.
+    SaveMacro {
+        #[serde(default)]
+        id: String,
+        name: String,
+        sequence: String,
+    },
+    DeleteMacro {
+        id: String,
+    },
+    RunMacro {
+        id: String,
+    },
+    /// The macro that makes the monitor show `source` (a layout source id) when the
+    /// shared screen is switched to it; `None` unsets it.
+    SetSourceMacro {
+        source: String,
+        #[serde(default)]
+        macro_id: Option<String>,
     },
     PictureRead,
     PictureSet {
@@ -76,7 +98,26 @@ pub struct Config {
     pub certificate_path: String,
     pub device_uuid: String,
     pub controller_mac: String,
+    /// The first macro's sequence, for a frontend that predates `macros`.
     pub r#macro: String,
+    #[serde(default)]
+    pub macros: Vec<Macro>,
+    /// Layout source id → id of the macro that makes the monitor show that source.
+    #[serde(default)]
+    pub source_macros: BTreeMap<String, String>,
+}
+/// A named remote key sequence (`KEY_SOURCE,1500,KEY_LEFT*8,KEY_ENTER`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Macro {
+    pub id: String,
+    pub name: String,
+    pub sequence: String,
+}
+impl Config {
+    pub fn macro_named(&self, id: &str) -> Option<&Macro> {
+        self.macros.iter().find(|m| m.id == id)
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]

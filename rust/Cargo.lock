@@ -2528,6 +2528,7 @@ dependencies = [
  "base64 0.22.1",
  "eframe",
  "egui",
+ "egui_kittest",
  "image",
  "lbm-agent",
  "lbm-display",

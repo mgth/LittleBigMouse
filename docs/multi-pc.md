@@ -1108,13 +1108,62 @@ What lot 8 does (`lbm-agent/src/input_switch.rs`, `vcp.rs`):
   machine reports it), until it is attached — then the rule keeps it — or the user
   chooses again, or nobody could switch.
 - **The frontend** is told of a failed switch by the agent's state:
-  `InputSwitchFailures: [{ Monitor, Source, Value, Error, Remote?, RemoteError? }]` —
+  `InputSwitchFailures: [{ Monitor, Source, Value, Error, Remote?, RemoteError?, Macro? }]` —
   why this machine could not (DDC/CI's words), and, when a remote was asked, which one
   and why it could not either. In the state rather than an event because the switch is
   carried out after `SetActiveSource` is answered; a panel's entry, and what was asked
   about it, goes when it is chosen again, switched or leaves the layout (plugged back, it starts with
   nothing said). The window shows it on the panel's badge and under its
   switch. A remote that sends no `InputSwitched` (an older one) leaves nothing to show.
+
+### Input switching by a network remote macro
+
+A smart monitor with no DDC/CI (a Samsung Odyssey G80SD) has no input value to learn,
+and its network remote has no key that names an input: Tizen's WebSocket remote only
+steps through the source list (`KEY_SOURCE`, `KEY_HDMIn` on some models only, nothing
+for DisplayPort), and the list is ordered by use on some models. Its MDC port (1515,
+TLS) is there on the G80SD but never answers once the PIN is sent. So the user writes,
+for each source, the macro that brings the monitor to it on their model — typically
+`KEY_SOURCE`, a wait, an arrow pressed more times than the list is long to end on its
+edge, then the count to the input, then `KEY_ENTER`.
+
+- **Macros** are named and kept per monitor and remote with its pairing
+  (`network-remotes.json`, encrypted): `SaveMacro`, `DeleteMacro`, `RunMacro`, and
+  `Macro` to try a sequence unsaved. `KEY_X*n` presses a key n times; a number after a
+  key is the wait after it (ms, ≤ 10 s); 1–100 keys, ≤ 40 s in all. The one sequence of
+  an older association becomes `Macro 1`. The property panel records a macro from the
+  remote's own keys, with the pauses that wait for the screen. A macro being written or
+  recorded is kept by the window only, and outlives a rebuild of its monitor (the key
+  that switches the input often causes one). Two macros of one remote
+  never share a name (the source selector shows names), and an id is never given twice,
+  even after its macro is deleted (`LastMacroId`).
+- **Per source**: `SetSourceMacro { Source, MacroId? }` gives a layout source the macro
+  that shows it; deleting a macro unsets it everywhere.
+- **On `SetActiveSource`**, when the chosen source has no known input value and VCP
+  control is on (the remote's opt-in, as for its panel), the agent plays that source's
+  macro on its paired remote — Samsung's first — after answering. A source not attached
+  can then be chosen, as with a known value, and is given up if the macro fails. The
+  remote is held from the choice to the end of the macro: a remote command meanwhile is
+  refused, and so is a source chosen meanwhile for a panel paired with a remote (busy, it
+  cannot say whether that source has a macro). A panel paired with none, switched by
+  DDC/CI or by routing only, does not wait. No macro is played while the desktop is
+  suspended: that choice is refused. A failure is said in `InputSwitchFailures` with
+  `Macro` set and `Value` 0, and `Restored` the source the panel was given back when
+  the choice was given up (also after a DDC/CI failure), with `Attempt` and the agent's
+  `Run` (drawn at its start; the next agent numbers its attempts from 1 again): the
+  window shows it again, once per attempt, across reconnections — the failure stays said until the next choice, and
+  the panel may show that source later by other means (the TV's own remote).
+  Nothing tells whether the monitor really shows the source afterwards.
+- **Where**: only the machine that holds the pairing plays it, so the choice must reach
+  that machine's agent; a master without the pairing plays nothing (not yet relayed).
+  The window keeps the network remote of a panel this machine is wired to while the
+  panel shows the other machine, since the macro that brings it back is set then. A
+  DisplayPort input can drop out once the panel shows the other machine, and the panel
+  is then only that machine's source here: the agent still drives the remote it paired
+  with that panel (reading it is allowed for any panel, driving it only with a
+  pairing), and the window shows it, so the macro that brings the panel back is played
+  from its list. The source selector cannot offer this machine's input then, as the
+  layout no longer has it.
 
 ## Lots
 

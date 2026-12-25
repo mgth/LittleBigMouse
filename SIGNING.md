@@ -29,7 +29,7 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
 ## One-time SignPath setup
 
 1. Apply for Little Big Mouse at SignPath Foundation and connect the `mgth/LittleBigMouse` repository through the SignPath GitHub App.
-2. Add an *application* artifact configuration: root is the GitHub artifact ZIP, signing exactly these five files, by name:
+2. Add an *application* artifact configuration signing exactly these five files, by name:
 
    | File | What it is |
    | --- | --- |
@@ -39,8 +39,45 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
    | `lbm-service.exe` | the multi-PC input service, installed only when the installer's task for it is ticked |
    | `lbm-inject.exe` | the injector that service launches |
 
-   The last two run as LocalSystem when the service is installed (docs/multi-pc-service-windows.md). Constrain each file's metadata to product name `Little Big Mouse` and to the release's version as product version; each exe carries both in its version resource, from the tag, and the build checks them. List no DLL and no wildcard. An existing configuration has to be brought to this list: one that still requires the C# executable fails the signing request, and one that misses a file stops the release at the signature check below.
-3. Add an *installer* artifact configuration: root is the GitHub artifact ZIP, signing `LittleBigMouse_*.exe`.
+   The last two run as LocalSystem when the service is installed (docs/multi-pc-service-windows.md). List no DLL and no wildcard. An existing configuration has to be brought to this list: one that still requires the C# executable fails the signing request, and one that misses a file stops the release at the signature check below.
+
+   The root is `<zip-file>`, the ZIP GitHub makes of the uploaded artifact. Each file is constrained to product name `Little Big Mouse` and to the release's version as product version, which the workflow passes as the `version` parameter:
+
+   ```xml
+   <?xml version="1.0" encoding="utf-8"?>
+   <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+     <parameters>
+       <parameter name="version" required="true" />
+     </parameters>
+     <zip-file>
+       <pe-file-set product-name="Little Big Mouse" product-version="${version}">
+         <include path="lbm-app.exe" />
+         <include path="lbm-agent.exe" />
+         <include path="LittleBigMouse.Hook.exe" />
+         <include path="lbm-service.exe" />
+         <include path="lbm-inject.exe" />
+         <for-each>
+           <authenticode-sign />
+         </for-each>
+       </pe-file-set>
+     </zip-file>
+   </artifact-configuration>
+   ```
+3. Add an *installer* artifact configuration, under the same two constraints:
+
+   ```xml
+   <?xml version="1.0" encoding="utf-8"?>
+   <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+     <parameters>
+       <parameter name="version" required="true" />
+     </parameters>
+     <zip-file>
+       <pe-file path="LittleBigMouse_${version}.exe" product-name="Little Big Mouse" product-version="${version}">
+         <authenticode-sign />
+       </pe-file>
+     </zip-file>
+   </artifact-configuration>
+   ```
 4. Add a release signing policy using the SignPath Foundation certificate.
 5. Store the API token as the `SIGNPATH_API_TOKEN` Actions **secret**, and add these Actions **variables**:
    - `SIGNPATH_ORGANIZATION_ID`

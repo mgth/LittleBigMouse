@@ -1107,6 +1107,16 @@ What lot 8 does (`lbm-agent/src/input_switch.rs`, `vcp.rs`):
   across the rebuilds the switch sets off (the panel detaching here before the other
   machine reports it), until it is attached — then the rule keeps it — or the user
   chooses again, or nobody could switch.
+- **What can be chosen** is in the agent's state: `SharedScreens: [{ Monitor, Name,
+  Active?, Sources: [{ Id, Machine?, Selectable }] }]`, the panels of the current layout
+  that more than one machine shows (`Machine` absent for this one). `Selectable` is false
+  for a source `SetActiveSource` would refuse: not on its machine's desktop, its input
+  value not known, and no network remote paired with the panel. The tray offers "Show
+  <machine> on <screen>" for each selectable source a panel does not show; what the agent
+  refuses, and a switch that failed afterwards, is said in its tooltip (and in a notice on
+  Windows for a refusal). An open window takes `Active` as it changes: a choice made in
+  the tray changes neither the layout's id nor its revision, and the window's next save
+  would undo it.
 - **The frontend** is told of a failed switch by the agent's state:
   `InputSwitchFailures: [{ Monitor, Source, Value, Error, Remote?, RemoteError?, Macro? }]` —
   why this machine could not (DDC/CI's words), and, when a remote was asked, which one

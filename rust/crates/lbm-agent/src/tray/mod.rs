@@ -113,6 +113,23 @@ impl Action {
     }
 }
 
+/// An entry of the menu as shown now: the fixed actions, with the swaps of the shared
+/// screens before the last group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Action(Action),
+    /// Makes the shared screen `monitor` of the layout `layout` show `source`
+    /// (`SetActiveSource`). `label` is plain text: machine and screen names are the
+    /// user's, and each platform escapes what its menus read as an access key.
+    Swap {
+        layout: String,
+        monitor: String,
+        source: String,
+        label: String,
+    },
+    Separator,
+}
+
 /// What the tray shows and where its clicks go.
 pub struct TrayModel {
     icon: TrayIcon,
@@ -136,6 +153,10 @@ pub struct TrayModel {
     on_screen: bool,
     /// What a click on the notice last shown does.
     clicked: Option<update::Command>,
+    /// The swaps the shared screens offer, in menu order.
+    swaps: Vec<Entry>,
+    /// Why the agent refused what the menu last asked, until something else is asked.
+    refusal: Option<String>,
     /// What the notices displayed in this run told ([`Notice::shown`]): an automatic
     /// notice telling it again is not shown.
     told: Vec<update::Command>,
@@ -166,6 +187,8 @@ impl TrayModel {
             notice: None,
             on_screen: false,
             clicked: None,
+            swaps: Vec::new(),
+            refusal: None,
             told: Vec::new(),
             unseen: None,
         }
@@ -271,7 +294,48 @@ impl TrayModel {
         };
         let request: Request =
             serde_json::from_value(json!({ "Method": method })).expect("a method of the API");
+        self.refusal = None;
         // The subscription is id 0: the tray's requests count from 1.
+        self.next_id += 1;
+        let _ = self.calls.send(Call::Asked {
+            id: self.next_id,
+            request,
+            client: self.client.clone(),
+        });
+    }
+
+    /// The menu, in order.
+    pub fn entries(&self) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let mut swaps = Some(&self.swaps).filter(|s| !s.is_empty());
+        for entry in Action::MENU {
+            match entry {
+                Some(action) => entries.push(Entry::Action(*action)),
+                None => {
+                    // Between the engine's group and the last one.
+                    if let Some(swaps) = swaps.take() {
+                        entries.push(Entry::Separator);
+                        entries.extend(swaps.iter().cloned());
+                    }
+                    entries.push(Entry::Separator);
+                }
+            }
+        }
+        entries
+    }
+
+    /// A swap was chosen: the shared screen `monitor` of the layout `layout` is to show
+    /// `source`. The layout is the one the entry was made for: the agent refuses it when
+    /// the displays have changed while the menu was open.
+    pub fn swap(&mut self, layout: &str, monitor: &str, source: &str) {
+        let request: Request = serde_json::from_value(json!({
+            "Method": "SetActiveSource",
+            "LayoutId": layout,
+            "Monitor": monitor,
+            "Source": source,
+        }))
+        .expect("a request of the API");
+        self.refusal = None;
         self.next_id += 1;
         let _ = self.calls.send(Call::Asked {
             id: self.next_id,
@@ -282,6 +346,12 @@ impl TrayModel {
 
     /// Shows a state of the agent (a `Snapshot`, as the API sends it).
     pub fn show(&mut self, state: &Value) {
+        let shared: Vec<api::SharedScreen> =
+            serde_json::from_value(state["SharedScreens"].clone()).unwrap_or_default();
+        self.swaps = state["LayoutId"]
+            .as_str()
+            .map(|layout| swaps(layout, &shared))
+            .unwrap_or_default();
         // Absent means "not hidden": a state from an agent holding no layout yet has no
         // app options to report, and starting invisible would be the worse guess.
         self.hidden = state["HideTrayIcon"] == true;
@@ -331,6 +401,40 @@ impl TrayModel {
         for warning in lbm_ipc::sharing::warnings(&running) {
             self.state = format!("{}\n{warning}", self.state);
         }
+        // A swap is answered before the monitor is switched: how that went is here.
+        for failure in state["InputSwitchFailures"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let name = shared
+                .iter()
+                .find(|s| failure["Monitor"] == s.monitor.as_str())
+                .map_or("a screen", |s| s.name.as_str());
+            let why = failure["Error"].as_str().unwrap_or("no reason given");
+            self.state = format!("{}\n{name} could not be switched: {why}", self.state);
+        }
+        if let Some(why) = &self.refusal {
+            self.state = format!("{}\n{}", self.state, refused(why));
+        }
+    }
+
+    /// The agent refused what the menu asked, for `why`: said under the state, and as a
+    /// notice where the tray shows some.
+    pub fn refuse(&mut self, why: &str) {
+        eprintln!("[lbm-agent] tray: {}", refused(why));
+        if self.refusal.is_none() {
+            self.state = format!("{}\n{}", self.state, refused(why));
+        }
+        self.refusal = Some(why.to_owned());
+        self.tell(Notice {
+            title: "LittleBigMouse".to_owned(),
+            text: refused(why),
+            warning: true,
+            click: None,
+            shown: None,
+            automatic: false,
+        });
     }
 
     pub fn icon(&self) -> TrayIcon {
@@ -353,13 +457,32 @@ impl TrayModel {
     }
 }
 
-/// Subscribes `client` to the agent and hands every state to `show`, until the agent goes
+/// What the agent tells its tray.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Told {
+    /// Its state (a `Snapshot`).
+    State(Value),
+    /// Why it refused what the menu asked.
+    Refused(String),
+}
+
+impl TrayModel {
+    /// Takes what the agent told.
+    pub fn told(&mut self, told: &Told) {
+        match told {
+            Told::State(state) => self.show(state),
+            Told::Refused(why) => self.refuse(why),
+        }
+    }
+}
+
+/// Subscribes `client` to the agent and hands what it tells to `show`, until the agent goes
 /// or `show` says the tray is gone.
 pub async fn follow(
     calls: &UnboundedSender<Call>,
     client: api::Client,
     mut frames: UnboundedReceiver<String>,
-    mut show: impl FnMut(&Value) -> bool,
+    mut show: impl FnMut(Told) -> bool,
 ) {
     let subscribed = calls.send(Call::Asked {
         id: 0,
@@ -370,20 +493,69 @@ pub async fn follow(
         return;
     }
     while let Some(frame) = frames.recv().await {
-        let Ok(frame) = serde_json::from_str::<Value>(&frame) else {
+        let Ok(mut frame) = serde_json::from_str::<Value>(&frame) else {
             continue;
         };
-        let state = if frame["Event"] == "State" {
-            &frame["State"]
+        let told = if frame["Event"] == "State" {
+            Told::State(frame["State"].take())
         } else if frame["Id"] == 0 {
-            &frame["Result"]
+            Told::State(frame["Result"].take())
+        } else if let Some(why) = frame["Error"].as_str() {
+            Told::Refused(why.to_owned())
         } else {
             continue;
         };
-        if !show(state) {
+        if !show(told) {
             return;
         }
     }
+}
+
+/// One swap per shared screen and source it can show and does not: "Show laptop on DELL
+/// U2723QE". Two of the same name (twin panels, machines called the same) are told apart by
+/// what identifies them.
+fn swaps(layout: &str, shared: &[api::SharedScreen]) -> Vec<Entry> {
+    let mut offered: Vec<(&api::SharedScreen, &api::ScreenSource, String)> = shared
+        .iter()
+        .flat_map(|screen| {
+            screen
+                .sources
+                .iter()
+                .filter(|s| s.selectable && Some(&s.id) != screen.active.as_ref())
+                .map(move |s| {
+                    let machine = s.machine.as_deref().unwrap_or("this machine");
+                    (screen, s, format!("Show {machine} on {}", screen.name))
+                })
+        })
+        .collect();
+    let by_panel: fn(&api::SharedScreen, &api::ScreenSource) -> String = |p, _| p.monitor.clone();
+    for detail in [by_panel, |_, s| s.id.clone()] {
+        let labels: Vec<String> = offered.iter().map(|(_, _, l)| l.clone()).collect();
+        for (screen, source, label) in &mut offered {
+            if labels.iter().filter(|l| *l == label).count() > 1 {
+                *label = format!("{label} ({})", detail(screen, source));
+            }
+        }
+    }
+    offered
+        .into_iter()
+        .map(|(screen, source, label)| Entry::Swap {
+            layout: layout.to_owned(),
+            monitor: screen.monitor.clone(),
+            source: source.id.clone(),
+            label,
+        })
+        .collect()
+}
+
+/// `label` for a menu that takes `key` before a character as its access key: doubled, it
+/// is the character itself.
+fn escaped(label: &str, key: char) -> String {
+    label.replace(key, &format!("{key}{key}"))
+}
+
+fn refused(why: &str) -> String {
+    format!("Refused: {why}")
 }
 
 /// What the user is told about a remote where Windows drops the input this machine sends:
@@ -418,6 +590,172 @@ mod tests {
             counter.fetch_add(1, Ordering::Relaxed);
         });
         (TrayModel::new(calls, client, open), calls_rx, opened)
+    }
+
+    #[test]
+    fn each_shared_screen_offers_to_show_the_machines_it_does_not() {
+        let (mut tray, mut calls, _) = model();
+        let fixed: Vec<Entry> = tray.entries();
+        assert!(
+            !fixed.iter().any(|e| matches!(e, Entry::Swap { .. })),
+            "nothing to swap without a shared screen"
+        );
+        tray.show(&json!({
+            "Engine": "Running",
+            "LayoutId": "layout-1",
+            "SharedScreens": [{
+                "Monitor": "SAM_ODYSSEY",
+                "Name": "Odyssey G9",
+                "Active": "DP-1",
+                "Sources": [
+                    { "Id": "DP-1", "Selectable": true },
+                    { "Id": "HDMI-1@b45a", "Machine": "workstation", "Selectable": true },
+                    { "Id": "HDMI-2@c3d4", "Machine": "laptop", "Selectable": true },
+                    { "Id": "DP-9@e5f6", "Machine": "asleep", "Selectable": false }
+                ]
+            }, {
+                "Monitor": "PHL_272B",
+                "Name": "Philips 272B",
+                "Active": "HDMI-1@b45a",
+                "Sources": [
+                    { "Id": "DP-2", "Selectable": true },
+                    { "Id": "HDMI-1@b45a", "Machine": "workstation", "Selectable": true }
+                ]
+            }]
+        }));
+        let labels: Vec<String> = tray
+            .entries()
+            .iter()
+            .map(|e| match e {
+                Entry::Action(a) => a.label().to_owned(),
+                Entry::Swap { label, .. } => label.clone(),
+                Entry::Separator => "-".to_owned(),
+            })
+            .collect();
+        let mut want = vec![
+            "Open",
+            "Start",
+            "Stop",
+            "Refresh",
+            "-",
+            "Show workstation on Odyssey G9",
+            "Show laptop on Odyssey G9",
+            "Show this machine on Philips 272B",
+            "-",
+        ];
+        if cfg!(windows) {
+            want.push("Check for update");
+        }
+        want.push("Exit");
+        assert_eq!(labels, want);
+        tray.swap("layout-1", "PHL_272B", "DP-2");
+        let (_, request) = calls.try_recv().unwrap().asked().expect("a request");
+        assert_eq!(
+            request,
+            Request::SetActiveSource {
+                layout_id: "layout-1".into(),
+                monitor: "PHL_272B".into(),
+                source: "DP-2".into(),
+            }
+        );
+        // The screens no longer shared, the entries go.
+        tray.show(&json!({ "Engine": "Running", "LayoutId": "layout-1" }));
+        assert_eq!(tray.entries(), fixed);
+    }
+
+    fn swap_labels(tray: &TrayModel) -> Vec<String> {
+        tray.entries()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Swap { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn swaps_of_the_same_name_are_told_apart() {
+        let screen = |monitor: &str, sources: Value| json!({ "Monitor": monitor, "Name": "DELL", "Active": "here", "Sources": sources });
+        let from = |id: &str| json!({ "Id": id, "Machine": "laptop", "Selectable": true });
+        let (mut tray, _calls, _) = model();
+        tray.show(&json!({ "LayoutId": "l", "SharedScreens": [
+            screen("DEL_1", json!([from("a")])),
+            screen("DEL_2", json!([from("b"), from("c")])),
+        ]}));
+        assert_eq!(
+            swap_labels(&tray),
+            [
+                "Show laptop on DELL (DEL_1)",
+                "Show laptop on DELL (DEL_2) (b)",
+                "Show laptop on DELL (DEL_2) (c)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_said_until_something_else_is_asked() {
+        let (mut tray, _calls, _) = model();
+        let running = json!({ "Engine": "Running" });
+        tray.show(&running);
+        tray.told(&Told::Refused("A network remote is busy.".into()));
+        let said = "Running\nRefused: A network remote is busy.";
+        assert_eq!(tray.state(), said);
+        tray.show(&running);
+        assert_eq!(tray.state(), said, "a new state keeps it");
+        let notice = tray.next_notice().expect("a notice");
+        assert!(notice.warning);
+        assert_eq!(notice.text, "Refused: A network remote is busy.");
+        tray.swap("l", "DEL_1", "a");
+        tray.show(&running);
+        assert_eq!(tray.state(), "Running");
+    }
+
+    #[test]
+    fn a_switch_that_failed_afterwards_is_said_too() {
+        let (mut tray, _calls, _) = model();
+        tray.show(&json!({ "Engine": "Stopped", "LayoutId": "l",
+        "SharedScreens": [{ "Monitor": "DEL_1", "Name": "DELL", "Sources": [] }],
+        "InputSwitchFailures": [
+            { "Monitor": "DEL_1", "Source": "a", "Value": 17, "Error": "no DDC/CI" }
+        ]}));
+        assert_eq!(
+            tray.state(),
+            "Stopped\nDELL could not be switched: no DDC/CI"
+        );
+    }
+
+    #[test]
+    fn an_access_key_in_a_name_is_shown_as_it_is() {
+        assert_eq!(escaped("Show my_pc on R&D", '_'), "Show my__pc on R&D");
+        assert_eq!(escaped("Show my_pc on R&D", '&'), "Show my_pc on R&&D");
+    }
+
+    #[tokio::test]
+    async fn the_agents_refusals_reach_the_tray() {
+        let (calls, _asked) = tokio::sync::mpsc::unbounded_channel();
+        let (client, _) = api::in_process();
+        let (frames, theirs) = tokio::sync::mpsc::unbounded_channel();
+        for frame in [
+            json!({ "Id": 0, "Result": { "Engine": "Running" } }),
+            json!({ "Id": 1, "Result": null }),
+            json!({ "Id": 2, "Error": "no" }),
+        ] {
+            frames.send(frame.to_string()).unwrap();
+        }
+        drop(frames);
+        let mut told = Vec::new();
+        follow(&calls, client, theirs, |t| {
+            told.push(t);
+            true
+        })
+        .await;
+        assert_eq!(
+            told,
+            [
+                Told::State(json!({ "Engine": "Running" })),
+                Told::Refused("no".into())
+            ]
+        );
     }
 
     #[test]
@@ -948,7 +1286,10 @@ mod tests {
             client.send(json!({ "Event": "State", "State": { "Engine": "Running" } }).to_string());
         });
         let mut seen = Vec::new();
-        follow(&calls, client, frames, |state| {
+        follow(&calls, client, frames, |told| {
+            let Told::State(state) = told else {
+                panic!("nothing was refused");
+            };
             seen.push(state["Engine"].as_str().unwrap().to_owned());
             true
         })

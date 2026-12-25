@@ -245,6 +245,20 @@ pub fn given_back(layout: &Layout, failure: &SwitchFailure) -> Option<Option<Str
     (shown.as_deref() == Some(failure.source.as_str()) && shown != restored).then_some(restored)
 }
 
+/// The source each panel shared by several machines shows, in an agent's state; none from
+/// an agent that says nothing of them.
+pub fn shown_sources(snapshot: &Value) -> Vec<(String, Option<String>)> {
+    snapshot["SharedScreens"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let monitor = s["Monitor"].as_str().filter(|m| !m.is_empty())?;
+            Some((monitor.to_owned(), s["Active"].as_str().map(str::to_owned)))
+        })
+        .collect()
+}
+
 /// The failed switches in an agent's state; none from an agent that says nothing of them.
 pub fn switch_failures(snapshot: &Value) -> Vec<SwitchFailure> {
     let text = |v: &Value, key: &str| v[key].as_str().map(str::to_owned);

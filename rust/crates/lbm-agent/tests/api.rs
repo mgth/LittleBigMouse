@@ -4451,6 +4451,20 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     world.rebuild_layout();
     let layout_id = world.layout_id().unwrap();
     assert_eq!(shown(&world), SHARED_DELL);
+    // In the state for the tray, with the machine of each source.
+    let shared = world.shared_screens();
+    assert_eq!(shared.len(), 1, "{shared:?}");
+    assert_eq!(shared[0].monitor, SHARED_DELL);
+    assert_eq!(shared[0].active.as_deref(), Some(SHARED_DELL));
+    let machines: Vec<Option<&str>> = shared[0]
+        .sources
+        .iter()
+        .map(|s| s.machine.as_deref())
+        .collect();
+    assert_eq!(machines, [None, Some("laptop")]);
+    // The laptop is not on its desktop and nothing is known to bring the panel to it.
+    let selectable: Vec<bool> = shared[0].sources.iter().map(|s| s.selectable).collect();
+    assert_eq!(selectable, [true, false]);
     // Nothing known of the laptop's input: it cannot be chosen, nothing could bring
     // the panel to it.
     assert!(world

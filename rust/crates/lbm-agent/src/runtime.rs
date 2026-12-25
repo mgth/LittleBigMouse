@@ -543,6 +543,7 @@ impl<W: AgentWorld> Agent<W> {
             driven_by: self.driven_by.clone(),
             pointer_locked: self.pointer_locked,
             input_sharing: self.input_sharing.clone(),
+            shared_screens: self.shared_screens(),
             input_backend: self.input_backend,
         }
     }
@@ -643,6 +644,24 @@ impl<W: AgentWorld> Agent<W> {
     ) {
         self.world.fresh_report(report);
         self.serve(call, Some(reserved));
+    }
+
+    /// The panels more than one machine shows, and the sources of theirs that can be
+    /// chosen: a paired network remote may have a macro for one nothing else brings.
+    fn shared_screens(&self) -> Vec<api::SharedScreen> {
+        let mut screens = self.world.shared_screens();
+        for screen in &mut screens {
+            if screen.sources.iter().all(|s| s.selectable) {
+                continue;
+            }
+            let by_remote = self.remote.is_some()
+                && self.remote_pairings.may_have_remote(&screen.monitor)
+                && self.world.remote_target(&screen.monitor).is_ok();
+            for source in &mut screen.sources {
+                source.selectable |= by_remote;
+            }
+        }
+        screens
     }
 
     /// The displays for one change, if no other is under way ([`Self::display_lock`]).

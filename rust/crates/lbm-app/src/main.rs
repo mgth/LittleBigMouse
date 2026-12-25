@@ -1528,6 +1528,41 @@ impl App {
         }
     }
 
+    /// The source each shared panel shows, in this window's layout and its reference: one
+    /// chosen from the tray or another window changes nothing that has the layout read
+    /// again, and the next Save would put the old one back. Each state is taken once, and
+    /// not while a switch is in flight: it may predate the answer.
+    fn take_shown_sources(&mut self) {
+        if self.switching.is_some() {
+            self.agent.shown_sources = None;
+            return;
+        }
+        let Some(layout) = self.layout.as_mut().filter(|layout| {
+            let current = self.agent.layout.as_ref();
+            current.and_then(|s| s.layout_id.as_deref()) == Some(&layout.id)
+        }) else {
+            return;
+        };
+        let mut changed = false;
+        for (monitor, shown) in self.agent.shown_sources.take().into_iter().flatten() {
+            let known = layout.monitor(&monitor).is_some_and(|m| {
+                m.active_source != shown && shown.iter().all(|s| m.sources.contains(s))
+            });
+            if !known {
+                continue;
+            }
+            layout.set_active_source(&monitor, shown.clone());
+            if let Some(reference) = self.saved.as_mut() {
+                reference.also(|l| l.set_active_source(&monitor, shown.clone()));
+            }
+            changed = true;
+        }
+        if changed {
+            self.screens = screens_of(layout, self.mode);
+            self.probe.want(None, std::time::Instant::now());
+        }
+    }
+
     /// The switch in this window's layout, so the map shows the source now shown. `taken`
     /// says the agent holds it already: the reference follows, so Save stays as it was.
     fn switch_locally(&mut self, switch: &lbm_app::machines::Switch, taken: bool) {
@@ -2119,6 +2154,7 @@ impl App {
             }
         }
         self.take_given_back();
+        self.take_shown_sources();
         // The change of a panel's inputs is in the agent's state, and so is the layout
         // it rebuilt with it: the read that follows builds that layout, and adopting it
         // ends the wait for edits. The memory alone is said before the rebuild, and a
@@ -7305,6 +7341,62 @@ mod machines_tests {
         app.agent.switch_failures[0].run = Some(2);
         app.take_given_back();
         assert_eq!(shown(&app), here);
+    }
+
+    #[test]
+    fn a_source_chosen_elsewhere_is_taken_and_a_save_keeps_it() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let here = layout.monitor(&dell).unwrap().active_source.clone();
+        let there = layout
+            .monitor(&dell)
+            .unwrap()
+            .sources
+            .iter()
+            .find(|s| Some(*s) != here.as_ref())
+            .cloned()
+            .unwrap();
+        let id = layout.id.clone();
+        let (mut app, _incoming) = app_with(layout);
+        let shown = |app: &App| {
+            app.layout
+                .as_ref()
+                .unwrap()
+                .monitor(&dell)
+                .unwrap()
+                .active_source
+                .clone()
+        };
+        let state = |layout: &str, active: &str| {
+            serde_json::json!({ "Engine": "Stopped", "LayoutId": layout, "LayoutRevision": 1,
+                "SharedScreens": [{ "Monitor": dell, "Name": "DELL", "Active": active }] })
+        };
+        let say = |app: &mut App, state: serde_json::Value| {
+            app.agent.layout = Some(lbm_app::refresh::Stamp::from_snapshot(&state));
+            app.agent.shown_sources = Some(lbm_app::machines::shown_sources(&state));
+            app.take_shown_sources();
+        };
+
+        say(&mut app, state("another layout", &there));
+        assert_eq!(shown(&app), here, "not this window's layout");
+        say(&mut app, state(&id, "unknown"));
+        assert_eq!(shown(&app), here, "a source it does not know");
+
+        // Before the answer to this window's own switch, the state may be older than it.
+        app.switching = Some(lbm_app::machines::Switch {
+            id: 1,
+            layout: id.clone(),
+            monitor: dell.clone(),
+            source: there.clone(),
+        });
+        say(&mut app, state(&id, &there));
+        app.switching = None;
+        app.take_shown_sources();
+        assert_eq!(shown(&app), here, "a state from before the answer");
+
+        say(&mut app, state(&id, &there));
+        assert_eq!(shown(&app).as_deref(), Some(there.as_str()));
+        assert!(!app.dirty(), "the reference follows the agent");
     }
 
     #[test]

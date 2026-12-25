@@ -139,16 +139,18 @@ pub(crate) fn on_resume(shared: &Shared) {
 
 /// The foreground window changed (C++ `FocusChanged`): pause the hook while an
 /// excluded app (e.g. a game) is focused, resume when it loses focus.
+///
+/// Decided on `want_hook`, never on `hooked`: hooking and unhooking are requests the
+/// loop honours later, and the focus can move again before it does. Reading `hooked`
+/// in that window skipped the resume and left the engine stopped for good.
 pub(crate) fn on_focus_changed(shared: &Shared, path: String) {
     if shared.is_excluded(&path) {
-        if !shared.paused.load(Ordering::SeqCst) && shared.hooked.load(Ordering::SeqCst) {
+        if !shared.paused.load(Ordering::SeqCst) && shared.want_hook.load(Ordering::SeqCst) {
             request_unhook(shared);
             shared.paused.store(true, Ordering::SeqCst);
         }
     } else if shared.paused.load(Ordering::SeqCst) {
-        if !shared.hooked.load(Ordering::SeqCst) {
-            request_hook(shared);
-        }
+        request_hook(shared);
         shared.paused.store(false, Ordering::SeqCst);
     }
     shared.broadcast(&protocol::focus_changed(&path));
@@ -243,6 +245,91 @@ mod tests {
             shared.paused.store(false, Ordering::SeqCst);
             assert!(!adopt_foreground_path(&shared, path), "{path:?} paused");
             assert!(!shared.paused.load(Ordering::SeqCst));
+        }
+    }
+
+    const GAME: &str = r"C:\Riot Games\League of Legends\Game\League of Legends.exe";
+    const DESKTOP: &str = r"C:\Windows\explorer.exe";
+
+    /// An engine up and running, with games excluded. No pump runs in a test, so
+    /// `hooked` only moves when [`settle`] says the requests have landed.
+    fn running_engine() -> Shared {
+        let shared = shared_excluding(&[r"\Riot Games\"]);
+        shared.want_hook.store(true, Ordering::SeqCst);
+        settle(&shared);
+        shared
+    }
+
+    /// What the hook loop does once it gets to a request.
+    fn settle(shared: &Shared) {
+        let want = shared.want_hook.load(Ordering::SeqCst);
+        shared.hooked.store(want, Ordering::SeqCst);
+    }
+
+    fn wanted_and_paused(shared: &Shared) -> (bool, bool) {
+        (
+            shared.want_hook.load(Ordering::SeqCst),
+            shared.paused.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn a_game_pauses_the_engine_and_leaving_it_resumes() {
+        let shared = running_engine();
+
+        on_focus_changed(&shared, GAME.to_string());
+        settle(&shared);
+        assert_eq!(wanted_and_paused(&shared), (false, true));
+
+        on_focus_changed(&shared, DESKTOP.to_string());
+        settle(&shared);
+        assert_eq!(wanted_and_paused(&shared), (true, false));
+    }
+
+    /// The unhook is asynchronous: focus can leave the game while `hooked` is still
+    /// true. The resume was skipped then, the pause cleared, and the unhook landed
+    /// with nothing left to undo it.
+    #[test]
+    fn leaving_a_game_before_the_unhook_lands_still_resumes() {
+        let shared = running_engine();
+
+        on_focus_changed(&shared, GAME.to_string());
+        on_focus_changed(&shared, DESKTOP.to_string());
+        settle(&shared);
+
+        assert_eq!(wanted_and_paused(&shared), (true, false));
+    }
+
+    /// The mirror image: back into the game while the rehook is still pending.
+    #[test]
+    fn entering_a_game_before_the_rehook_lands_still_pauses() {
+        let shared = running_engine();
+        on_focus_changed(&shared, GAME.to_string());
+        settle(&shared);
+
+        on_focus_changed(&shared, DESKTOP.to_string());
+        on_focus_changed(&shared, GAME.to_string());
+        settle(&shared);
+
+        assert_eq!(wanted_and_paused(&shared), (false, true));
+    }
+
+    /// Only a pause is resumed: an engine asked to stop stays stopped, even when
+    /// the focus moves before the stop has landed.
+    #[test]
+    fn focus_changes_never_restart_a_stopped_engine() {
+        for landed in [true, false] {
+            let shared = running_engine();
+            request_unhook(&shared);
+            if landed {
+                settle(&shared);
+            }
+
+            on_focus_changed(&shared, GAME.to_string());
+            on_focus_changed(&shared, DESKTOP.to_string());
+            settle(&shared);
+
+            assert_eq!(wanted_and_paused(&shared), (false, false), "{landed}");
         }
     }
 }

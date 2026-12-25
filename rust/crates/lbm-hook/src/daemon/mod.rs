@@ -74,7 +74,7 @@ pub fn receive_message(line: &str, client_id: ClientId, server: &ServerHandle, s
             Command::Stop => {
                 // C++ Stop: unhook and clear the pause flag. `Stopped` is
                 // broadcast from the unhook path.
-                hook::request_unhook(shared);
+                hook::stand_down(shared);
                 shared.paused.store(false, Ordering::SeqCst);
             }
             Command::State => {
@@ -162,7 +162,7 @@ pub fn rescue_fired(shared: &'static Shared) {
     eprintln!("[LittleBigMouse.Hook] rescue: freeing the cursor and stopping");
     crate::platform::cursor::force_release_clip();
     shared.broadcast(&Event::Rescued);
-    hook::request_unhook(shared);
+    hook::stand_down(shared);
     shared.paused.store(false, Ordering::SeqCst);
 }
 
@@ -256,12 +256,11 @@ fn frame_rehooks(commands: &[Command]) -> bool {
         .any(|command| matches!(command, Command::Run))
 }
 
-/// Ask for the hook to come down on account of a `Load`. Whatever `hooked` says: an
-/// earlier `Run` may still be waiting for the hook loop, and would put the hook up over
-/// the layout just swapped.
+/// Take the hook down on account of a `Load`: it would route by a layout that no `Run`
+/// asked for.
 fn take_down(shared: &Shared) {
     shared.unhook_requests.fetch_add(1, Ordering::SeqCst);
-    hook::request_unhook(shared);
+    hook::stand_down(shared);
 }
 
 /// C++ `LittleBigMouseDaemon::ReceiveLoadMessage`: stop hooking, parse the
@@ -359,9 +358,18 @@ fn load_layout(shared: &Shared, xml: &str, keep_hooked: bool) -> Option<LoadInfo
 /// "an excluded application has the foreground" means, and the frontends already know
 /// how to show it. (A dedicated `RunRefused` is #609's, for the geometric refusal;
 /// two spellings of the same idea would be worse than one.)
+///
+/// It also takes the hook down, up or still to come: a `Load`+`Run` frame swaps the
+/// layout in place and keeps the hook for the Run.
 fn refuse(shared: &Shared, why: &str) {
     eprintln!("[LittleBigMouse.Hook] Run refused: {why}");
-    shared.broadcast(state(shared));
+    let hooked = shared.hooked.load(Ordering::SeqCst);
+    hook::stand_down(shared);
+    // A hook that was up announces its unhook once the pump has done it. Saying
+    // anything here would say `Running` — which is precisely what is being undone.
+    if !hooked {
+        shared.broadcast(state(shared));
+    }
 }
 
 fn run(shared: &Shared) {
@@ -418,16 +426,9 @@ fn hook_unless(shared: &Shared, excluded: bool) {
         hook::request_hook(shared);
         return;
     }
-    eprintln!("[LittleBigMouse.Hook] Run refused: an excluded application has the foreground");
-    // Do not hook over it, and let go if an earlier Run already did — or is about to,
-    // its request still waiting for the hook loop.
-    let hooked = shared.hooked.load(Ordering::SeqCst);
-    hook::request_unhook(shared);
-    // A hook that was up announces its unhook once the pump has done it. Saying
-    // anything here would say `Running` — which is precisely what is being undone.
-    if !hooked {
-        shared.broadcast(&Event::Paused);
-    }
+    refuse(shared, "an excluded application has the foreground");
+    // This Run is honoured once the application is left.
+    shared.resume.store(true, Ordering::SeqCst);
 }
 
 /// What this daemon is doing, as one event: `Running` when hooked, else `Paused`
@@ -628,6 +629,8 @@ mod tests {
         assert!(!shared.want_hook.load(Ordering::SeqCst));
     }
 
+    const DESKTOP: &str = r"C:\Windows\explorer.exe";
+
     /// A Load alone behind a Run the hook loop has not honoured yet: nothing is putting
     /// the hook back for this layout, so the one about to come up is taken back.
     #[test]
@@ -650,10 +653,94 @@ mod tests {
         hook_unless(&shared, true);
 
         assert!(!shared.want_hook.load(Ordering::SeqCst));
+
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
         assert!(
-            shared.paused.load(Ordering::SeqCst),
-            "paused, so that leaving the application resumes"
+            shared.want_hook.load(Ordering::SeqCst),
+            "leaving the application honours the Run"
         );
+    }
+
+    /// An engine paused over an excluded application, as `on_focus_changed` leaves it.
+    fn paused_engine() -> Shared {
+        let shared = Shared::new();
+        shared.paused.store(true, Ordering::SeqCst);
+        shared.resume.store(true, Ordering::SeqCst);
+        shared
+    }
+
+    /// A layout loaded for inspection while the engine is paused: leaving the
+    /// application must not hook it. The Run that comes later is still honoured.
+    #[test]
+    fn a_load_on_its_own_withdraws_the_resume_of_a_paused_engine() {
+        let shared = paused_engine();
+        assert!(load_layout(&shared, ZONES_XML, false).is_some());
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
+        assert!(!shared.want_hook.load(Ordering::SeqCst));
+
+        let shared = paused_engine();
+        assert!(load_layout(&shared, ZONES_XML, false).is_some());
+        hook_unless(&shared, true);
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
+        assert!(shared.want_hook.load(Ordering::SeqCst));
+    }
+
+    /// A layout that is never hooked, in one frame with its Run: the Load kept the hook
+    /// for a Run that is refused, so the refusal takes it down.
+    #[test]
+    fn a_run_refused_for_its_layout_leaves_no_hook() {
+        let empty = r#"<ZonesLayout Algorithm="Strait"><MainZones></MainZones></ZonesLayout>"#;
+        let virtual_layout = ZONES_XML.replace("<ZonesLayout ", r#"<ZonesLayout Virtual="True" "#);
+        for xml in [empty, virtual_layout.as_str()] {
+            for hooked in [true, false] {
+                let shared = Shared::new();
+                hook::request_hook(&shared);
+                shared.hooked.store(hooked, Ordering::SeqCst);
+
+                assert!(load_layout(&shared, xml, true).is_some());
+                run(&shared);
+
+                assert!(!shared.want_hook.load(Ordering::SeqCst), "{hooked} {xml}");
+            }
+        }
+    }
+
+    /// A game that changes the displays, start to finish: paused, the hook taken back, the
+    /// new layout handed over by the agent while the game is still in front, the game left.
+    /// The engine runs, on the new layout. The same through a screen gone off and back.
+    #[test]
+    fn a_game_that_changes_the_displays_gives_the_engine_back_when_it_is_left() {
+        const GAME: &str = r"C:\Games\game.exe";
+        let wider = ZONES_XML.replace("1920", "2560");
+        assert_ne!(wider, ZONES_XML);
+        for screen_off in [false, true] {
+            let shared = Shared::new();
+            *shared.excluded.lock().unwrap() = vec![r"\Games\".to_string()];
+            assert!(load_layout(&shared, ZONES_XML, true).is_some());
+            hook::request_hook(&shared);
+            shared.hooked.store(true, Ordering::SeqCst);
+
+            hook::on_focus_changed(&shared, GAME.to_string());
+            shared.hooked.store(false, Ordering::SeqCst);
+            if screen_off {
+                hook::on_suspend(&shared);
+                hook::on_resume(&shared);
+            } else {
+                hook::on_display_changed(&shared);
+            }
+
+            // The agent's Load+Run; what `run` asks the desktop is answered here.
+            assert!(load_layout(&shared, &wider, true).is_some());
+            let excluded = hook::adopt_foreground_path(&shared, Some(GAME));
+            hook_unless(&shared, excluded);
+            assert!(!shared.want_hook.load(Ordering::SeqCst), "over the game");
+
+            hook::on_focus_changed(&shared, DESKTOP.to_string());
+            assert!(shared.want_hook.load(Ordering::SeqCst), "{screen_off}");
+            let engine = shared.engine.lock().unwrap();
+            let zone = &engine.layout.arena[engine.layout.main_zones[0]];
+            assert_eq!(zone.pixels_bounds().width(), 2560, "the new layout");
+        }
     }
 
     /// Stopped by the user after such a Run: leaving the application, or loading a
@@ -664,10 +751,10 @@ mod tests {
         shared.paused.store(true, Ordering::SeqCst);
         hook_unless(&shared, true);
         // `Command::Stop`
-        hook::request_unhook(&shared);
+        hook::stand_down(&shared);
         shared.paused.store(false, Ordering::SeqCst);
 
-        hook::on_focus_changed(&shared, r"C:\Windows\explorer.exe".to_string());
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
         assert!(load_layout(&shared, ZONES_XML, false).is_some());
 
         assert!(!shared.want_hook.load(Ordering::SeqCst));

@@ -22,6 +22,11 @@ pub struct Shared {
     /// Paused by an excluded foreground window
     /// (C++ `LittleBigMouseDaemon::_paused`).
     pub paused: AtomicBool,
+    /// Leaving the excluded application that pauses the engine puts the hook back.
+    /// Apart from `paused`, which says that such an application is in front and stays
+    /// true while it is: what takes the hook down for good (a Stop, a display change, a
+    /// refused layout) also withdraws the resume.
+    pub resume: AtomicBool,
     /// The desktop is not being displayed (screen off: sleep / session standby / lock-idle).
     /// Set from the display-state power notification; deduplicates its repeated current-state
     /// pushes (the listener window — and its registration — is recreated every hook/unhook cycle).
@@ -141,6 +146,7 @@ impl Shared {
             hooked: AtomicBool::new(false),
             want_hook: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            resume: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             want_quit: AtomicBool::new(false),
             #[cfg(target_os = "linux")]

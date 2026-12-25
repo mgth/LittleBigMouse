@@ -168,11 +168,13 @@ async fn run_async(shared: &'static Shared) -> bool {
                             shared.broadcast(&Event::Stopped);
                         }
                     }
-                } else if !want && enabled {
+                } else if takes_down(want, enabled, shared.hooked.load(Ordering::SeqCst)) {
                     if let Some(c) = capture.take() {
                         release(&input_capture, &session, c.activation_id, None).await;
                     }
-                    let _ = input_capture.disable(&session, Default::default()).await;
+                    if enabled {
+                        let _ = input_capture.disable(&session, Default::default()).await;
+                    }
                     enabled = false;
                     // Final running=false event so the engine drops its state/clip.
                     let mut e = MouseEventArg::new(Point::default());
@@ -628,5 +630,25 @@ impl CursorEnv for PortalCursor {
 
     fn tick_count(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
+    }
+}
+
+/// Whether the reconcile tick has a hook to take down. `hooked` counts on its own: the
+/// compositor may have turned the session off (`enabled` false) in the same tick as the
+/// display change that took the hook back, and nothing else would ever say `Stopped`.
+fn takes_down(want: bool, enabled: bool, hooked: bool) -> bool {
+    !want && (enabled || hooked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes_down;
+
+    #[test]
+    fn a_hook_the_compositor_disabled_is_still_taken_down() {
+        assert!(takes_down(false, false, true), "disabled, then unhooked");
+        assert!(takes_down(false, true, true));
+        assert!(!takes_down(false, false, false), "already down");
+        assert!(!takes_down(true, false, true), "still wanted: re-armed");
     }
 }

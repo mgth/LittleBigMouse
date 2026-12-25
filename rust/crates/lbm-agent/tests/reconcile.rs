@@ -931,6 +931,35 @@ fn a_resume_gives_up_on_an_engine_that_is_legitimately_paused() {
     assert!(!h.reconciler.watchdog_active());
 }
 
+/// A display change that lands on the watchdog's last step gets no Start of its own: the
+/// hook, paused by a game, is down with nothing to put it back. It says the displays
+/// changed again once the game is left, and that brings it back.
+#[test]
+fn a_change_the_watchdog_swallowed_is_made_up_for_when_the_game_is_left() {
+    let mut timings = fast();
+    timings.watchdog_step = Duration::from_millis(500);
+    let mut h = Harness::new(timings, Some(layout(true)));
+    h.send(Input::DisplayChanged);
+    h.settle();
+    h.send(Input::Hook(HookEvent::Stopped));
+    h.starts_before_it_sticks = u32::MAX;
+    resume(&mut h);
+    // To the last Start the watchdog sends, and a change right behind it.
+    h.commands.clear();
+    let last = 1 + fast().watchdog_max_restarts as usize;
+    while h.starts() < last {
+        h.advance(Duration::from_millis(1));
+    }
+    h.send(Input::Hook(HookEvent::DisplayChanged));
+    h.settle();
+    assert_eq!(h.starts(), last, "swallowed");
+    assert!(!h.reconciler.watchdog_active());
+
+    h.send(Input::Hook(HookEvent::DisplayChanged));
+    h.settle();
+    assert_eq!(h.starts(), last + 1);
+}
+
 /// C#: `AResumeStopsTheMomentTheDisplayGoesBackToSleep`.
 #[test]
 fn a_resume_stops_the_moment_the_display_goes_back_to_sleep() {

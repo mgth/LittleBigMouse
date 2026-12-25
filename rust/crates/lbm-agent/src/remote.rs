@@ -6,6 +6,7 @@ mod samsung;
 mod store;
 use lbm_ipc::remote::{Action, Brand, Command, Macro, State};
 use std::{collections::HashMap, path::PathBuf, time::Duration};
+pub use store::Pairings;
 use store::{Saved, Store};
 
 pub struct Service {
@@ -295,11 +296,15 @@ impl Service {
         }
         Ok(())
     }
+    /// The monitors with a remote, as known while this service is held.
+    pub fn pairings(&self) -> Pairings {
+        self.store.pairings.clone()
+    }
     /// Whether a remote of `brand` is paired with `monitor`.
     pub fn paired(&mut self, monitor: &str, brand: Brand) -> bool {
         self.store
             .get(monitor, brand)
-            .is_ok_and(|c| c.public(brand).paired)
+            .is_ok_and(|c| c.paired(brand))
     }
     /// The macro that makes `monitor` show `source`, and the remote it is played on:
     /// Samsung's first, when both are paired and have one.
@@ -308,7 +313,7 @@ impl Service {
             .into_iter()
             .find_map(|brand| {
                 let c = self.store.get(monitor, brand).ok()?;
-                if !c.public(brand).paired {
+                if !c.paired(brand) {
                     return None;
                 }
                 let macro_id = c.source_macros.get(source)?;

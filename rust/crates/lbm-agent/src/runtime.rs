@@ -183,6 +183,8 @@ pub struct Agent<W> {
     /// The network TV remotes, when this agent has a configuration to read them from
     /// (`with_remote_config`): none by default, so a test never loads the user's pairings.
     remote: Option<std::sync::Arc<tokio::sync::Mutex<crate::remote::Service>>>,
+    /// The monitors those remotes are paired with, read while a command holds them.
+    remote_pairings: crate::remote::Pairings,
     /// The multi-PC mode, when this agent offers it.
     peers: Option<crate::peers::Service>,
     /// Where the Windows service's offer is said to have changed, and the watch saying it
@@ -345,6 +347,7 @@ impl<W: AgentWorld> Agent<W> {
             commits_rx: Some(commits_rx),
             vcp: Default::default(),
             remote: None,
+            remote_pairings: Default::default(),
             peers: None,
             service_offers: None,
             #[cfg(windows)]
@@ -474,9 +477,9 @@ impl<W: AgentWorld> Agent<W> {
 
     /// Drives the network TV remotes paired in `path` (`samsung-tizen.json`, …).
     pub fn with_remote_config(mut self, path: std::path::PathBuf) -> Self {
-        self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::remote::Service::new(path),
-        )));
+        let service = crate::remote::Service::new(path);
+        self.remote_pairings = service.pairings();
+        self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(service)));
         self
     }
 
@@ -1250,11 +1253,13 @@ impl<W: AgentWorld> Agent<W> {
                     .map(|remote| remote.try_lock_owned());
                 let suspended = self.reconciler.suspended();
                 match remote {
-                    // Busy, the remote cannot say whether this source has a macro: the
-                    // choice is refused rather than taken without it (#870 review).
-                    Some(Err(_)) => Err(
-                        "This screen's network remote is busy. Try again when it finishes.".into(),
-                    ),
+                    // One command holds the remotes of every panel. A panel paired with
+                    // one may have a macro for this source, or one being played: the
+                    // choice is refused rather than taken without it. A panel paired with
+                    // none has no macro, and does not wait (#870 review).
+                    Some(Err(_)) if self.remote_pairings.may_have_remote(&monitor) => {
+                        Err("A network remote is busy. Try again when it finishes.".into())
+                    }
                     Some(Ok(mut remote)) => {
                         match remote.source_macro(&monitor, &source) {
                             // Asleep, the agent plays nothing on a remote (`Remote` is
@@ -1271,7 +1276,7 @@ impl<W: AgentWorld> Agent<W> {
                             None => self.choose_source(layout_id, monitor, source, None),
                         }
                     }
-                    None => self.choose_source(layout_id, monitor, source, None),
+                    Some(Err(_)) | None => self.choose_source(layout_id, monitor, source, None),
                 }
             }
         };

@@ -4364,6 +4364,12 @@ async fn a_macro_switch_holds_the_remote_and_its_failure_says_the_source_given_b
         again["Error"].as_str().unwrap_or_default().contains("busy"),
         "{again}"
     );
+    // A panel without a remote has no macro to wait for: it is switched meanwhile.
+    let panel = lbm_layout::remote::remote_source_id(&laptop_id, "eDP-1");
+    let other = json!({"Method": "SetActiveSource", "LayoutId": layout_id,
+                       "Monitor": panel, "Source": panel});
+    let other = master.frontend.ask(other).await;
+    assert!(other.get("Error").is_none(), "{other}");
     // The screen hangs up: the macro fails, and the Dell shows this machine again.
     hang_up.send(()).unwrap();
     let failed = master

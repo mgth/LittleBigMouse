@@ -1144,8 +1144,9 @@ edge, then the count to the input, then `KEY_ENTER`.
   macro on its paired remote — Samsung's first — after answering. A source not attached
   can then be chosen, as with a known value, and is given up if the macro fails. The
   remote is held from the choice to the end of the macro: a remote command meanwhile is
-  refused, and so is a source chosen meanwhile for any panel of the layout, a DDC/CI one
-  included (busy, the remote cannot say whether that source has a macro). No macro is played while the desktop is
+  refused, and so is a source chosen meanwhile for a panel paired with a remote (busy, it
+  cannot say whether that source has a macro). A panel paired with none, switched by
+  DDC/CI or by routing only, does not wait. No macro is played while the desktop is
   suspended: that choice is refused. A failure is said in `InputSwitchFailures` with
   `Macro` set and `Value` 0, and `Restored` the source the panel was given back when
   the choice was given up (also after a DDC/CI failure), with `Attempt` and the agent's

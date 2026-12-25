@@ -31,6 +31,12 @@ pub struct Timings {
     pub stability_step: Duration,
     /// Cap on the settle loop, so a flapping configuration cannot hang it.
     pub stability_max_steps: u32,
+    /// Spacing between the re-reads of the displays after a layout that came out
+    /// without one of them.
+    pub incomplete_step: Duration,
+    /// Cap on those re-reads, so a display the platform never lists cannot keep them
+    /// going.
+    pub incomplete_max_checks: u32,
     /// Spacing between the watchdog's engine-state checks.
     pub watchdog_step: Duration,
     /// Consecutive Running checks that count as converged.
@@ -47,6 +53,8 @@ impl Default for Timings {
             debounce: Duration::from_millis(300),
             stability_step: Duration::from_millis(100),
             stability_max_steps: 8,
+            incomplete_step: Duration::from_millis(1000),
+            incomplete_max_checks: 5,
             watchdog_step: Duration::from_millis(500),
             watchdog_stable_steps: 3,
             watchdog_max_restarts: 6,
@@ -81,6 +89,16 @@ pub trait World {
     /// know: the signature read before the rebuild stands for it.
     fn built_signature(&mut self) -> Option<String> {
         None
+    }
+
+    /// The desktop's displays the last rebuild has no screen for: Windows lists the
+    /// desktop and the devices apart, and after a wake the devices can lag behind
+    /// (#855). The missing screen is a wall for the cursor. Empty when the layout is
+    /// complete, or when the platform cannot tell. While this is not empty,
+    /// [`Self::display_signature`] has to differ from that of the same desktop with
+    /// nothing missing: that is how the reconciler sees the devices catch up.
+    fn missing_displays(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The current layout; `None` before the first build.
@@ -218,6 +236,8 @@ enum DisplayFlow {
         signature: String,
         steps: u32,
     },
+    /// The layout lacks a display of the desktop: waiting to read them again.
+    Rechecking,
 }
 
 /// The resume watchdog of one generation.
@@ -250,6 +270,12 @@ pub struct Reconciler {
     resume_after: Vec<u64>,
     last_built_signature: String,
     rebuild_count: u64,
+    /// Re-reads made for an incomplete layout since the last display change, Refresh
+    /// or start ([`Timings::incomplete_max_checks`]).
+    rechecks: u32,
+    /// The built signature whose missing displays never came: no other round of
+    /// re-reads for it, whatever the number of display events (#412).
+    gave_up_on: Option<String>,
     /// The user stopped or started before there was a layout to record it in — the
     /// displays not read yet: recorded in the first one made, so that its profile does
     /// not undo what the user asked (#849 review). The last one asked.
@@ -273,6 +299,8 @@ impl Reconciler {
             resume_after: Vec::new(),
             last_built_signature: String::new(),
             rebuild_count: 0,
+            rechecks: 0,
+            gave_up_on: None,
             unrecorded: None,
             watchdog_generation: 0,
             watchdog: Watchdog::default(),
@@ -316,6 +344,7 @@ impl Reconciler {
         match input {
             Input::Boot => {
                 self.rebuild(world, &mut out);
+                self.recheck_if_incomplete(world, &mut out);
             }
             Input::DisplayChanged => {
                 self.display_changed(&mut out);
@@ -451,6 +480,7 @@ impl Reconciler {
         }
         self.display_generation += 1;
         self.display = DisplayFlow::Debouncing;
+        self.rechecks = 0;
         out.push(Effect::WakeAfter {
             wake: Wake::Display(self.display_generation),
             after: self.timings.debounce,
@@ -490,6 +520,20 @@ impl Reconciler {
                     return;
                 }
             }
+            DisplayFlow::Rechecking => {
+                // The display went off: its Resumed starts the flow again.
+                if self.suspended {
+                    return;
+                }
+                let signature = world.display_signature();
+                if signature == self.built(world) {
+                    // Still not there: nothing to rebuild, nothing to hand the hook.
+                    self.recheck_if_incomplete(world, out);
+                } else {
+                    self.settle(signature, 0, out);
+                }
+                return;
+            }
         };
 
         // The display may have gone off meanwhile: the hook unhooked, wait for Resumed.
@@ -507,8 +551,55 @@ impl Reconciler {
                 self.last_built_signature = world.built_signature().unwrap_or(settled);
                 self.reconcile_fresh_layout(world, out);
             }
+            self.recheck_if_incomplete(world, out);
         }
+        // Without waiting for the re-reads: an incomplete layout is hooked meanwhile.
         self.resumed_flow_done(generation, world, out);
+    }
+
+    /// The signature of what the current layout was made of.
+    fn built(&self, world: &mut impl World) -> String {
+        world
+            .built_signature()
+            .unwrap_or_else(|| self.last_built_signature.clone())
+    }
+
+    /// Once a flow is over: if the layout lacks a display of the desktop, read the
+    /// displays again in a moment, for no event may say that the devices caught up
+    /// (#855). The layout is handed over as it is meanwhile, and only rebuilt when a
+    /// re-read finds something else. Capped, and not tried again for a configuration
+    /// it was given up on: some virtual displays are never listed.
+    fn recheck_if_incomplete(&mut self, world: &mut impl World, out: &mut Vec<Effect>) {
+        let missing = world.missing_displays();
+        if missing.is_empty() {
+            self.gave_up_on = None;
+            return;
+        }
+        let built = self.built(world);
+        if self.gave_up_on.as_ref() == Some(&built) {
+            return;
+        }
+        let missing = missing.join(", ");
+        if self.rechecks >= self.timings.incomplete_max_checks {
+            eprintln!(
+                "[lbm-agent] the layout still lacks {missing}, which the desktop has: \
+                 left as it is until the displays change"
+            );
+            self.gave_up_on = Some(built);
+            return;
+        }
+        if self.rechecks == 0 {
+            eprintln!(
+                "[lbm-agent] the layout lacks {missing}, which the desktop has: reading \
+                 the displays again"
+            );
+        }
+        self.rechecks += 1;
+        self.display = DisplayFlow::Rechecking;
+        out.push(Effect::WakeAfter {
+            wake: Wake::Display(self.display_generation),
+            after: self.timings.incomplete_step,
+        });
     }
 
     fn settle(&mut self, signature: String, steps: u32, out: &mut Vec<Effect>) {
@@ -560,6 +651,19 @@ impl Reconciler {
             None => world.display_signature(),
         };
         self.reconcile_fresh_layout(world, out);
+        // Asked for: worth another round, even for displays given up on.
+        self.rechecks = 0;
+        self.gave_up_on = None;
+        match self.display {
+            // A display change in progress ends with its own check.
+            DisplayFlow::Debouncing | DisplayFlow::Settling { .. } => {}
+            DisplayFlow::Idle | DisplayFlow::Rechecking => {
+                // The re-read already waiting stands down.
+                self.display_generation += 1;
+                self.display = DisplayFlow::Idle;
+                self.recheck_if_incomplete(world, out);
+            }
+        }
     }
 
     //==================//

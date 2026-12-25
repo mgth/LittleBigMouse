@@ -7,10 +7,12 @@
 //! "reconcile" of the coordinator is the engine's re-hook), the Rust test checks what
 //! that call does.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use lbm_agent::reconcile::{
-    Effect, HookEvent, Input, LayoutState, Reconciler, Timings, Wake, World,
+    Effect, EngineState, HookEvent, Input, LayoutState, Reconciler, Timings, Wake, World,
 };
 
 /// C#'s `Fast` timings: the debounce and the settle steps of `DisplayChangeCoordinatorTests`
@@ -20,6 +22,8 @@ fn fast() -> Timings {
         debounce: Duration::from_millis(1),
         stability_step: Duration::from_millis(1),
         stability_max_steps: 4,
+        incomplete_step: Duration::from_millis(100),
+        incomplete_max_checks: 3,
         watchdog_step: Duration::from_millis(1),
         watchdog_stable_steps: 3,
         watchdog_max_restarts: 6,
@@ -42,6 +46,9 @@ struct FakeWorld {
     adopted: Option<String>,
 }
 
+/// The display of the desktop a [`Harness::over`] reading with `-short` leaves out.
+const MISSING: &str = r"\\.\DISPLAY1";
+
 impl World for FakeWorld {
     fn display_signature(&mut self) -> String {
         self.signature_reads += 1;
@@ -55,6 +62,13 @@ impl World for FakeWorld {
 
     fn built_signature(&mut self) -> Option<String> {
         self.adopted.clone()
+    }
+
+    fn missing_displays(&self) -> Vec<String> {
+        match &self.adopted {
+            Some(adopted) if adopted.contains("-short") => vec![MISSING.to_owned()],
+            _ => Vec::new(),
+        }
     }
 
     fn layout(&self) -> Option<LayoutState> {
@@ -120,6 +134,25 @@ impl Harness {
 
     fn enabled() -> Self {
         Self::new(fast(), Some(layout(true)))
+    }
+
+    /// Displays read as the cell says, each rebuild adopting what it says then: the
+    /// real world's one read. A reading with `-short` in it lacks [`MISSING`].
+    fn over(first: &'static str) -> (Self, Rc<Cell<&'static str>>) {
+        let mut h = Self::enabled();
+        let now = Rc::new(Cell::new(first));
+        let (read, adopt) = (now.clone(), now.clone());
+        h.world.signature = Box::new(move || read.get().to_owned());
+        h.world.adopts = Some(Box::new(move || adopt.get().to_owned()));
+        (h, now)
+    }
+
+    /// The timers of the display flow still to come, stale ones included.
+    fn display_timers(&self) -> usize {
+        self.timers
+            .iter()
+            .filter(|(_, wake)| matches!(wake, Wake::Display(_)))
+            .count()
     }
 
     fn set_signature(&mut self, signature: &'static str) {
@@ -426,6 +459,216 @@ fn a_flapping_configuration_does_not_hang_the_settle_loop() {
     assert_eq!(h.world.rebuilds, 1);
     // One read after the debounce, then the four capped re-reads.
     assert_eq!(h.reconciler.last_built_signature(), "flap-5");
+}
+
+//======================//
+// Incomplete layouts   //
+//======================//
+//
+// After a wake the desktop can list a display the devices do not have yet (#855, fixed
+// on master by #856): the layout is made without it, and the cursor meets a wall.
+
+/// The devices catch up without a word: no display event follows, the agent looks again
+/// by itself.
+#[test]
+fn a_layout_short_of_a_display_is_rebuilt_once_the_display_is_there() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.advance(Duration::from_millis(50));
+    assert_eq!(h.world.rebuilds, 1);
+    assert_eq!(h.starts(), 1, "hooked meanwhile, short as it is");
+
+    now.set("three");
+    h.settle();
+
+    assert_eq!(h.world.rebuilds, 2);
+    assert_eq!(h.starts(), 2);
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+}
+
+/// A display never listed (some virtual ones): the re-reads end, and cost neither a
+/// rebuild nor a word to the hook. Nor do later events start them again, however many
+/// (an HDR TV's power-save blinks fire hundreds, #412).
+#[test]
+fn a_display_that_never_comes_is_given_up_on() {
+    let (mut h, _) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.settle(); // panics if the timers never run out
+    assert_eq!(
+        h.world.signature_reads,
+        2 + 3,
+        "settled, then three re-reads"
+    );
+
+    for _ in 0..50 {
+        h.send(Input::DisplayChanged);
+        h.settle();
+    }
+
+    assert_eq!(
+        h.world.signature_reads,
+        2 + 3 + 50 * 2,
+        "settled, no re-read"
+    );
+    assert_eq!(h.world.rebuilds, 1);
+    assert_eq!(h.starts(), 1);
+    assert_eq!(h.repaints, 1);
+}
+
+/// Given up on, not forgotten: when it comes at last, with an event, it is built. And
+/// going short again is a new case.
+#[test]
+fn a_display_given_up_on_is_built_when_it_comes() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.settle();
+
+    now.set("three");
+    h.send(Input::DisplayChanged);
+    h.settle();
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+
+    now.set("three-short");
+    h.send(Input::DisplayChanged);
+    h.advance(Duration::from_millis(50));
+    now.set("three");
+    h.settle();
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+    assert_eq!(h.world.rebuilds, 4);
+}
+
+/// Devices that keep changing without ever being complete: the re-reads are counted
+/// over all of them, not per state.
+#[test]
+fn devices_that_flap_while_incomplete_do_not_keep_it_going() {
+    let mut h = Harness::enabled();
+    let turn = Rc::new(Cell::new(0));
+    let (read, adopt) = (turn.clone(), turn.clone());
+    // Two reads agree, then the next two are another state: each re-read rebuilds.
+    h.world.signature = Box::new(move || {
+        turn.set(turn.get() + 1);
+        format!("{}-short", (read.get() + 1) / 2)
+    });
+    h.world.adopts = Some(Box::new(move || format!("{}-short", (adopt.get() + 1) / 2)));
+
+    h.send(Input::DisplayChanged);
+    h.settle();
+
+    assert_eq!(h.world.rebuilds, 1 + 3);
+}
+
+/// A display change while a re-read is waiting takes over: one chain of re-reads, with
+/// all its checks.
+#[test]
+fn a_newer_change_takes_over_a_waiting_re_read() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.advance(Duration::from_millis(50));
+
+    h.send(Input::DisplayChanged);
+    h.settle();
+    assert_eq!(h.world.signature_reads, 2 + 2 + 3);
+    assert_eq!(h.world.rebuilds, 1);
+
+    now.set("two");
+    h.send(Input::DisplayChanged);
+    h.settle();
+    assert_eq!(h.reconciler.last_built_signature(), "two");
+}
+
+/// The display goes off: nothing is read any more. Its Resumed takes up where it was.
+#[test]
+fn the_display_going_off_drops_the_re_read_and_its_return_takes_it_up() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.advance(Duration::from_millis(50));
+    let reads = h.world.signature_reads;
+
+    h.send(Input::Hook(HookEvent::Suspended));
+    h.settle();
+    assert_eq!(h.world.signature_reads, reads);
+
+    h.send(Input::Hook(HookEvent::Resumed));
+    h.advance(Duration::from_millis(50));
+    now.set("three");
+    h.settle();
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+    assert_eq!(h.world.rebuilds, 2);
+}
+
+/// After a wake the engine is watched over at once, not once the re-reads are done:
+/// the layout is short, the mice still have to be hooked.
+#[test]
+fn the_resume_watchdog_does_not_wait_for_the_re_reads() {
+    let (mut h, _) = Harness::over("three-short");
+    h.send(Input::Hook(HookEvent::Suspended));
+    h.send(Input::Hook(HookEvent::Resumed));
+    h.starts_before_it_sticks = 3;
+
+    h.advance(Duration::from_millis(50));
+
+    assert_eq!(h.world.signature_reads, 2, "no re-read yet");
+    assert_eq!(h.starts(), 3);
+    assert_eq!(h.reconciler.engine(), EngineState::Running);
+}
+
+/// Refresh checks its layout too, in place of the re-read already waiting, and gives a
+/// display given up on another chance.
+#[test]
+fn a_refresh_starts_the_re_reads_over() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.advance(Duration::from_millis(50));
+    let reads = h.world.signature_reads;
+
+    h.send(Input::Refresh);
+    h.settle();
+    assert_eq!(h.world.signature_reads, reads + 3, "one chain, not two");
+    assert_eq!(h.world.rebuilds, 2);
+
+    h.send(Input::Refresh);
+    now.set("three");
+    h.settle();
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+    assert_eq!(h.world.rebuilds, 4);
+}
+
+/// A Refresh in the middle of a display change leaves it its own timer: the change ends
+/// with its check.
+#[test]
+fn a_refresh_during_a_display_change_adds_no_second_flow() {
+    let (mut h, _) = Harness::over("three-short");
+    h.send(Input::DisplayChanged);
+    h.send(Input::Refresh);
+    assert_eq!(h.display_timers(), 1);
+
+    h.settle();
+    assert_eq!(h.world.signature_reads, 2 + 3);
+    assert_eq!(h.world.rebuilds, 1);
+}
+
+/// The first layout, at logon, can be short too.
+#[test]
+fn the_first_layout_is_checked_as_well() {
+    let (mut h, now) = Harness::over("three-short");
+    h.send(Input::Boot);
+    now.set("three");
+    h.settle();
+    assert_eq!(h.world.rebuilds, 2);
+    assert_eq!(h.reconciler.last_built_signature(), "three");
+}
+
+/// Nothing missing, nothing waiting: no timer is left behind.
+#[test]
+fn a_complete_layout_is_not_read_again() {
+    let (mut h, _) = Harness::over("three");
+    h.send(Input::Boot);
+    assert_eq!(h.display_timers(), 0);
+    h.send(Input::DisplayChanged);
+    h.settle();
+    h.send(Input::Refresh);
+    assert_eq!(h.display_timers(), 0);
+    assert_eq!(h.world.signature_reads, 2);
 }
 
 //==================//

@@ -33,11 +33,13 @@ pub struct Reading {
     pub tree: Option<lbm_display::windows::tree::DisplayTree>,
     #[cfg(windows)]
     pub signature: String,
+    /// The desktop's displays the layout made of this read has no screen for
+    /// (`lbm_display::windows::Discovered::missing`). None on Linux, where the layout
+    /// is made of the report itself, with nothing to check it against.
+    pub missing: Vec<String>,
 }
 
 impl From<Report> for Reading {
-    // The Windows fields are there only on Windows.
-    #[allow(clippy::needless_update)]
     fn from(report: Report) -> Self {
         Reading {
             report,
@@ -111,21 +113,18 @@ impl Discovery {
             #[cfg(windows)]
             // The tree and its signature from one read (#849 review: a second
             // enumeration could see a dock changed meanwhile).
-            Discovery::Windows => match lbm_display::windows::discover_with_signature() {
-                Ok((tree, signature)) => Reading {
+            Discovery::Windows => {
+                let read = lbm_display::windows::discover_with_signature();
+                Reading {
                     report: (None, None),
-                    signature,
-                    tree: Some(tree),
-                },
-                Err(error) => {
-                    eprintln!("[lbm-agent] display discovery failed: {error}");
-                    Reading {
-                        report: (None, None),
-                        signature: lbm_display::windows::current_display_signature(),
-                        tree: None,
-                    }
+                    signature: read.signature,
+                    tree: read
+                        .tree
+                        .map_err(|error| eprintln!("[lbm-agent] display discovery failed: {error}"))
+                        .ok(),
+                    missing: read.missing,
                 }
-            },
+            }
             _ => self.report().into(),
         }
     }

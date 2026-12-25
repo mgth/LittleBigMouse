@@ -18,7 +18,9 @@ use lbm_display::windows::tree::{
     RawMonitor, RawMonitorInfo, RawRect, Target, ATTACHED_TO_DESKTOP, DM_DISPLAYFREQUENCY,
     DM_DISPLAYORIENTATION, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
 };
-use lbm_display::windows::{display_json, display_signature, dpi_awareness, DisplayTree};
+use lbm_display::windows::{
+    display_json, display_signature, dpi_awareness, Discovered, DisplayTree,
+};
 use lbm_layout::model::{DpiAwareness, Layout, LayoutOptions};
 use lbm_layout::windows::populate;
 
@@ -736,6 +738,129 @@ fn no_display_at_all() {
     let tree = DisplayTree::assemble(RawDisplays::default()).unwrap();
     assert_eq!(tree.monitors().count(), 0);
     assert!(tree.layout_input().is_empty());
+}
+
+// ---- The desktop against the tree --------------------------------------------------
+
+/// A desktop of three displays, the devices as given.
+fn desktop_of_three(adapters: Vec<RawAdapter>) -> Discovered {
+    Discovered::from_raw(RawDisplays {
+        adapters,
+        monitor_infos: vec![
+            info(1, 0, true, 96),
+            info(2, 2560, false, 96),
+            info(3, 5120, false, 96),
+        ],
+        ..Default::default()
+    })
+}
+
+/// The desktop's displays with no screen in the layout made of `tree`: what
+/// [`Discovered::missing`] has to say, asked of the layout itself.
+fn without_a_screen(tree: &DisplayTree) -> Vec<String> {
+    let mut layout = Layout::new(LayoutOptions::default());
+    populate(
+        &mut layout,
+        DpiAwareness::PerMonitorAware,
+        &tree.layout_input(),
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    let shown: Vec<String> = layout
+        .monitors()
+        .iter()
+        .filter_map(|m| layout.active_source_of(m))
+        .filter(|s| s.source.attached_to_desktop)
+        .filter_map(|s| s.source.display_name.clone())
+        .collect();
+    (1..=3)
+        .map(|n| format!(r"\\.\DISPLAY{n}"))
+        .filter(|name| !shown.contains(name))
+        .collect()
+}
+
+/// After a wake (#855): the desktop has its three displays, the devices only two, in
+/// each of the ways the third can be short. Said, and in the signature, so that the
+/// devices catching up is a change though the desktop did not move.
+#[test]
+fn a_display_of_the_desktop_the_devices_lack_is_missing() {
+    let ids: Vec<String> = (1..=3)
+        .map(|n| device_id("DEL4065", &format!("000{n}")))
+        .collect();
+    let on = |n: u32| {
+        adapter(
+            n,
+            Some(mode(2560 * (n as i32 - 1), 2560, 1440)),
+            &[(ids[n as usize - 1].as_str(), true)],
+        )
+    };
+    let complete = desktop_of_three(vec![on(1), on(2), on(3)]);
+    assert!(complete.missing.is_empty());
+    assert!(without_a_screen(complete.tree.as_ref().unwrap()).is_empty());
+    assert_eq!(
+        complete.signature,
+        display_signature(&[
+            info(1, 0, true, 96),
+            info(2, 2560, false, 96),
+            info(3, 5120, false, 96)
+        ]),
+        "nothing missing, nothing added"
+    );
+
+    let no_source = vec![on(2), on(3)];
+    let no_monitor = vec![adapter(1, Some(mode(0, 2560, 1440)), &[]), on(2), on(3)];
+    let detached = vec![
+        adapter(1, Some(mode(0, 2560, 1440)), &[(ids[0].as_str(), false)]),
+        on(2),
+        on(3),
+    ];
+    for devices in [no_source, no_monitor, detached] {
+        let short = desktop_of_three(devices);
+        assert_eq!(short.missing, [r"\\.\DISPLAY1"]);
+        assert_eq!(
+            without_a_screen(short.tree.as_ref().unwrap()),
+            short.missing
+        );
+        assert_eq!(
+            short.signature,
+            format!(r"{}|missing:\\.\DISPLAY1", complete.signature)
+        );
+    }
+}
+
+/// Two monitors on one source (duplicated displays) are one display of the desktop, and
+/// a monitor off the desktop is none.
+#[test]
+fn duplicated_and_detached_monitors_are_not_missing() {
+    let ids = ["0001", "0002", "0003"].map(|i| device_id("DEL4065", i));
+    let read = Discovered::from_raw(RawDisplays {
+        adapters: vec![
+            adapter(
+                1,
+                Some(mode(0, 2560, 1440)),
+                &[(ids[0].as_str(), true), (ids[1].as_str(), true)],
+            ),
+            adapter(2, None, &[(ids[2].as_str(), false)]),
+        ],
+        monitor_infos: vec![info(1, 0, true, 96)],
+        ..Default::default()
+    });
+    assert_eq!(read.missing, Vec::<String>::new());
+}
+
+/// Without a tree there is no layout to make: every display is missing, and the
+/// signature is still that of this read.
+#[test]
+fn without_a_tree_every_display_is_missing() {
+    let mut broken = adapter(1, Some(mode(0, 2560, 1440)), &[]);
+    broken.capabilities.horz_size = -1;
+    let read = desktop_of_three(vec![broken]);
+    assert!(read.tree.is_err());
+    assert_eq!(
+        read.missing,
+        [r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY3"]
+    );
+    assert!(read.signature.starts_with(r"\\.\DISPLAY1[0,0"));
 }
 
 // ---- Signature, awareness -----------------------------------------------------------------

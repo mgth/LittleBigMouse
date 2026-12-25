@@ -109,6 +109,9 @@ Sur une machine qui a servi avec la 5.x :
    après le réveil sans intervention (stabilisation puis chien de garde), l'icône repasse au
    vert.
 3. Même essai avec la seule extinction de l'écran (veille de l'écran, pas de la machine).
+4. Avec plusieurs écrans, au réveil : le curseur atteint chacun d'eux sans Refresh (#855). Si
+   le journal de l'agent dit `the layout lacks \\.\DISPLAYn`, la mise en page est refaite dans
+   les secondes qui suivent.
 
 ## 7. Dock, undock, et le scénario #607
 

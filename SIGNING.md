@@ -90,7 +90,7 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
 
 ## What the tag build does
 
-Signing the setup `.exe` alone would leave the binaries inside it unsigned, and those are the ones Windows judges once they are installed on disk. So the binaries are signed first, then the installer is **recompiled** from the signed files (`ISCC /DSourceDir=...`) and signed in turn.
+Signing the setup `.exe` alone would leave the binaries inside it unsigned, and those are the ones Windows judges once they are installed on disk. So the binaries are signed first, then the installer is **recompiled** from the signed files (`ISCC /DSourceDir=...`) and signed in turn. Inno Setup pads the setup program's product name and version with spaces, so `Trim-InstallerVersion.ps1` removes them after each compile, before the signing request.
 
 Both stages fail closed: the workflow asserts that `lbm-app.exe`, `lbm-agent.exe`, `LittleBigMouse.Hook.exe`, `lbm-service.exe`, `lbm-inject.exe` and the installer each carry a `Valid` signature whose simple publisher name is exactly `SignPath Foundation`. A signing request that comes back successful without having signed those files stops the release.
 

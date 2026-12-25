@@ -249,9 +249,13 @@ jobs:
         Get-ChildItem LittleBigMouse.Setup\LittleBigMouse_*.exe | Select-Object Name, Length
 
     # The setup program is signed under the same two constraints as the programs it
-    # carries (SIGNING.md), and Inno Setup writes its version resource, not Cargo.
+    # carries (SIGNING.md), and Inno Setup writes its version resource, not Cargo: it
+    # pads the two strings with spaces, removed here so that the installer tested,
+    # uploaded and signed is the one that was checked.
     - name: Verify installer version resource
-      run: ./LittleBigMouse.Setup/Test-InstallerVersion.ps1 -Version "${{ steps.ver.outputs.version }}"
+      run: |
+        ./LittleBigMouse.Setup/Trim-InstallerVersion.ps1
+        ./LittleBigMouse.Setup/Test-InstallerVersion.ps1 -Version "${{ steps.ver.outputs.version }}"
 
     # Compiling proves little about the [Code] section: install over what a 5.x
     # installation leaves, its logon task included, and uninstall. The runner is
@@ -394,6 +398,7 @@ jobs:
           "/DSourceDir=${{ steps.signed.outputs.dir }}" `
           LittleBigMouse.Setup\LittleBigMouse.iss
         Get-ChildItem LittleBigMouse.Setup\LittleBigMouse_*.exe | Select-Object Name, Length
+        ./LittleBigMouse.Setup/Trim-InstallerVersion.ps1
         ./LittleBigMouse.Setup/Test-InstallerVersion.ps1 -Version "${{ steps.ver.outputs.version }}"
 
     - name: Upload installer signing input

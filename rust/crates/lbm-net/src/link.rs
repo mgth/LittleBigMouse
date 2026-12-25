@@ -636,7 +636,12 @@ async fn run(
     // intervals, well inside the three it allows.
     let mut tick = tokio::time::interval(options.keepalive / 2);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_received = Instant::now();
+    // The peer's silence, in ticks this side was awake for. Not a time since the last
+    // frame: this task may have been held up for that long itself, by a caller slow to
+    // take its events or by a stalled machine, and would then find the peer dead at the
+    // very moment its frames are waiting to be read.
+    let mut silent_ticks: u32 = 0;
+    let dead_ticks = options.missed.max(1).saturating_mul(2);
     let mut last_sent = Instant::now();
     loop {
         // In this order, first ready first served. The keepalive is ready twice a second
@@ -648,8 +653,12 @@ async fn run(
         tokio::select! {
             biased;
             _ = tick.tick() => {
-                if last_received.elapsed() >= dead_after {
+                if !incoming.is_empty() {
+                    silent_ticks = 0;
+                } else if silent_ticks >= dead_ticks {
                     return CloseReason::Lost;
+                } else {
+                    silent_ticks += 1;
                 }
                 if last_sent.elapsed() >= options.keepalive {
                     if let Err(reason) = write(writer, control(Control::Ping), dead_after).await {
@@ -687,7 +696,7 @@ async fn run(
                     Some(Err(error)) => return CloseReason::Failed(error.to_string()),
                     None => return CloseReason::Failed("the reader stopped".into()),
                 };
-                last_received = Instant::now();
+                silent_ticks = 0;
                 let event = match frame {
                     Frame::Input(batch) => Event::Input(batch),
                     Frame::Bulk(piece) => Event::Bulk(piece),

@@ -14,6 +14,15 @@ using Xunit;
 
 namespace LittleBigMouse.Ui.Avalonia.Tests;
 
+/// <summary>
+/// For tests that change the language of <see cref="LbmLocalizer.Current"/>. Every view model
+/// of the process observes it: alongside another class, such a test would rewrite that class's
+/// captions and rebuild its lists under it, from its own thread.
+/// </summary>
+[CollectionDefinition(nameof(SharedLocalizer), DisableParallelization = true)]
+public sealed class SharedLocalizer;
+
+[Collection(nameof(SharedLocalizer))]
 public sealed class LocalizationTests : IDisposable
 {
     readonly string _previousPreference = LbmLocalizer.Current.Preference;

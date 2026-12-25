@@ -27,6 +27,11 @@ pub trait AgentWorld: World {
     fn vcp_target(&self, _monitor: &str) -> Result<crate::vcp::Target, String> {
         Err("VCP controls are not available on this display backend.".into())
     }
+    /// Whether `monitor` may be driven by a network remote, and whether this machine is
+    /// wired to it now ([`crate::vcp::remote_target`]).
+    fn remote_target(&self, _monitor: &str) -> Result<bool, String> {
+        Err("Network remotes are not available on this display backend.".into())
+    }
     /// Windows placements must not run against a live hook or preview.
     fn topology_requires_stopped_engine(&self) -> bool {
         false
@@ -85,11 +90,14 @@ pub trait AgentWorld: World {
     /// Refused as [`edit`](Self::edit) is for another layout than the current one.
     /// What the choice asks of the monitor's input, when the source's input value is
     /// known (`crate::input_switch`): the caller carries it out, away from its loop.
+    /// `by_macro` says a network remote macro makes the monitor show `source` when its
+    /// input value is not known: the caller plays it.
     fn set_active_source(
         &mut self,
         _layout_id: &str,
         _monitor: &str,
         _source: &str,
+        _by_macro: bool,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         Err("this agent shows no other machine's screens".to_owned())
     }
@@ -154,9 +162,9 @@ pub trait AgentWorld: World {
 
     /// Nobody could switch `monitor` to `source`: a source that is not on its machine's
     /// desktop, chosen for the switch to bring it there, is given up for one that is.
-    /// Whether the panel now shows another source.
-    fn switch_failed(&mut self, _monitor: &str, _source: &str) -> bool {
-        false
+    /// When the panel now shows another source, that source (`Some(None)`: none).
+    fn switch_failed(&mut self, _monitor: &str, _source: &str) -> Option<Option<String>> {
+        None
     }
 
     /// Whether the current layout has the monitor `monitor`: what is said of a monitor
@@ -1040,6 +1048,7 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         layout_id: &str,
         monitor: &str,
         source: &str,
+        by_macro: bool,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         self.editable(layout_id)?;
         let layout = self.layout.as_mut().ok_or("no layout yet")?;
@@ -1056,8 +1065,9 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .unwrap_or_default();
         // A source its machine's desktop does not hold has no zone: choosing it takes
         // the panel out of the engine until it is there. Only switching the monitor to
-        // it can bring it there, so it is refused unless its input value is known.
-        if !attached && value.is_none() {
+        // it can bring it there, so it is refused unless its input value is known or a
+        // remote macro shows it.
+        if !attached && value.is_none() && !by_macro {
             return Err(format!(
                 "{source} is not on its machine's desktop, and its input is not known: that machine cannot show {monitor}"
             ));
@@ -1108,34 +1118,35 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .is_some_and(|layout| layout.monitor(monitor).is_some())
     }
 
-    fn switch_failed(&mut self, monitor: &str, source: &str) -> bool {
+    fn switch_failed(&mut self, monitor: &str, source: &str) -> Option<Option<String>> {
         let waiting = self
             .switching
             .iter()
             .any(|(m, s)| m == monitor && s == source);
         if !waiting {
-            return false;
+            return None;
         }
         self.switching.retain(|(m, _)| m != monitor);
-        let Some(layout) = self.layout.as_mut() else {
-            return false;
-        };
+        let layout = self.layout.as_mut()?;
         // The rule picks a source that is on its machine's desktop, as it would have.
         layout.resolve_active_sources();
         let now = layout
             .monitor(monitor)
             .and_then(|m| m.active_source.clone());
         if now.as_deref() == Some(source) {
-            return false;
+            return None;
         }
         if let Some(preview) = self.preview.as_mut() {
-            preview.set_active_source(monitor, now);
+            preview.set_active_source(monitor, now.clone());
         }
         self.save_own_change();
-        true
+        Some(now)
     }
     fn vcp_target(&self, monitor: &str) -> Result<crate::vcp::Target, String> {
         crate::vcp::target(self.layout.as_ref().ok_or("No current layout.")?, monitor)
+    }
+    fn remote_target(&self, monitor: &str) -> Result<bool, String> {
+        crate::vcp::remote_target(self.layout.as_ref().ok_or("No current layout.")?, monitor)
     }
     fn wallpaper(&self) -> Vec<crate::desktop::ScreenWallpaper> {
         let (Some(paths), Some(layout)) = (self.wallpaper.as_ref(), self.layout.as_ref()) else {

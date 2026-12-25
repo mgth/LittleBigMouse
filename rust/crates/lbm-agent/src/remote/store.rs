@@ -3,12 +3,13 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use lbm_ipc::remote::{Brand, Config};
+use lbm_ipc::remote::{Brand, Config, Macro};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 // Compatible with the old encrypted files, but Rust writes its own file so that
@@ -36,8 +37,56 @@ pub struct Saved {
     /// SHA-256 of the device's certificate, remembered so that its secrets only ever go
     /// back to the same device.
     pub certificate_fingerprint: String,
+    /// The named macros. An association older than them has its one sequence in
+    /// `picture_macro` (Samsung) or `key_macro` (VIDAA) instead: see [`Saved::macros`].
+    pub macros: Vec<Macro>,
+    /// Layout source id → id of the macro that shows it.
+    pub source_macros: BTreeMap<String, String>,
+    /// The highest macro id ever given: a deleted macro's id is never given again, so a
+    /// client still holding it cannot edit, play or assign another (#870 review).
+    pub last_macro_id: u32,
 }
 impl Saved {
+    pub fn paired(&self, brand: Brand) -> bool {
+        match brand {
+            Brand::Samsung => !self.token.is_empty(),
+            Brand::Hisense => self.legacy_authorized || !self.access_token.is_empty(),
+        }
+    }
+    fn legacy_macro(&self, brand: Brand) -> &str {
+        match brand {
+            Brand::Samsung => &self.picture_macro,
+            Brand::Hisense => &self.key_macro,
+        }
+    }
+    /// The macros, the one sequence of an older association as `Macro 1`.
+    pub fn macros(&self, brand: Brand) -> Vec<Macro> {
+        let legacy = self.legacy_macro(brand).trim();
+        if self.macros.is_empty() && !legacy.is_empty() {
+            return vec![Macro {
+                id: "1".into(),
+                name: "Macro 1".into(),
+                sequence: legacy.into(),
+            }];
+        }
+        self.macros.clone()
+    }
+    /// Moves an older association's sequence into `macros`, before they are changed, and
+    /// counts the ids they hold as given: a macro deleted next takes no trace of its id
+    /// with it, the adopted `Macro 1` included.
+    pub fn adopt_legacy_macro(&mut self, brand: Brand) {
+        self.macros = self.macros(brand);
+        self.picture_macro.clear();
+        self.key_macro.clear();
+        let highest = self.macros.iter().filter_map(|m| m.id.parse().ok()).max();
+        self.last_macro_id = self.last_macro_id.max(highest.unwrap_or(0));
+    }
+    /// An id no macro has had: one past the highest ever given. The macros must have been
+    /// through [`Saved::adopt_legacy_macro`].
+    pub fn next_macro_id(&mut self) -> String {
+        self.last_macro_id = self.last_macro_id.saturating_add(1);
+        self.last_macro_id.to_string()
+    }
     pub fn public(&self, brand: Brand) -> Config {
         Config {
             ip_address: self.ip_address.clone(),
@@ -47,18 +96,17 @@ impl Saved {
             } else {
                 self.name.clone()
             },
-            paired: match brand {
-                Brand::Samsung => !self.token.is_empty(),
-                Brand::Hisense => self.legacy_authorized || !self.access_token.is_empty(),
-            },
+            paired: self.paired(brand),
             certificate_path: self.client_certificate_path.clone(),
             device_uuid: self.device_uuid.clone(),
             controller_mac: self.controller_mac_address.clone(),
-            r#macro: if brand == Brand::Samsung {
-                self.picture_macro.clone()
-            } else {
-                self.key_macro.clone()
-            },
+            r#macro: self
+                .macros(brand)
+                .first()
+                .map(|m| m.sequence.clone())
+                .unwrap_or_default(),
+            macros: self.macros(brand),
+            source_macros: self.source_macros.clone(),
         }
     }
 }
@@ -68,9 +116,40 @@ struct Data {
     samsung: BTreeMap<String, Saved>,
     hisense: BTreeMap<String, Saved>,
 }
+impl Data {
+    fn paired(&self) -> HashSet<String> {
+        [
+            (Brand::Samsung, &self.samsung),
+            (Brand::Hisense, &self.hisense),
+        ]
+        .into_iter()
+        .flat_map(|(brand, saved)| saved.iter().filter(move |(_, c)| c.paired(brand)))
+        .map(|(monitor, _)| monitor.clone())
+        .collect()
+    }
+}
+/// The monitors a network remote is paired with, kept up to date by the [`Store`] and
+/// read without holding the service: one command on one remote holds it for all of them.
+#[derive(Clone, Default)]
+pub struct Pairings(Arc<Mutex<Option<HashSet<String>>>>);
+impl Pairings {
+    /// Whether `monitor` has a remote, so may have a source macro. Yes as long as the
+    /// associations have not been read: nothing says it has none.
+    pub fn may_have_remote(&self, monitor: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|paired| paired.contains(monitor))
+    }
+    fn set(&self, data: &Data) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(data.paired());
+    }
+}
 pub struct Store {
     dir: PathBuf,
     data: Option<Data>,
+    pub pairings: Pairings,
     pub warning: Option<String>,
 }
 impl Store {
@@ -78,6 +157,7 @@ impl Store {
         Self {
             dir,
             data: None,
+            pairings: Pairings::default(),
             warning: None,
         }
     }
@@ -104,6 +184,7 @@ impl Store {
                     }
                 }
             }
+            self.pairings.set(&data);
             self.data = Some(data);
         }
         Ok(self.data.as_mut().unwrap())
@@ -158,6 +239,7 @@ impl Store {
             let _ = std::fs::remove_file(&temporary);
         }
         result.map_err(|e| e.to_string())?;
+        self.pairings.set(&data);
         self.data = Some(data);
         Ok(())
     }
@@ -263,6 +345,31 @@ fn private_options() -> std::fs::OpenOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_pairings_follow_the_associations_without_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("samsung-tizen.json"),
+            r#"{"OLD":{"Token":"t"},"ADDRESS":{"IpAddress":"192.0.2.1"}}"#,
+        )
+        .unwrap();
+        let mut store = Store::new(dir.path().into());
+        let pairings = store.pairings.clone();
+        // Not read yet: any panel may have one.
+        assert!(pairings.may_have_remote("NONE"));
+        store.get("NONE", Brand::Samsung).unwrap();
+        assert!(pairings.may_have_remote("OLD"));
+        assert!(!pairings.may_have_remote("NONE"));
+        assert!(!pairings.may_have_remote("ADDRESS"), "an address alone");
+        let paired = Saved {
+            access_token: "t".into(),
+            ..Default::default()
+        };
+        store.save("NEW", Brand::Hisense, paired).unwrap();
+        assert!(pairings.may_have_remote("NEW"));
+        store.save("NEW", Brand::Hisense, Saved::default()).unwrap();
+        assert!(!pairings.may_have_remote("NEW"));
+    }
     #[test]
     fn associations_are_encrypted_imported_and_never_exposed_in_public_state() {
         let dir = tempfile::tempdir().unwrap();

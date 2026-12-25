@@ -69,6 +69,15 @@ enum VcpEvent {
         attempt: u64,
         outcome: Outcome,
     },
+    /// The remote macro `name` played to show `source` on `monitor`, as the attempt
+    /// numbered `attempt`.
+    Played {
+        monitor: String,
+        source: String,
+        name: String,
+        attempt: u64,
+        result: Result<(), String>,
+    },
     /// A switch this machine's master `from` asked for, and whether it wrote.
     Selected {
         from: String,
@@ -174,6 +183,8 @@ pub struct Agent<W> {
     /// The network TV remotes, when this agent has a configuration to read them from
     /// (`with_remote_config`): none by default, so a test never loads the user's pairings.
     remote: Option<std::sync::Arc<tokio::sync::Mutex<crate::remote::Service>>>,
+    /// The monitors those remotes are paired with, read while a command holds them.
+    remote_pairings: crate::remote::Pairings,
     /// The multi-PC mode, when this agent offers it.
     peers: Option<crate::peers::Service>,
     /// Where the Windows service's offer is said to have changed, and the watch saying it
@@ -336,6 +347,7 @@ impl<W: AgentWorld> Agent<W> {
             commits_rx: Some(commits_rx),
             vcp: Default::default(),
             remote: None,
+            remote_pairings: Default::default(),
             peers: None,
             service_offers: None,
             #[cfg(windows)]
@@ -465,9 +477,9 @@ impl<W: AgentWorld> Agent<W> {
 
     /// Drives the network TV remotes paired in `path` (`samsung-tizen.json`, …).
     pub fn with_remote_config(mut self, path: std::path::PathBuf) -> Self {
-        self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::remote::Service::new(path),
-        )));
+        let service = crate::remote::Service::new(path);
+        self.remote_pairings = service.pairings();
+        self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(service)));
         self
     }
 
@@ -812,9 +824,10 @@ impl<W: AgentWorld> Agent<W> {
                     || state.suspended
                 {
                     Err("The display layout changed; reload before using the remote.".into())
-                } else if let Err(error) = self.world.vcp_target(&monitor) {
+                } else if let Err(error) = self.world.remote_target(&monitor) {
                     Err(error)
                 } else if let Some(remote) = self.remote.clone() {
+                    let wired = self.world.remote_target(&monitor) == Ok(true);
                     match remote.try_lock_owned() {
                         Err(_) => Err(
                             "A remote command is already running. Try again when it finishes."
@@ -822,9 +835,18 @@ impl<W: AgentWorld> Agent<W> {
                         ),
                         Ok(mut remote) => {
                             tokio::spawn(async move {
-                                let result = remote.execute(monitor, command).await.and_then(|s| {
-                                    serde_json::to_value(s).map_err(|e| e.to_string())
-                                });
+                                // A panel this machine is not wired to now is driven by the
+                                // remote it paired with it, and only read otherwise.
+                                let allowed = wired
+                                    || matches!(command.action, lbm_ipc::remote::Action::Info)
+                                    || remote.paired(&monitor, command.brand);
+                                let result = if allowed {
+                                    remote.execute(monitor, command).await.and_then(|s| {
+                                        serde_json::to_value(s).map_err(|e| e.to_string())
+                                    })
+                                } else {
+                                    Err("This monitor is on another machine.".into())
+                                };
                                 client.send(api::answer(id, result));
                             });
                             return;
@@ -1219,31 +1241,84 @@ impl<W: AgentWorld> Agent<W> {
                 layout_id,
                 monitor,
                 source,
-            } => self
-                .world
-                .set_active_source(&layout_id, &monitor, &source)
-                .map(|switch| {
-                    eprintln!("[lbm-agent] {monitor} now shows {source}");
-                    // Numbered now, not once this machine's DDC/CI has had its go: what
-                    // is said meanwhile of an earlier choice is no news about this one.
-                    let attempt = self.input_failures.begin(&monitor);
-                    // A panel wired to both machines on two inputs is switched too, away
-                    // from the loop: the answer never waits on a monitor. Without a known
-                    // input value only the routing follows the choice, which is all a
-                    // hardware KVM needs.
-                    if let Some(switch) = switch {
-                        self.switch_input(switch, attempt);
+            } => {
+                // A panel with no known input value, wired to a network remote, is shown
+                // by the macro the user gave that source. The remote is held from here
+                // to the end of the macro: a remote command meanwhile is refused rather
+                // than mixed into it.
+                let remote = self
+                    .remote
+                    .clone()
+                    .filter(|_| self.world.remote_target(&monitor).is_ok())
+                    .map(|remote| remote.try_lock_owned());
+                let suspended = self.reconciler.suspended();
+                match remote {
+                    // One command holds the remotes of every panel. A panel paired with
+                    // one may have a macro for this source, or one being played: the
+                    // choice is refused rather than taken without it. A panel paired with
+                    // none has no macro, and does not wait (#870 review).
+                    Some(Err(_)) if self.remote_pairings.may_have_remote(&monitor) => {
+                        Err("A network remote is busy. Try again when it finishes.".into())
                     }
-                    // The zone of the panel has changed hands: a running engine must
-                    // route it to the machine now shown.
-                    self.reload_changed_zones();
-                    serde_json::Value::Null
-                }),
+                    Some(Ok(mut remote)) => {
+                        match remote.source_macro(&monitor, &source) {
+                            // Asleep, the agent plays nothing on a remote (`Remote` is
+                            // refused as well).
+                            Some(_) if suspended => {
+                                Err("The desktop is suspended; try again once it is back.".into())
+                            }
+                            Some(by_macro) => self.choose_source(
+                                layout_id,
+                                monitor,
+                                source,
+                                Some((remote, by_macro)),
+                            ),
+                            None => self.choose_source(layout_id, monitor, source, None),
+                        }
+                    }
+                    Some(Err(_)) | None => self.choose_source(layout_id, monitor, source, None),
+                }
+            }
         };
         client.send(api::answer(id, result));
         if let Some(report) = report {
             self.forward("Probed", &report);
         }
+    }
+
+    /// `SetActiveSource` taken: `by_macro`, the remote held and the macro that shows
+    /// `source`, when one does.
+    fn choose_source(
+        &mut self,
+        layout_id: String,
+        monitor: String,
+        source: String,
+        by_macro: Option<(
+            tokio::sync::OwnedMutexGuard<crate::remote::Service>,
+            (lbm_ipc::remote::Brand, lbm_ipc::remote::Macro),
+        )>,
+    ) -> Result<serde_json::Value, String> {
+        self.world
+            .set_active_source(&layout_id, &monitor, &source, by_macro.is_some())
+            .map(|switch| {
+                eprintln!("[lbm-agent] {monitor} now shows {source}");
+                // Numbered now, not once this machine's DDC/CI has had its go: what
+                // is said meanwhile of an earlier choice is no news about this one.
+                let attempt = self.input_failures.begin(&monitor);
+                // A panel wired to both machines on two inputs is switched too, away
+                // from the loop: the answer never waits on a monitor. Without a known
+                // input value only the routing follows the choice, which is all a
+                // hardware KVM needs.
+                if let Some(switch) = switch {
+                    self.switch_input(switch, attempt);
+                } else if let Some((remote, (brand, m))) = by_macro {
+                    self.play_source_macro(remote, &monitor, &source, brand, m, attempt);
+                }
+                // The zone of the panel has changed hands: a running engine must
+                // route it to the machine now shown.
+                self.reload_changed_zones();
+                serde_json::Value::Null
+            })
     }
 
     /// `PeerOverlay`: the rulers a frontend wants on a remote's screens, handed to the
@@ -1432,6 +1507,69 @@ impl<W: AgentWorld> Agent<W> {
         });
     }
 
+    fn play_source_macro(
+        &mut self,
+        mut remote: tokio::sync::OwnedMutexGuard<crate::remote::Service>,
+        monitor: &str,
+        source: &str,
+        brand: lbm_ipc::remote::Brand,
+        m: lbm_ipc::remote::Macro,
+        attempt: u64,
+    ) {
+        eprintln!(
+            "[lbm-agent] switching {monitor} to {source} with the remote macro \"{}\"",
+            m.name
+        );
+        let (monitor, source, events) = (
+            monitor.to_owned(),
+            source.to_owned(),
+            self.vcp_events.clone(),
+        );
+        tokio::spawn(async move {
+            let command = lbm_ipc::remote::Command {
+                brand,
+                action: lbm_ipc::remote::Action::RunMacro { id: m.id },
+            };
+            let result = remote.execute(monitor.clone(), command).await.map(|_| ());
+            drop(remote);
+            let _ = events.send(VcpEvent::Played {
+                monitor,
+                source,
+                name: m.name,
+                attempt,
+                result,
+            });
+        });
+    }
+
+    fn macro_played(
+        &mut self,
+        monitor: &str,
+        source: &str,
+        name: &str,
+        attempt: u64,
+        result: Result<(), String>,
+    ) {
+        if !self
+            .input_failures
+            .played(monitor, source, name, attempt, &result)
+        {
+            eprintln!("[lbm-agent] {monitor}: a macro overtaken by a newer choice went {result:?}");
+            return;
+        }
+        match result {
+            Ok(()) => eprintln!("[lbm-agent] {monitor}: macro \"{name}\" played for {source}"),
+            Err(why) => {
+                eprintln!("[lbm-agent] {monitor}: macro \"{name}\" for {source} failed: {why}");
+                // A choice that only the macro could have made good is given up.
+                if let Some(now) = self.world.switch_failed(monitor, source) {
+                    self.input_failures.restored(monitor, now);
+                    self.reload_changed_zones();
+                }
+            }
+        }
+    }
+
     fn input_switched(&mut self, switch: InputSwitch, attempt: u64, outcome: Outcome) {
         let (monitor, value) = (&switch.monitor, switch.value);
         if !self.input_failures.switched(&switch, attempt, &outcome) {
@@ -1478,7 +1616,8 @@ impl<W: AgentWorld> Agent<W> {
 
     /// A choice that only the switch could have made good is given up.
     fn abandon(&mut self, switch: &InputSwitch) {
-        if self.world.switch_failed(&switch.monitor, &switch.source) {
+        if let Some(now) = self.world.switch_failed(&switch.monitor, &switch.source) {
+            self.input_failures.restored(&switch.monitor, now);
             self.reload_changed_zones();
         }
     }
@@ -2291,6 +2430,9 @@ impl<W: AgentWorld> Agent<W> {
                         }
                         Some(VcpEvent::Switched { switch, attempt, outcome }) => {
                             self.input_switched(*switch, attempt, outcome)
+                        }
+                        Some(VcpEvent::Played { monitor, source, name, attempt, result }) => {
+                            self.macro_played(&monitor, &source, &name, attempt, result)
                         }
                         Some(VcpEvent::Selected { from, display, value, request, result }) => {
                             self.selected(from, display, value, request, result)

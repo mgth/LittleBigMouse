@@ -36,7 +36,7 @@ fn harness(brand: Brand, paired: bool, width: f32) -> Harness<'static, TestState
                     match action {
                         Did::Command(c) => s.commands.push(c),
                         Did::Brand(b) => {
-                            s.panel.brand = b;
+                            s.panel.set_brand(b);
                             s.panel.load(&s.state);
                         }
                     }
@@ -154,4 +154,145 @@ fn hisense_setup_snapshot() {
     let mut h = harness(Brand::Hisense, false, 280.);
     h.run();
     h.snapshot("remote-hisense-setup");
+}
+#[test]
+fn a_recorded_key_counts_repeats_and_keeps_only_the_pauses_that_wait_for_the_screen() {
+    use lbm_ui::remote::recorded;
+    let s = recorded("", "KEY_SOURCE", None);
+    let s = recorded(&s, "KEY_LEFT", Some(1530));
+    assert_eq!(s, "KEY_SOURCE,1500,KEY_LEFT");
+    let s = recorded(&s, "KEY_LEFT", Some(200));
+    let s = recorded(&s, "KEY_LEFT", Some(250));
+    assert_eq!(s, "KEY_SOURCE,1500,KEY_LEFT*3");
+    // A long pause is cut to 3 s and ends the count.
+    let s = recorded(&s, "KEY_LEFT", Some(12_000));
+    assert_eq!(s, "KEY_SOURCE,1500,KEY_LEFT*3,3000,KEY_LEFT");
+    let s = recorded(&s, "KEY_ENTER", Some(100));
+    assert_eq!(s, "KEY_SOURCE,1500,KEY_LEFT*3,3000,KEY_LEFT,KEY_ENTER");
+    // Typed by hand: a written count goes on, a written wait is kept.
+    assert_eq!(recorded("KEY_UP * 4", "KEY_UP", None), "KEY_UP*5");
+    assert_eq!(
+        recorded("KEY_UP,700", "KEY_UP", Some(900)),
+        "KEY_UP,700,KEY_UP"
+    );
+}
+fn with_macros(h: &mut Harness<'static, TestState>, macros: Vec<lbm_ipc::remote::Macro>) {
+    h.state_mut().state.samsung.macros = macros;
+}
+#[test]
+fn a_macro_is_recorded_from_the_remote_saved_and_played_by_name() {
+    let mut h = harness(Brand::Samsung, true, 400.);
+    h.run();
+    h.get_by_label("Macros and picture settings").click();
+    h.run();
+    h.get_by_label("New macro").click();
+    h.run();
+    h.get_by_label("Record keys").click();
+    h.run();
+    for _ in 0..3 {
+        h.get_by_label("Left").click();
+        h.run();
+    }
+    h.get_by_label("OK").click();
+    h.run();
+    // The keys went to the screen while they were recorded.
+    let keys: Vec<&str> = h
+        .state()
+        .commands
+        .iter()
+        .filter_map(|c| match &c.action {
+            Action::Key { key } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, ["KEY_LEFT", "KEY_LEFT", "KEY_LEFT", "KEY_ENTER"]);
+    h.get_by_label("Save macro").click();
+    h.run();
+    let Some(Command {
+        action: Action::SaveMacro { id, name, sequence },
+        ..
+    }) = h.state().commands.last().cloned()
+    else {
+        panic!("{:?}", h.state().commands.last());
+    };
+    assert_eq!((id.as_str(), name.as_str()), ("", "Macro 1"));
+    assert!(sequence.starts_with("KEY_LEFT"), "{sequence}");
+    assert!(sequence.ends_with("KEY_ENTER"), "{sequence}");
+    // The editor stays until the agent lists the macro.
+    assert!(h.query_by_label("Cancel").is_some());
+    let saved = lbm_ipc::remote::Macro {
+        id: "1".into(),
+        name,
+        sequence,
+    };
+    with_macros(&mut h, vec![saved]);
+    let state = h.state().state.clone();
+    h.state_mut().panel.observed(&state);
+    h.run();
+    assert!(h.query_by_label("Cancel").is_none());
+    h.get_by_label("Play Macro 1").click();
+    h.run();
+    assert_eq!(
+        h.state().commands.last().map(|c| &c.action),
+        Some(&Action::RunMacro { id: "1".into() })
+    );
+    h.get_by_label("Delete Macro 1").click();
+    h.run();
+    assert_eq!(
+        h.state().commands.last().map(|c| &c.action),
+        Some(&Action::DeleteMacro { id: "1".into() })
+    );
+}
+fn saved_name(h: &mut Harness<'static, TestState>) -> String {
+    h.get_by_label("Record keys").click();
+    h.run();
+    h.get_by_label("Left").click();
+    h.run();
+    h.get_by_label("Save macro").click();
+    h.run();
+    match h.state().commands.last().map(|c| &c.action) {
+        Some(Action::SaveMacro { name, .. }) => name.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+#[test]
+fn a_new_macro_is_offered_a_name_no_other_has() {
+    let mut h = harness(Brand::Samsung, true, 400.);
+    // Macro 1 deleted, Macro 2 left: the count alone would offer Macro 2 again.
+    with_macros(
+        &mut h,
+        vec![lbm_ipc::remote::Macro {
+            id: "2".into(),
+            name: "Macro 2".into(),
+            sequence: "KEY_SOURCE".into(),
+        }],
+    );
+    h.run();
+    h.get_by_label("Macros and picture settings").click();
+    h.run();
+    h.get_by_label("New macro").click();
+    h.run();
+    assert_eq!(saved_name(&mut h), "Macro 3");
+}
+#[test]
+fn a_macro_being_written_stays_with_its_brand() {
+    let mut h = harness(Brand::Samsung, true, 400.);
+    h.state_mut().state.hisense = Config {
+        ip_address: "192.168.1.21".into(),
+        paired: true,
+        ..Default::default()
+    };
+    h.run();
+    h.get_by_label("Macros and picture settings").click();
+    h.run();
+    h.get_by_label("New macro").click();
+    h.run();
+    h.get_by_label("Record keys").click();
+    h.run();
+    assert!(h.query_by_label("Cancel").is_some());
+    h.get_by_label(Brand::Hisense.label()).click();
+    h.run();
+    // The Samsung draft is not offered for saving on the Hisense remote.
+    assert!(h.query_by_label("Save macro").is_none());
+    assert!(h.query_by_label("Cancel").is_none());
 }

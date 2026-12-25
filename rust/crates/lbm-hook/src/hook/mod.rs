@@ -142,6 +142,10 @@ pub(crate) fn on_resume(shared: &Shared) {
     // ClipCursor(NULL) here: a game or remote-control app may legitimately have
     // installed a new confinement while the display/session was transitioning.
     shared.broadcast(protocol::RESUMED);
+    // Left for now by `reconsider`, unless an excluded application is back in front.
+    if !shared.paused.load(Ordering::SeqCst) && shared.resume.swap(false, Ordering::SeqCst) {
+        reconsider(shared);
+    }
 }
 
 /// The foreground window changed (C++ `FocusChanged`): pause the hook while an
@@ -175,7 +179,8 @@ pub(crate) fn on_focus_changed(shared: &Shared, path: String) {
 /// if the user wants the engine. It normally has already, the application still in front;
 /// this is for the one it did not send, which nothing else would make up for.
 ///
-/// Standalone, nobody will send one: the layout is judged here, as for any `Run`.
+/// Standalone, nobody will send one: the layout is judged here, as for any `Run`. Not
+/// while the screen is off, though: it then waits for [`on_resume`].
 fn reconsider(shared: &Shared) {
     if shared
         .server
@@ -183,6 +188,8 @@ fn reconsider(shared: &Shared) {
         .is_some_and(|server| server.has_listener())
     {
         shared.broadcast(protocol::DISPLAY_CHANGED);
+    } else if shared.suspended.load(Ordering::SeqCst) {
+        shared.resume.store(true, Ordering::SeqCst);
     } else {
         crate::daemon::run(shared);
     }
@@ -417,6 +424,26 @@ mod tests {
             on_focus_changed(&shared, DESKTOP.to_string());
             assert_eq!(wanted_and_paused(&shared), (false, false), "event {n}");
             assert_eq!(ui.try_recv().unwrap(), protocol::DISPLAY_CHANGED);
+        }
+    }
+
+    /// Standalone, the application left while the screen is off (the lock screen took the
+    /// foreground): the engine waits for the screen, unless the user stops it meanwhile.
+    #[test]
+    fn standalone_an_application_left_with_the_screen_off_waits_for_the_screen() {
+        for stopped in [false, true] {
+            let mut shared = running_engine();
+            shared.monitors_now = || None;
+            on_focus_changed(&shared, GAME.to_string());
+            settle(&shared);
+            on_suspend(&shared);
+            on_focus_changed(&shared, DESKTOP.to_string());
+            assert_eq!(wanted_and_paused(&shared), (false, false), "screen off");
+            if stopped {
+                stand_down(&shared); // `Command::Stop`
+            }
+            on_resume(&shared);
+            assert_eq!(wanted_and_paused(&shared), (!stopped, false), "screen on");
         }
     }
 

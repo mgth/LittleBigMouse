@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using LittleBigMouse.DisplayLayout.Monitors;
 
 namespace LittleBigMouse.Plugins;
@@ -21,6 +22,15 @@ public interface ILayoutFactory
     /// change once it has settled, instead of waiting a fixed delay. Empty string if unavailable.
     /// </summary>
     string DisplaySignature();
+
+    /// <summary>
+    /// The desktop displays a built layout does not cover: every display the system currently
+    /// has on the desktop that has no attached, active source in <paramref name="layout"/>.
+    /// Empty means the layout is complete. A non-empty answer means it was built from a device
+    /// tree that had not caught up yet (seen right after a wake), and handing it to the engine
+    /// as-is turns the missing monitor into a wall. Platforms that cannot tell return empty.
+    /// </summary>
+    IReadOnlyCollection<string> DisplaysMissingFrom(IMonitorsLayout layout) => [];
 
     /// <summary>
     /// Raised when the platform detects a display configuration change on its own — used where

@@ -71,6 +71,16 @@ impl ServerHandle {
         Self::new(commands)
     }
 
+    /// A handle with one listening client, and what that client is sent.
+    #[cfg(test)]
+    pub(crate) fn listened() -> (Self, mpsc::Receiver<String>) {
+        let server = Self::detached();
+        let (outbound, received) = mpsc::channel(32);
+        server.insert(Arc::new(ClientHandle::new(1, outbound)));
+        server.set_listening(1);
+        (server, received)
+    }
+
     fn insert(&self, client: Arc<ClientHandle>) -> bool {
         let mut registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
         if registry.len() >= MAX_CLIENTS {
@@ -99,6 +109,15 @@ impl ServerHandle {
         if let Some(client) = self.get(id) {
             client.listening.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Whether anybody would hear a [`broadcast`](Self::broadcast).
+    pub fn has_listener(&self) -> bool {
+        self.registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|client| client.listening.load(Ordering::SeqCst))
     }
 
     pub fn send_to(&self, id: ClientId, message: &str) {

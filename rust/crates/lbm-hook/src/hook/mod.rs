@@ -83,21 +83,30 @@ pub static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 
 // --- Event actions, shared by the backend callbacks (C++ LittleBigMouseDaemon) --
 
-// Taking the hook down is asked for whatever `hooked` says: hooking is a request too,
-// and one the loop has not honoured yet would land after the event that condemns it.
-// `request_unhook` costs nothing when the hook is neither up nor wanted.
+/// Take the hook down until the next `Run`.
+///
+/// Asked for whatever `hooked` says: hooking is a request too, and one the loop has not
+/// honoured yet would land after the event that condemns it. A paused engine is another
+/// start in waiting, for the excluded application to be left: it is withdrawn as well,
+/// and leaving the application asks for a new decision instead ([`reconsider`]).
+/// `paused` itself stays, the application is still in front, and on Linux a `Run` has
+/// no other way to know it.
+pub(crate) fn stand_down(shared: &Shared) {
+    shared.resume.store(false, Ordering::SeqCst);
+    request_unhook(shared);
+}
 
 /// A display was added/removed/reconfigured: stop hooking and tell the UI to
 /// recompute and reload the layout (C++ `LittleBigMouseDaemon::DisplayChanged`).
 pub(crate) fn on_display_changed(shared: &Shared) {
-    request_unhook(shared);
+    stand_down(shared);
     shared.broadcast(protocol::DISPLAY_CHANGED);
 }
 
 /// The work area changed (C++ `SettingChanged`).
 #[cfg_attr(not(windows), allow(dead_code))] // raised by the Windows display/WinEvent hooks only
 pub(crate) fn on_setting_changed(shared: &Shared) {
-    request_unhook(shared);
+    stand_down(shared);
     shared.broadcast(protocol::SETTING_CHANGED);
 }
 
@@ -117,7 +126,7 @@ pub(crate) fn on_suspend(shared: &Shared) {
     if shared.suspended.swap(true, Ordering::SeqCst) {
         return; // already suspended — ignore the repeated current-state push
     }
-    request_unhook(shared);
+    stand_down(shared);
     shared.broadcast(protocol::SUSPENDED);
 }
 
@@ -145,13 +154,38 @@ pub(crate) fn on_focus_changed(shared: &Shared, path: String) {
     if shared.is_excluded(&path) {
         if !shared.paused.load(Ordering::SeqCst) && shared.want_hook.load(Ordering::SeqCst) {
             request_unhook(shared);
+            shared.resume.store(true, Ordering::SeqCst);
             shared.paused.store(true, Ordering::SeqCst);
         }
     } else if shared.paused.load(Ordering::SeqCst) {
-        request_hook(shared);
+        // First: a `Run` may be decided on it before this returns.
         shared.paused.store(false, Ordering::SeqCst);
+        if shared.resume.swap(false, Ordering::SeqCst) {
+            request_hook(shared);
+        } else {
+            reconsider(shared);
+        }
     }
     shared.broadcast(&protocol::focus_changed(&path));
+}
+
+/// The excluded application was left, and what took the hook down meanwhile withdrew the
+/// resume. The layout may no longer be the desktop's, so it is not hooked as it is: the
+/// UI is told the displays are worth another look, and sends a `Run` for what it finds
+/// if the user wants the engine. It normally has already, the application still in front;
+/// this is for the one it did not send, which nothing else would make up for.
+///
+/// Standalone, nobody will send one: the layout is judged here, as for any `Run`.
+fn reconsider(shared: &Shared) {
+    if shared
+        .server
+        .get()
+        .is_some_and(|server| server.has_listener())
+    {
+        shared.broadcast(protocol::DISPLAY_CHANGED);
+    } else {
+        crate::daemon::run(shared);
+    }
 }
 
 /// Re-decide the pause against whoever is in the foreground *right now*, and
@@ -363,6 +397,27 @@ mod tests {
         on_suspend(&shared);
         settle(&shared);
         assert_eq!(wanted_and_paused(&shared), (false, false));
+    }
+
+    /// A paused engine is a start in waiting too: the application left, it must not come
+    /// back on a desktop that changed meanwhile, nor on a screen that is off. The UI is
+    /// asked to look again, so that the engine is not left stopped either.
+    #[test]
+    fn display_events_make_the_resume_of_a_paused_engine_the_ui_s_to_decide() {
+        let events: [fn(&Shared); 3] = [on_display_changed, on_setting_changed, on_suspend];
+        for (n, event) in events.into_iter().enumerate() {
+            let shared = running_engine();
+            on_focus_changed(&shared, GAME.to_string());
+            settle(&shared);
+            event(&shared);
+            assert_eq!(wanted_and_paused(&shared), (false, true), "event {n}");
+
+            let (server, mut ui) = crate::ipc::server::ServerHandle::listened();
+            assert!(shared.server.set(server).is_ok());
+            on_focus_changed(&shared, DESKTOP.to_string());
+            assert_eq!(wanted_and_paused(&shared), (false, false), "event {n}");
+            assert_eq!(ui.try_recv().unwrap(), protocol::DISPLAY_CHANGED);
+        }
     }
 
     /// None of them starts anything: an engine the user stopped stays stopped, landed

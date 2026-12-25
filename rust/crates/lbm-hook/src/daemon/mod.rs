@@ -54,7 +54,7 @@ pub fn receive_message(
             Command::Stop => {
                 // C++ Stop: unhook and clear the pause flag. `Stopped` is
                 // broadcast from the unhook path.
-                hook::request_unhook(shared);
+                hook::stand_down(shared);
                 shared.paused.store(false, Ordering::SeqCst);
             }
             Command::State => {
@@ -124,7 +124,7 @@ pub fn rescue_fired(shared: &'static Shared) {
     eprintln!("[LittleBigMouse.Hook] rescue: freeing the cursor and stopping");
     crate::platform::cursor::force_release_clip();
     shared.broadcast(protocol::RESCUED);
-    hook::request_unhook(shared);
+    hook::stand_down(shared);
     shared.paused.store(false, Ordering::SeqCst);
 }
 
@@ -193,12 +193,11 @@ fn frame_rehooks(commands: &[Command]) -> bool {
         .any(|command| matches!(command, Command::Run))
 }
 
-/// Ask for the hook to come down on account of a `Load`. Whatever `hooked` says: an
-/// earlier `Run` may still be waiting for the hook loop, and would put the hook up over
-/// the layout just swapped.
+/// Take the hook down on account of a `Load`: it would route by a layout that no `Run`
+/// asked for.
 fn take_down(shared: &Shared) {
     shared.unhook_requests.fetch_add(1, Ordering::SeqCst);
-    hook::request_unhook(shared);
+    hook::stand_down(shared);
 }
 
 /// C++ `LittleBigMouseDaemon::ReceiveLoadMessage`: stop hooking, parse the
@@ -289,7 +288,7 @@ fn load_layout(shared: &Shared, xml: &str, keep_hooked: bool) -> Option<LoadInfo
 /// second click restarted it. Re-asserting the flag makes the swap seamless
 /// (the router never observes the transient false) or at worst a quick
 /// re-arm — both correct.
-fn run(shared: &Shared) {
+pub(crate) fn run(shared: &Shared) {
     // Ask the desktop before taking the engine lock: enumerating monitors is an OS
     // round-trip, and the hook callback is waiting on a `try_lock` of that engine.
     let monitors = (shared.monitors_now)();
@@ -343,8 +342,10 @@ fn run(shared: &Shared) {
 fn hook_unless(shared: &Shared, excluded: bool) {
     if excluded {
         // Do not hook over it, and let go if an earlier Run already did — or is about
-        // to, its request still waiting for the hook loop.
+        // to, its request still waiting for the hook loop. This Run is honoured once the
+        // application is left.
         hook::request_unhook(shared);
+        shared.resume.store(true, Ordering::SeqCst);
     } else {
         hook::request_hook(shared);
     }
@@ -355,8 +356,9 @@ fn hook_unless(shared: &Shared, excluded: bool) {
 /// and keeps the hook alive for the Run — so it comes down as well.
 fn refuse_run(shared: &Shared, reason: &str) {
     eprintln!("[LittleBigMouse.Hook] Run refused: {reason}");
-    // One still waiting for the hook loop would come up on it, so it is taken back too.
-    hook::request_unhook(shared);
+    // One still to come up, for the hook loop or an excluded application to be left,
+    // would come up on it, so it is taken back too.
+    hook::stand_down(shared);
     shared.broadcast(&protocol::run_refused(reason));
 }
 
@@ -589,6 +591,8 @@ mod tests {
         assert!(!shared.want_hook.load(Ordering::SeqCst));
     }
 
+    const DESKTOP: &str = r"C:\Windows\explorer.exe";
+
     /// A Load alone behind a Run the hook loop has not honoured yet: nothing is putting
     /// the hook back for this layout, so the one about to come up is taken back.
     #[test]
@@ -611,10 +615,82 @@ mod tests {
         hook_unless(&shared, true);
 
         assert!(!shared.want_hook.load(Ordering::SeqCst));
+
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
         assert!(
-            shared.paused.load(Ordering::SeqCst),
-            "paused, so that leaving the application resumes"
+            shared.want_hook.load(Ordering::SeqCst),
+            "leaving the application honours the Run"
         );
+    }
+
+    /// A UI listens. Its end is leaked: a client that is gone is dropped at the first
+    /// broadcast, and the daemon would be standalone.
+    fn with_a_ui(shared: &Shared) {
+        let (server, ui) = ServerHandle::listened();
+        std::mem::forget(ui);
+        assert!(shared.server.set(server).is_ok());
+    }
+
+    /// An engine paused over an excluded application, as `on_focus_changed` leaves it,
+    /// with a UI listening.
+    fn paused_engine() -> Shared {
+        let shared = Shared::new();
+        with_a_ui(&shared);
+        shared.paused.store(true, Ordering::SeqCst);
+        shared.resume.store(true, Ordering::SeqCst);
+        shared
+    }
+
+    /// A layout loaded for inspection while the engine is paused: leaving the
+    /// application must not hook it. The Run that comes later is still honoured.
+    #[test]
+    fn a_load_on_its_own_withdraws_the_resume_of_a_paused_engine() {
+        let shared = paused_engine();
+        assert!(load_layout(&shared, ZONES_XML, false).is_some());
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
+        assert!(!shared.want_hook.load(Ordering::SeqCst));
+
+        let shared = paused_engine();
+        assert!(load_layout(&shared, ZONES_XML, false).is_some());
+        hook_unless(&shared, true);
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
+        assert!(shared.want_hook.load(Ordering::SeqCst));
+    }
+
+    /// A game that changes the displays, start to finish: paused, the hook taken back, the
+    /// new layout handed over by the UI while the game is still in front, the game left.
+    /// The engine runs, on the new layout. The same through a screen gone off and back.
+    #[test]
+    fn a_game_that_changes_the_displays_gives_the_engine_back_when_it_is_left() {
+        const GAME: &str = r"C:\Games\game.exe";
+        for screen_off in [false, true] {
+            let mut shared = Shared::new();
+            with_a_ui(&shared);
+            shared.monitors_now = laptop_docked;
+            *shared.excluded.lock().unwrap() = vec![r"\Games\".to_string()];
+            assert!(load_layout(&shared, ZONES_XML, true).is_some());
+            hook::request_hook(&shared);
+            shared.hooked.store(true, Ordering::SeqCst);
+
+            hook::on_focus_changed(&shared, GAME.to_string());
+            shared.hooked.store(false, Ordering::SeqCst);
+            if screen_off {
+                hook::on_suspend(&shared);
+                hook::on_resume(&shared);
+            } else {
+                hook::on_display_changed(&shared);
+            }
+
+            // The UI's Load+Run; what `run` asks the desktop is answered here.
+            assert!(load_layout(&shared, DOCKED_XML, true).is_some());
+            let excluded = hook::adopt_foreground_path(&shared, Some(GAME));
+            hook_unless(&shared, excluded);
+            assert!(!shared.want_hook.load(Ordering::SeqCst), "over the game");
+
+            hook::on_focus_changed(&shared, DESKTOP.to_string());
+            assert!(shared.want_hook.load(Ordering::SeqCst), "{screen_off}");
+            assert_eq!(shared.engine.lock().unwrap().layout.main_zones.len(), 2);
+        }
     }
 
     /// Stopped by the user after such a Run: leaving the application, or loading a
@@ -625,10 +701,10 @@ mod tests {
         shared.paused.store(true, Ordering::SeqCst);
         hook_unless(&shared, true);
         // `Command::Stop`
-        hook::request_unhook(&shared);
+        hook::stand_down(&shared);
         shared.paused.store(false, Ordering::SeqCst);
 
-        hook::on_focus_changed(&shared, r"C:\Windows\explorer.exe".to_string());
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
         assert!(load_layout(&shared, ZONES_XML, false).is_some());
 
         assert!(!shared.want_hook.load(Ordering::SeqCst));
@@ -646,6 +722,39 @@ mod tests {
 
         hook::request_hook(&shared);
         assert!(load_layout(&shared, "not a layout", true).is_none());
+        assert!(!shared.want_hook.load(Ordering::SeqCst), "not parsed");
+    }
+
+    /// Standalone, no UI is there to send a Run: the application left, the engine comes
+    /// back if the layout still fits the desktop, and only then.
+    #[test]
+    fn standalone_a_withdrawn_resume_is_decided_on_the_desktop_of_the_moment() {
+        for (monitors, fits) in [
+            (laptop_docked as fn() -> Option<Vec<Rect<i32>>>, true),
+            (laptop_alone, false),
+        ] {
+            let mut shared = paused_engine();
+            shared.server = Default::default();
+            shared.monitors_now = monitors;
+            assert!(load_layout(&shared, DOCKED_XML, true).is_some());
+            hook::on_display_changed(&shared);
+            hook::on_focus_changed(&shared, DESKTOP.to_string());
+            assert_eq!(shared.want_hook.load(Ordering::SeqCst), fits);
+        }
+    }
+
+    /// The same with the engine paused: leaving the application is no way around it.
+    #[test]
+    fn an_unfit_layout_withdraws_the_resume_of_a_paused_engine() {
+        let mut shared = paused_engine();
+        shared.monitors_now = laptop_alone;
+        receive(&shared, &docked_frame());
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
+        assert!(!shared.want_hook.load(Ordering::SeqCst), "refused");
+
+        let shared = paused_engine();
+        assert!(load_layout(&shared, "not a layout", true).is_none());
+        hook::on_focus_changed(&shared, DESKTOP.to_string());
         assert!(!shared.want_hook.load(Ordering::SeqCst), "not parsed");
     }
 

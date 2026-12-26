@@ -1,17 +1,17 @@
-﻿using System;
-using HLab.Sys.Monitors;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using HLab.Geo;
-using Microsoft.Win32;
+using HLab.Sys.Monitors;
 using HLab.Sys.Windows.API;
-
+using Microsoft.Win32;
 using static HLab.Sys.Windows.API.ErrHandlingApi;
 using static HLab.Sys.Windows.API.SetupApi;
 using static HLab.Sys.Windows.API.WinBase;
+using static HLab.Sys.Windows.API.WindowsWallpaperHelper;
 using static HLab.Sys.Windows.API.WinGdi;
 using static HLab.Sys.Windows.API.WinGdi.DisplayModeFlags;
 using static HLab.Sys.Windows.API.WinReg;
@@ -750,10 +750,14 @@ public static class MonitorDeviceHelper
     }
 
     public static void UpdateWallpaper(this DisplayDevice root)
+        => root.UpdateWallpaper(ParseWallpapers);
+
+    internal static void UpdateWallpaper(this DisplayDevice root,
+        Func<Action<WallpaperPerMonitorInfo>, WallpaperInfo> parseWallpapers)
     {
         var adapters = root.AllChildren<PhysicalAdapter>().ToList();
 
-        var info = WindowsWallpaperHelper.ParseWallpapers(wp =>
+        void ApplyWallpaper(WallpaperPerMonitorInfo wp)
         {
             var r = new Rect(wp.Rect.X, wp.Rect.Y, wp.Rect.Width, wp.Rect.Height);
 
@@ -764,7 +768,18 @@ public static class MonitorDeviceHelper
             adapter.WallpaperPosition = wp.Position;
             adapter.Background = wp.Background;
             adapters.Remove(adapter);
-        });
+        }
+
+        const int ClassNotRegistered = unchecked((int)0x80040154);
+        try
+        {
+            parseWallpapers(ApplyWallpaper);
+        }
+        catch (COMException ex) when (ex.HResult == ClassNotRegistered)
+        {
+            // A replacement shell may not provide IDesktopWallpaper. Treat it as an empty
+            // read so monitor discovery continues and a refresh clears stale paths below.
+        }
 
         foreach (var adapter in adapters)
         {

@@ -275,6 +275,19 @@ impl Layout {
         }
     }
 
+    /// Whether the machines detach their output to the shared panel `id` while it shows
+    /// another machine ([`Monitor::detach_when_hidden`]).
+    pub fn set_detach_when_hidden(&mut self, id: &str, detach: bool) {
+        if self
+            .edit_monitor(id, |m| {
+                std::mem::replace(&mut m.detach_when_hidden, detach) != detach
+            })
+            .unwrap_or(false)
+        {
+            self.saved = false;
+        }
+    }
+
     /// `SerialNumber`: a `SetUnsavedValue`.
     pub fn set_serial_number(&mut self, id: &str, serial: Option<String>) {
         if self

@@ -2,7 +2,7 @@
 use lbm_display::linux::drm::EdidMap;
 use lbm_display::linux::{
     inventory_signature, kscreen,
-    topology::{change_checked_with, Change},
+    topology::{change_checked_with, change_remembered, Asked, Change, Places},
     xrandr, Backend,
 };
 use lbm_layout::linux::LinuxMonitor;
@@ -128,8 +128,11 @@ fn each_change_is_checked_against_the_state_reported_after_the_command() {
                     })
                 },
                 |program, args| {
-                    let (expected, arguments) =
+                    let (expected, mut arguments) =
                         lbm_display::linux::topology::command(backend, action, "HDMI-1");
+                    if (backend, action) == (Backend::XRandR, Change::Attach) {
+                        arguments.extend(["--right-of", "DP-1"].map(str::to_owned));
+                    }
                     assert_eq!(program, expected);
                     assert_eq!(args, arguments);
                     sent.set(true);
@@ -270,4 +273,201 @@ fn a_kscreen_session_acts_through_kscreen_only() {
     assert_eq!(action_backend(Some(XRandR), Some(XRandR)), Ok(XRandR));
     assert_eq!(action_backend(Some(XRandR), None), Ok(XRandR));
     assert!(action_backend(None, Some(KScreen)).is_err());
+}
+
+/// DP-1's in [`turned_left`].
+const MODE: Option<(&str, &str)> = Some(("2560x1440", "60.00"));
+
+/// xrandr's desktop: DP-1, the left screen, turned, HDMI-1 and, when `more`, DP-2.
+fn turned_left(more: bool) -> Vec<LinuxMonitor> {
+    let mut text = "DP-1 connected 1440x2560+0+0 left (normal left inverted right x axis y axis)\n\
+         HDMI-1 connected primary 1920x1080+1440+500 (normal left inverted right x axis y axis)"
+        .to_owned();
+    if more {
+        text.push_str("\nDP-2 connected 1920x1080+3360+0");
+    }
+    xrandr::parse_connected(&text, &Default::default())
+}
+
+/// Detaches DP-1 from `before`, then attaches it to `now`: the arguments of each command.
+/// The first `refused` attaches are refused.
+fn there_and_back(
+    before: &[LinuxMonitor],
+    now: &[LinuxMonitor],
+    mode: Option<(&str, &str)>,
+    refused: usize,
+) -> Vec<String> {
+    let off = |live: &[LinuxMonitor]| {
+        let mut live = live.to_vec();
+        live[0].enabled = false;
+        live
+    };
+    let mut places = Places::new();
+    let mut sent = Vec::new();
+    for (action, from, to) in [
+        (Change::Detach, before.to_vec(), off(before)),
+        (Change::Attach, off(now), now.to_vec()),
+    ] {
+        let signature = inventory_signature(Backend::XRandR, &from, &EdidMap::default());
+        let asked = Asked {
+            backend: Backend::XRandR,
+            action,
+            connector: "DP-1",
+            signature: &signature,
+        };
+        let mode = mode.map(|(m, r)| (m.to_owned(), r.to_owned()));
+        let states = Cell::new(Some(from));
+        let mut left = refused;
+        change_remembered(
+            asked,
+            &EdidMap::default(),
+            &mut places,
+            mode.filter(|_| action == Change::Detach),
+            || Ok(states.take().unwrap_or_else(|| to.clone())),
+            |_, args| {
+                sent.push(args.join(" "));
+                if action == Change::Attach && left > 0 {
+                    left -= 1;
+                    return Err("cannot find mode".into());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(sent.remove(0), "--output DP-1 --off");
+    sent
+}
+
+/// X forgets the place of an output switched off, and moves the others when it was the
+/// leftmost: all are put back as they were.
+#[test]
+fn an_output_detached_through_xrandr_goes_back_where_it_was() {
+    let mode = Some(("2560x1440", "143.97"));
+    let back = "--output HDMI-1 --pos 1440x500 --output DP-1 --mode 2560x1440 --rate 143.97 \
+                --rotate left --pos 0x0";
+    let before = turned_left(false);
+    let mut now = before.clone();
+    (now[1].logical_x, now[1].logical_y) = (0.0, 0.0);
+    assert_eq!(there_and_back(&before, &now, mode, 0), [back]);
+    // The others did not move.
+    assert_eq!(there_and_back(&before, &before, mode, 0), [back]);
+    // A mode of the user's own, as cvt names it, or an interlaced one.
+    for name in ["2560x1440_60.00", "2560x1440i"] {
+        let commands = there_and_back(&before, &now, Some((name, "60.00")), 0);
+        assert!(commands[0].ends_with("--pos 0x0"), "{commands:?}");
+    }
+    // Refused, its mode gone: beside the others.
+    let beside = "--output DP-1 --auto --right-of HDMI-1";
+    assert_eq!(there_and_back(&before, &now, mode, 1), [back, beside]);
+    // Its mode not read, or not the size it had (scaled): it might not fit there.
+    for mode in [None, Some(("3840x2160", "60.00")), Some(("odd", "60.00"))] {
+        assert_eq!(there_and_back(&before, &now, mode, 0), [beside]);
+    }
+}
+
+/// Two detached, then attached in the same order: each back where it was, though the
+/// second left a desktop the first was not on.
+#[test]
+fn outputs_detached_in_turn_go_back_in_any_order() {
+    let all = turned_left(true);
+    let only = |on: &[usize], dx: f64| {
+        let mut live = all.clone();
+        for (i, m) in live.iter_mut().enumerate() {
+            m.enabled = on.contains(&i);
+            m.logical_x += dx;
+        }
+        live
+    };
+    for order in [[0, 2], [2, 0]] {
+        let mut places = Places::new();
+        let mut last = String::new();
+        // DP-1 is the leftmost: the others move once it goes.
+        let one_gone = only(
+            if order[0] == 0 { &[1, 2] } else { &[0, 1] },
+            if order[0] == 0 { -1440.0 } else { 0.0 },
+        );
+        let both_gone = only(&[1], -1440.0);
+        let one_back = only(if order[0] == 0 { &[0, 1] } else { &[1, 2] }, 0.0);
+        for (which, action, from, to) in [
+            (order[0], Change::Detach, all.clone(), one_gone.clone()),
+            (order[1], Change::Detach, one_gone, both_gone.clone()),
+            (order[0], Change::Attach, both_gone, one_back.clone()),
+            (order[1], Change::Attach, one_back, all.clone()),
+        ] {
+            let signature = inventory_signature(Backend::XRandR, &from, &EdidMap::default());
+            let asked = Asked {
+                backend: Backend::XRandR,
+                action,
+                connector: &all[which].connector_name,
+                signature: &signature,
+            };
+            let mode = ["2560x1440", "", "1920x1080"][which].to_owned();
+            let states = Cell::new(Some(from));
+            change_remembered(
+                asked,
+                &EdidMap::default(),
+                &mut places,
+                Some((mode, "60.00".to_owned())),
+                || Ok(states.take().unwrap_or_else(|| to.clone())),
+                |_, args| {
+                    last = args.join(" ");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        let name = &all[order[1]].connector_name;
+        let (x, y) = (all[order[1]].logical_x, all[order[1]].logical_y);
+        assert!(last.ends_with(&format!("--pos {x}x{y}")), "{name}: {last}");
+    }
+}
+
+/// The others arranged otherwise since, resized, or one more: its old place may be over one.
+#[test]
+fn an_output_whose_place_is_taken_goes_beside_the_others() {
+    let before = turned_left(true);
+    let beside = ["--output DP-1 --auto --right-of DP-2"];
+    let mut moved = before.clone();
+    moved[2].logical_y += 100.0;
+    assert_eq!(there_and_back(&before, &moved, MODE, 0), beside);
+    let mut resized = before.clone();
+    resized[2].logical_width = 2560.0;
+    assert_eq!(there_and_back(&before, &resized, MODE, 0), beside);
+    assert_eq!(
+        there_and_back(&turned_left(false), &before, MODE, 0),
+        beside
+    );
+    // One gone meanwhile takes no place.
+    let back = there_and_back(&before, &turned_left(false), MODE, 0);
+    assert!(back[0].ends_with("--pos 0x0"), "{back:?}");
+    // Back above it, on a desktop that starts lower than it did then.
+    let alone = turned_left(false)[1].clone();
+    let mut below = [alone.clone(), alone];
+    below[0].connector_name = "DP-1".into();
+    below[0].logical_y = -580.0;
+    let mode = Some(("1920x1080", "60.00"));
+    assert_eq!(
+        there_and_back(&below, &below, mode, 0),
+        [
+            "--output HDMI-1 --pos 0x1080 --output DP-1 --mode 1920x1080 --rate 60.00 \
+          --rotate normal --pos 0x0"
+        ]
+    );
+}
+
+#[test]
+fn the_mode_xrandr_marks_current_is_read_with_its_rate() {
+    let text = "Screen 0: minimum 320 x 200\n\
+        DP-1 connected 2560x1440+0+0 (normal) 597mm x 336mm\n   \
+        3840x2160     60.00 +  30.00\n   2560x1440     59.95   143.97*  120.00\n\
+        HDMI-1 connected primary 1920x1080+2560+0\n   1920x1080i    60.00*+  50.00\n\
+        DP-2 connected (normal)\n   1024x768      60.00 +\nDP-3 disconnected";
+    let mode = |connector| xrandr::current_mode(text, connector);
+    let said = |m: &str, r: &str| Some((m.to_owned(), r.to_owned()));
+    assert_eq!(mode("DP-1"), said("2560x1440", "143.97"));
+    assert_eq!(mode("HDMI-1"), said("1920x1080i", "60.00"));
+    for none in ["DP-2", "DP-3", "DP-9"] {
+        assert_eq!(mode(none), None);
+    }
 }

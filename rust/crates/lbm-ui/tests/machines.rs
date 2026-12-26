@@ -587,7 +587,7 @@ fn a_shared_panel_says_which_machine_it_shows_and_switches_to_the_other() {
         .build_ui_state(
             |ui, chosen: &mut Option<String>| {
                 if let Some(machines::SwitchDid::Show(source)) =
-                    machines::source_switch(ui, &sources(), Some("DP-1"), true, None)
+                    machines::source_switch(ui, &sources(), Some("DP-1"), true, None, None)
                 {
                     *chosen = Some(source);
                 }
@@ -610,7 +610,7 @@ fn a_shared_panel_cannot_be_switched_while_the_layout_cannot_change() {
     let mut h = Harness::builder()
         .with_size(egui::vec2(400.0, 300.0))
         .build_ui(|ui| {
-            machines::source_switch(ui, &sources(), Some("DP-1"), false, None);
+            machines::source_switch(ui, &sources(), Some("DP-1"), false, None, None);
         });
     h.run();
     assert!(h.get_by_label("Show laptop").accesskit_node().is_disabled());
@@ -641,7 +641,7 @@ fn each_source_of_a_shared_panel_can_be_given_the_remote_macro_that_shows_it() {
                     chosen: &chosen,
                 };
                 if let Some(d) =
-                    machines::source_switch(ui, &sources(), Some("DP-1"), true, Some(macros))
+                    machines::source_switch(ui, &sources(), Some("DP-1"), true, Some(macros), None)
                 {
                     *did = Some(d);
                 }
@@ -789,4 +789,28 @@ fn the_network_section_is_there_only_while_discovery_runs_and_says_why_not() {
     let mut h = page(Some(failing));
     h.run();
     assert!(h.query_by_label("On the network").is_none());
+}
+
+#[test]
+fn a_shared_panel_can_detach_the_machines_it_does_not_show() {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(400.0, 300.0))
+        .build_ui_state(
+            |ui, did: &mut Option<machines::SwitchDid>| {
+                if let Some(d) =
+                    machines::source_switch(ui, &sources(), Some("DP-1"), true, None, Some(false))
+                {
+                    *did = Some(d);
+                }
+            },
+            None,
+        );
+    h.run();
+    h.get_by_label("Detach from the machine it does not show")
+        .click();
+    h.run();
+    assert_eq!(
+        h.state().clone(),
+        Some(machines::SwitchDid::DetachWhenHidden(true))
+    );
 }

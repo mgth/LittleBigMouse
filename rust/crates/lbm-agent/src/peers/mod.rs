@@ -374,11 +374,30 @@ pub enum Notice {
     },
     /// A remote of this machine says how the `SelectInput` this machine sent it went
     /// (`Control::InputSwitched`): `error` is why it could not, `None` when it did.
-    /// `request` is the number this machine gave the request.
+    /// `request` is the number this machine gave the request; `wrote`, whether the
+    /// monitor showed another input until then, as far as the remote says.
     InputSwitched {
         from: String,
         display: String,
         value: u16,
+        request: Option<u64>,
+        wrote: bool,
+        error: Option<String>,
+    },
+    /// This machine's master asks for its output to the monitor `display` (this
+    /// machine's id of it, as sent in `Displays`) to be attached or detached
+    /// (`Control::SetOutput`, docs/multi-pc.md, "Detaching a hidden screen").
+    SetOutput {
+        from: String,
+        display: String,
+        attach: bool,
+        request: Option<u64>,
+    },
+    /// A remote of this machine says how the `SetOutput` this machine sent it went.
+    OutputSet {
+        from: String,
+        display: String,
+        attach: bool,
         request: Option<u64>,
         error: Option<String>,
     },
@@ -596,6 +615,7 @@ impl Service {
         display: &str,
         value: u16,
         request: Option<u64>,
+        wrote: bool,
         error: Option<String>,
     ) -> bool {
         let Some(running) = &self.running else {
@@ -607,6 +627,54 @@ impl Service {
                 machine_id: machine_id.to_owned(),
                 display: display.to_owned(),
                 value,
+                request,
+                wrote,
+                error,
+            })
+            .is_ok()
+    }
+
+    /// Asks the remote `machine_id` to attach or detach its output to `display`
+    /// (`SetOutput`). Whether it could be handed to the manager.
+    pub fn set_output(
+        &mut self,
+        machine_id: &str,
+        display: &str,
+        attach: bool,
+        request: Option<u64>,
+    ) -> bool {
+        let Some(running) = &self.running else {
+            return false;
+        };
+        running
+            .commands
+            .send(Command::SetOutput {
+                machine_id: machine_id.to_owned(),
+                display: display.to_owned(),
+                attach,
+                request,
+            })
+            .is_ok()
+    }
+
+    /// Tells this machine's master `machine_id` how its `SetOutput` went.
+    pub fn output_set(
+        &mut self,
+        machine_id: &str,
+        display: &str,
+        attach: bool,
+        request: Option<u64>,
+        error: Option<String>,
+    ) -> bool {
+        let Some(running) = &self.running else {
+            return false;
+        };
+        running
+            .commands
+            .send(Command::OutputSet {
+                machine_id: machine_id.to_owned(),
+                display: display.to_owned(),
+                attach,
                 request,
                 error,
             })

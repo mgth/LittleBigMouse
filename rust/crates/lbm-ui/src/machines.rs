@@ -799,6 +799,8 @@ pub enum SwitchDid {
         source: String,
         macro_id: Option<String>,
     },
+    /// Detach the machines this panel does not show from it, or no longer.
+    DetachWhenHidden(bool),
 }
 
 /// The network remote macros of a shared panel, and the one that shows each source.
@@ -813,12 +815,15 @@ pub struct SourceMacros<'a> {
 /// Returns what the user did. `enabled` is false while the layout cannot be changed (a
 /// reload pending, a foreign layout). With `macros`, each source can be given the remote
 /// macro that makes the monitor show it, for a monitor whose input DDC/CI cannot switch.
+/// `detach` is whether the machines the panel does not show have their output to it
+/// detached; `None` hides the choice.
 pub fn source_switch(
     ui: &mut egui::Ui,
     sources: &[Source],
     active: Option<&str>,
     enabled: bool,
     macros: Option<SourceMacros<'_>>,
+    detach: Option<bool>,
 ) -> Option<SwitchDid> {
     let mut did = None;
     let showing = sources.iter().find(|s| Some(s.id.as_str()) == active);
@@ -843,6 +848,21 @@ pub fn source_switch(
             }
         });
     });
+    if let Some(mut detach) = detach {
+        let response = ui
+            .add_enabled(
+                enabled,
+                egui::Checkbox::new(&mut detach, "Detach from the machine it does not show"),
+            )
+            .on_hover_text(
+                "Each machine turns its output to this screen off while the screen shows \
+                 another one, as if it were unplugged: its windows, panels and primary \
+                 role move to the screens left. Turned back on when it is shown again.",
+            );
+        if response.changed() {
+            did = Some(SwitchDid::DetachWhenHidden(detach));
+        }
+    }
     let Some(macros) = macros.filter(|m| !m.macros.is_empty()) else {
         return did;
     };

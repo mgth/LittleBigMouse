@@ -167,11 +167,36 @@ pub enum Control {
     /// Remote → master: how the `SelectInput` for `display` and `value` went on the
     /// remote, with that request's `request`: `error` says why it could not, absent when
     /// the monitor shows that input now. What lets the master's user see a switch that
-    /// failed on the other machine. Added after protocol 1 without a new version: an
-    /// older master sees an unknown type, and an older remote sends none.
+    /// failed on the other machine. `wrote`: the monitor showed another input and that
+    /// one was written; false when it was found shown, or from a remote that does not
+    /// say. Added after protocol 1 without a new version: an older master sees an
+    /// unknown type, and an older remote sends none.
     InputSwitched {
         display: String,
         value: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wrote: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Master → remote: attach (`attach`) or detach the remote's output to `display` (the
+    /// `Id` of its `PeerDisplay`), for a shared panel that detaches the machines it does
+    /// not show (docs/multi-pc.md, "Detaching a hidden screen"); `request` comes back
+    /// with the answer, `OutputSet`. Added after protocol 1 without a new version: an
+    /// older remote sees an unknown type and answers nothing.
+    SetOutput {
+        display: String,
+        attach: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
+    },
+    /// Remote → master: how the `SetOutput` for `display` went; `error` says why it could
+    /// not, absent when the output is now as asked.
+    OutputSet {
+        display: String,
+        attach: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,13 +535,26 @@ mod tests {
                 display: "DP-1".into(),
                 value: 0x0f,
                 request: None,
+                wrote: true,
                 error: None,
             },
             Control::InputSwitched {
                 display: "DP-1".into(),
                 value: 0x0f,
                 request: Some(7),
+                wrote: false,
                 error: Some("DDC/CI write failed".into()),
+            },
+            Control::SetOutput {
+                display: "DP-1".into(),
+                attach: false,
+                request: Some(8),
+            },
+            Control::OutputSet {
+                display: "DP-1".into(),
+                attach: true,
+                request: Some(8),
+                error: Some("the last enabled screen cannot be detached".into()),
             },
             Control::Ping,
             Control::Pong,
@@ -586,9 +624,11 @@ mod tests {
             display: "DP-1".into(),
             value: 17,
             request: None,
+            wrote: false,
             error: None,
         })
         .unwrap();
+        // As from a remote that does not say whether it wrote.
         assert_eq!(
             std::str::from_utf8(&done[5..]).unwrap(),
             r#"{"Type":"InputSwitched","Display":"DP-1","Value":17}"#
@@ -597,6 +637,7 @@ mod tests {
             display: "DP-1".into(),
             value: 17,
             request: Some(3),
+            wrote: false,
             error: Some("no answer".into()),
         })
         .unwrap();

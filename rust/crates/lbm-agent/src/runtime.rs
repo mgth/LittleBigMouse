@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::api::{self, Call, Request, Snapshot};
 use crate::hook::{HookClient, HookSignal};
 use crate::input_switch::{self, InputRead, InputSwitch, Outcome};
+use crate::output_swap::{Hidden, Side};
 use crate::peers::{Answer, Notice, PeerRequest, PeerState};
 use crate::reconcile::{Effect, EngineState, HookEvent, Input, Reconciler, Timings};
 use crate::supervise::{HookLauncher, Launch};
@@ -71,6 +72,27 @@ enum VcpEvent {
         switch: Box<InputSwitch>,
         attempt: u64,
         outcome: Outcome,
+    },
+    /// A change of this machine's output `connector` ended, for `then`.
+    OutputChanged {
+        then: OutputFor,
+        connector: String,
+        attach: bool,
+        result: Result<(), String>,
+    },
+    /// The displays are free for the first change of [`Agent::waiting`], reserved for it;
+    /// `None`: not in time.
+    DisplaysFree(Option<Reserved>),
+    /// A remote asked to attach its output for the choice numbered `attempt` has had its
+    /// time to answer.
+    AttachDue { attempt: u64 },
+    /// The remote `from`, asked to switch its `display` to `value` for the choice numbered
+    /// `attempt`, has had its time to answer.
+    SwitchDue {
+        from: String,
+        display: String,
+        value: u16,
+        attempt: u64,
     },
     /// The remote macro `name` played to show `source` on `monitor`, as the attempt
     /// numbered `attempt`.
@@ -165,6 +187,9 @@ pub struct Agent<W> {
     /// one at a time, so that two cannot pass the same checks and both act (#849
     /// review: two Detach left no output on).
     display_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The changes of this machine's outputs waiting for that lock, in the order asked
+    /// ([`Self::change_local_output`]).
+    waiting: std::collections::VecDeque<WaitingOutput>,
     /// A Start once the displays are free and its prologue done, with its generation
     /// ([`Self::start_generation`]) and the display change kept off until it is sent.
     started: UnboundedSender<Started>,
@@ -208,6 +233,14 @@ pub struct Agent<W> {
     read_failures: std::collections::HashMap<String, String>,
     /// The input switches that failed, for the frontends (`InputSwitchFailures`).
     input_failures: input_switch::Failures,
+    /// The choices whose panel detaches its hidden machines, under way, by the number of
+    /// their attempt (`crate::output_swap`): one per panel, the latest.
+    swaps: std::collections::HashMap<u64, Swap>,
+    /// The last choice made good on each panel that detaches its hidden machines: its
+    /// output was said attached, and its switch went well.
+    shows: std::collections::HashMap<String, u64>,
+    /// The outputs being attached for a choice, by its number, overtaken ones included.
+    attaching: std::collections::HashMap<u64, Attaching>,
     /// Whether a master is linked: only then are the panels this machine alone has
     /// read, to tell it what selects this machine on them.
     has_master: bool,
@@ -339,6 +372,7 @@ impl<W: AgentWorld> Agent<W> {
             freshened,
             freshened_rx: Some(freshened_rx),
             display_lock: Default::default(),
+            waiting: Default::default(),
             started,
             started_rx: Some(started_rx),
             start_generation: Default::default(),
@@ -361,6 +395,9 @@ impl<W: AgentWorld> Agent<W> {
             readings: Default::default(),
             read_failures: Default::default(),
             input_failures: Default::default(),
+            swaps: Default::default(),
+            shows: Default::default(),
+            attaching: Default::default(),
             has_master: false,
             driven_machine: None,
             injection_blocked: Vec::new(),
@@ -566,6 +603,18 @@ impl<W: AgentWorld> Agent<W> {
         let world = &self.world;
         self.input_failures
             .retain(|monitor| world.has_monitor(monitor));
+        // Nor does its choice go on, holding the network remote.
+        let choices = &self.input_failures;
+        let gone: Vec<String> = self
+            .swaps
+            .iter()
+            .filter(|(attempt, swap)| !choices.is_latest(&swap.monitor, **attempt))
+            .map(|(_, swap)| swap.monitor.clone())
+            .collect();
+        for monitor in gone {
+            self.swaps.retain(|_, swap| swap.monitor != monitor);
+            self.world.choice_ended(&monitor);
+        }
         let snapshot = self.snapshot();
         // Held before the state goes out, given back after: once each.
         self.hold_older_windows();
@@ -1248,6 +1297,11 @@ impl<W: AgentWorld> Agent<W> {
                 bands,
                 interactive,
             } => self.peer_overlay(&client, machine_id, bands, interactive),
+            Request::SetDetachWhenHidden {
+                layout_id,
+                monitor,
+                detach,
+            } => self.set_detach_when_hidden(&layout_id, &monitor, detach),
             Request::SetInputsSeparate {
                 layout_id,
                 monitor,
@@ -1269,9 +1323,9 @@ impl<W: AgentWorld> Agent<W> {
                 source,
             } => {
                 // A panel with no known input value, wired to a network remote, is shown
-                // by the macro the user gave that source. The remote is held from here
-                // to the end of the macro: a remote command meanwhile is refused rather
-                // than mixed into it.
+                // by the macro the user gave that source. The remote is held while the
+                // macro plays: a remote command meanwhile is refused rather than mixed
+                // into it.
                 let remote = self
                     .remote
                     .clone()
@@ -1293,13 +1347,12 @@ impl<W: AgentWorld> Agent<W> {
                             Some(_) if suspended => {
                                 Err("The desktop is suspended; try again once it is back.".into())
                             }
-                            Some(by_macro) => self.choose_source(
-                                layout_id,
-                                monitor,
-                                source,
-                                Some((remote, by_macro)),
-                            ),
-                            None => self.choose_source(layout_id, monitor, source, None),
+                            // Let go, for `play_source_macro` to take: right now, or once
+                            // the output of `source` is attached.
+                            by_macro => {
+                                drop(remote);
+                                self.choose_source(layout_id, monitor, source, by_macro)
+                            }
                         }
                     }
                     Some(Err(_)) | None => self.choose_source(layout_id, monitor, source, None),
@@ -1312,39 +1365,146 @@ impl<W: AgentWorld> Agent<W> {
         }
     }
 
-    /// `SetActiveSource` taken: `by_macro`, the remote held and the macro that shows
-    /// `source`, when one does.
+    /// `SetActiveSource` taken: `by_macro`, the macro that shows `source`, when one does.
     fn choose_source(
         &mut self,
         layout_id: String,
         monitor: String,
         source: String,
-        by_macro: Option<(
-            tokio::sync::OwnedMutexGuard<crate::remote::Service>,
-            (lbm_ipc::remote::Brand, lbm_ipc::remote::Macro),
-        )>,
+        by_macro: Option<(lbm_ipc::remote::Brand, lbm_ipc::remote::Macro)>,
     ) -> Result<serde_json::Value, String> {
+        // A panel that detaches its hidden machines brings a detached source back by
+        // attaching it, and detaches the one it leaves once the switch is done.
+        let outputs = self.world.output_swap(&monitor, &source)?;
+        if let Some(outputs) = &outputs {
+            if self.reconciler.suspended() {
+                return Err("The desktop is suspended; try again once it is back.".into());
+            }
+            // Refused before the choice is taken, rather than given up right after it.
+            let sides = std::iter::once(&outputs.attach)
+                .chain(outputs.detach.iter().map(|hidden| &hidden.side));
+            self.free_for(sides)?;
+        }
+        let brought = by_macro.is_some() || outputs.is_some();
         self.world
-            .set_active_source(&layout_id, &monitor, &source, by_macro.is_some())
+            .set_active_source(&layout_id, &monitor, &source, brought)
             .map(|switch| {
                 eprintln!("[lbm-agent] {monitor} now shows {source}");
                 // Numbered now, not once this machine's DDC/CI has had its go: what
                 // is said meanwhile of an earlier choice is no news about this one.
                 let attempt = self.input_failures.begin(&monitor);
+                let (mut left, shown) = self.overtaken(&monitor, &source);
                 // A panel wired to both machines on two inputs is switched too, away
                 // from the loop: the answer never waits on a monitor. Without a known
                 // input value only the routing follows the choice, which is all a
                 // hardware KVM needs.
-                if let Some(switch) = switch {
-                    self.switch_input(switch, attempt);
-                } else if let Some((remote, (brand, m))) = by_macro {
-                    self.play_source_macro(remote, &monitor, &source, brand, m, attempt);
+                let then = match (switch, by_macro) {
+                    (Some(switch), _) => Showing::Input(Box::new(switch)),
+                    (None, Some((brand, m))) => Showing::Macro(brand, m),
+                    (None, None) => Showing::Nothing,
+                };
+                if let Some(outputs) = outputs {
+                    for hidden in outputs.detach {
+                        if !left.contains(&hidden) {
+                            left.push(hidden);
+                        }
+                    }
+                    let swap = Swap {
+                        monitor: monitor.clone(),
+                        source: source.clone(),
+                        // Overtaken before its switch, a choice never showed: the panel
+                        // still shows what it did before that one.
+                        previous: shown.or(outputs.previous),
+                        attached: None,
+                        detach: left,
+                        then: Some(then),
+                    };
+                    self.swaps.insert(attempt, swap);
+                    self.world.choice_begun(&monitor, &source);
+                    self.attach_output(&monitor, &source, attempt, outputs.attach);
+                } else {
+                    // One overtaken, from before the option was turned off, has nobody
+                    // else to end it.
+                    self.world.choice_ended(&monitor);
+                    self.show_source(&monitor, &source, attempt, then);
                 }
                 // The zone of the panel has changed hands: a running engine must
                 // route it to the machine now shown.
                 self.reload_changed_zones();
                 serde_json::Value::Null
             })
+    }
+
+    /// Drops the choice of `monitor` under way, overtaken by that of `source`. What it had
+    /// still to detach, and what it had attached: hidden too once `source` shows. Then
+    /// the source the panel shows, when that choice had not come to its switch.
+    fn overtaken(&mut self, monitor: &str, source: &str) -> (Vec<Hidden>, Option<String>) {
+        let mut left = Vec::new();
+        let mut shown = None;
+        self.swaps.retain(|_, swap| {
+            if swap.monitor != monitor {
+                return true;
+            }
+            if swap.then.is_some() {
+                shown = swap.previous.take();
+            }
+            left.append(&mut swap.detach);
+            left.extend(swap.attached.take().map(|side| Hidden {
+                source: swap.source.clone(),
+                side,
+            }));
+            false
+        });
+        left.retain(|hidden| hidden.source != source);
+        (left, shown)
+    }
+
+    /// Whether this machine's outputs can be changed now, when `sides` has one of them.
+    fn free_for<'a>(&self, mut sides: impl Iterator<Item = &'a Side>) -> Result<(), String> {
+        if sides.any(|side| matches!(side, Side::Local { .. })) && self.reserve_display().is_none()
+        {
+            return Err(DISPLAYS_BUSY.into());
+        }
+        Ok(())
+    }
+
+    /// `SetDetachWhenHidden`. Turned off, the outputs it had detached are attached again:
+    /// nothing else would, once a choice changes no output.
+    fn set_detach_when_hidden(
+        &mut self,
+        layout_id: &str,
+        monitor: &str,
+        detach: bool,
+    ) -> Result<serde_json::Value, String> {
+        let back = if detach {
+            Vec::new()
+        } else {
+            self.world.hidden_outputs(monitor)
+        };
+        if !back.is_empty() {
+            if self.reconciler.suspended() {
+                return Err("The desktop is suspended; try again once it is back.".into());
+            }
+            self.free_for(back.iter().map(|hidden| &hidden.side))?;
+        }
+        self.world
+            .set_detach_when_hidden(layout_id, monitor, detach)?;
+        for hidden in back {
+            self.change_side(monitor, &hidden.source, hidden.side, true);
+        }
+        Ok(serde_json::Value::Null)
+    }
+
+    /// Makes `monitor` show `source`, whose output is attached, for the choice numbered
+    /// `attempt`.
+    fn show_source(&mut self, monitor: &str, source: &str, attempt: u64, then: Showing) {
+        match then {
+            Showing::Input(switch) => self.switch_input(*switch, attempt),
+            Showing::Macro(brand, m) => self.play_source_macro(monitor, source, brand, m, attempt),
+            // Nothing to switch (a KVM, a monitor that follows the signal): the machine
+            // left goes now.
+            Showing::Nothing => self.detach_hidden(attempt, Left::Done),
+        }
     }
 
     /// `PeerOverlay`: the rulers a frontend wants on a remote's screens, handed to the
@@ -1533,15 +1693,448 @@ impl<W: AgentWorld> Agent<W> {
         });
     }
 
+    /// Attaches the output `side`, which brings `source` to `monitor`, for the choice
+    /// numbered `attempt`; [`Self::attach_ended`] goes on from there.
+    fn attach_output(&mut self, monitor: &str, source: &str, attempt: u64, side: Side) {
+        // What a machine never answered of an earlier choice is not waited for any more.
+        self.attaching
+            .retain(|_, a| !(a.given_up && a.monitor == monitor));
+        self.attaching.insert(
+            attempt,
+            Attaching {
+                monitor: monitor.to_owned(),
+                source: source.to_owned(),
+                side: side.clone(),
+                given_up: false,
+            },
+        );
+        match side {
+            Side::Local { connector } => {
+                eprintln!("[lbm-agent] {monitor}: attaching {connector} here");
+                if let Err(why) =
+                    self.change_local_output(&connector, true, OutputFor::Choice { attempt })
+                {
+                    self.attach_ended(attempt, Err(why));
+                }
+            }
+            Side::Remote {
+                machine_id,
+                display,
+            } => {
+                eprintln!("[lbm-agent] {monitor}: asking {machine_id} to attach {display}");
+                let sent = self
+                    .peers
+                    .as_mut()
+                    .is_some_and(|p| p.set_output(&machine_id, &display, true, Some(attempt)));
+                if !sent {
+                    self.attach_ended(attempt, Err("the multi-PC mode is off".into()));
+                    return;
+                }
+                // Unlinked meanwhile, or too old to know the request: no answer comes.
+                let events = self.vcp_events.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ATTACH_PATIENCE).await;
+                    let _ = events.send(VcpEvent::AttachDue { attempt });
+                });
+            }
+        }
+    }
+
+    /// How attaching an output for the choice numbered `attempt` went: the panel is
+    /// switched, or the choice given up. An output attached for a choice overtaken or
+    /// given up since is hidden, and goes again.
+    fn attach_ended(&mut self, attempt: u64, result: Result<(), String>) {
+        let Some(ended) = self.attaching.remove(&attempt) else {
+            return;
+        };
+        let Attaching {
+            monitor,
+            source,
+            side,
+            given_up,
+        } = ended;
+        if given_up || !self.input_failures.is_latest(&monitor, attempt) {
+            self.swaps.remove(&attempt);
+            if result.is_err() {
+                return;
+            }
+            // It goes with the others once the newer choice shows, or now if it does
+            // already. After one given up it stays: whether the machine the panel went
+            // back to still is there, nobody said.
+            let newer = self.swaps.values_mut().find(|s| s.monitor == monitor);
+            if let Some(newer) = newer {
+                if newer.source != source {
+                    newer.detach.push(Hidden { source, side });
+                }
+            } else if self
+                .shows
+                .get(&monitor)
+                .is_some_and(|shown| self.input_failures.is_latest(&monitor, *shown))
+            {
+                self.hide(&monitor, &source, side);
+            }
+            return;
+        }
+        if let Err(why) = result {
+            return self.attach_failed(&monitor, &source, &why);
+        }
+        let Some(swap) = self.swaps.get_mut(&attempt) else {
+            return;
+        };
+        swap.attached = Some(side);
+        // Asleep, the agent plays nothing on a remote, and a monitor may not answer.
+        if self.reconciler.suspended() {
+            return self.attach_failed(&monitor, &source, "the desktop was suspended meanwhile");
+        }
+        if let Some(then) = swap.then.take() {
+            self.show_source(&monitor, &source, attempt, then);
+        }
+    }
+
+    /// The remote asked to attach its output for the choice numbered `attempt` did not
+    /// answer in time: given up. Should it have done it all the same, its late answer
+    /// has the output detached again ([`Self::attach_ended`]).
+    fn attach_due(&mut self, attempt: u64) {
+        let Some(waited) = self.attaching.get_mut(&attempt) else {
+            return;
+        };
+        waited.given_up = true;
+        let (monitor, source) = (waited.monitor.clone(), waited.source.clone());
+        if self.input_failures.is_latest(&monitor, attempt) {
+            self.attach_failed(
+                &monitor,
+                &source,
+                "the machine did not answer; it may be unlinked, or run an older LittleBigMouse",
+            );
+        }
+        // Whatever became of the panel.
+        if self.swaps.remove(&attempt).is_some() {
+            self.world.choice_ended(&monitor);
+        }
+    }
+
+    /// The output a choice needed could not be attached: nothing is switched nor
+    /// detached, and the choice is given up as a switch nobody could make.
+    fn attach_failed(&mut self, monitor: &str, source: &str, why: &str) {
+        eprintln!("[lbm-agent] {monitor}: the output of {source} could not be attached: {why}");
+        self.input_failures.output_failed(monitor, source, why);
+        self.give_up(monitor, source);
+    }
+
+    /// The choice of `source` on `monitor` could not be made good: the panel is given back
+    /// to what it showed, when a detach waited for the choice, else to the source the rule
+    /// picks when only the switch could have brought `source`. No output is detached, not
+    /// even the one attached for the choice: the machine the panel goes back to may be
+    /// gone since. The next choice detaches it.
+    fn give_up(&mut self, monitor: &str, source: &str) {
+        let attempt = self
+            .swaps
+            .iter()
+            .find_map(|(attempt, swap)| (swap.monitor == monitor).then_some(*attempt));
+        let swap = attempt.and_then(|attempt| self.swaps.remove(&attempt));
+        let previous = swap
+            .as_ref()
+            .and_then(|swap| swap.previous.clone())
+            .filter(|previous| self.world.show_again(monitor, source, previous));
+        let now = match previous {
+            Some(previous) => Some(Some(previous)),
+            None => self.world.switch_failed(monitor, source),
+        };
+        if let Some(now) = now {
+            self.input_failures.restored(monitor, now);
+            self.reload_changed_zones();
+        }
+        self.world.choice_ended(monitor);
+    }
+
+    /// Detaches the output `side` of `source`, unless `monitor` is to show it as things
+    /// are now ([`AgentWorld::hides`]).
+    fn hide(&mut self, monitor: &str, source: &str, side: Side) {
+        if self.world.hides(monitor, source) {
+            self.change_side(monitor, source, side, false);
+        }
+    }
+
+    /// Attaches or detaches the output `side`, which brings `source` to `monitor`; nothing
+    /// waits for it.
+    fn change_side(&mut self, monitor: &str, source: &str, side: Side, attach: bool) {
+        let verb = if attach { "attach" } else { "detach" };
+        match side {
+            Side::Local { connector } => {
+                eprintln!("[lbm-agent] {monitor}: {verb}ing {connector} here");
+                let then = OutputFor::Panel {
+                    monitor: monitor.to_owned(),
+                    source: source.to_owned(),
+                };
+                let started = if self.reconciler.suspended() {
+                    Err("the desktop is suspended".to_owned())
+                } else {
+                    self.change_local_output(&connector, attach, then)
+                };
+                if let Err(error) = started {
+                    eprintln!("[lbm-agent] {monitor}: cannot {verb} {connector}: {error}");
+                }
+            }
+            Side::Remote {
+                machine_id,
+                display,
+            } => {
+                eprintln!("[lbm-agent] {monitor}: asking {machine_id} to {verb} {display}");
+                if let Some(peers) = self.peers.as_mut() {
+                    peers.set_output(&machine_id, &display, attach, None);
+                }
+            }
+        }
+    }
+
+    /// Starts changing this machine's output `connector`, off the event loop: what
+    /// `ChangeOutput` does, but while the engine runs — to the engine, a detach is an
+    /// unplug, which it follows already. How it went comes back to the loop for `then`
+    /// ([`VcpEvent::OutputChanged`]). An error now when it cannot even start.
+    ///
+    /// While another change holds the displays, it waits for them, in the order asked: a
+    /// master asks to attach what it has just asked to detach, and refused, the output
+    /// would stay detached.
+    fn change_local_output(
+        &mut self,
+        connector: &str,
+        attach: bool,
+        then: OutputFor,
+    ) -> Result<(), String> {
+        let free = if self.waiting.is_empty() {
+            self.reserve_display()
+        } else {
+            None
+        };
+        if let Some(reservation) = free {
+            return self.start_output(reservation, connector, attach, then);
+        }
+        self.waiting.push_back(WaitingOutput {
+            connector: connector.to_owned(),
+            attach,
+            then,
+            until: tokio::time::Instant::now() + DISPLAYS_PATIENCE,
+        });
+        if self.waiting.len() == 1 {
+            self.wait_for_displays();
+        }
+        Ok(())
+    }
+
+    /// Waits for the displays for the first change of [`Self::waiting`]
+    /// ([`VcpEvent::DisplaysFree`]).
+    fn wait_for_displays(&self) {
+        let Some(until) = self.waiting.front().map(|w| w.until) else {
+            return;
+        };
+        let (lock, events) = (self.display_lock.clone(), self.vcp_events.clone());
+        tokio::spawn(async move {
+            let free = tokio::time::timeout_at(until, lock.lock_owned()).await.ok();
+            let _ = events.send(VcpEvent::DisplaysFree(free));
+        });
+    }
+
+    /// The displays are free for the change that has waited longest, or its time is up.
+    fn displays_free(&mut self, reservation: Option<Reserved>) {
+        let Some(WaitingOutput {
+            connector,
+            attach,
+            then,
+            ..
+        }) = self.waiting.pop_front()
+        else {
+            return;
+        };
+        // Things may have changed while it waited: the panel may show that output now.
+        let unwanted = !attach
+            && matches!(&then, OutputFor::Panel { monitor, source }
+                if !self.world.hides(monitor, source));
+        if !unwanted {
+            let started = match reservation {
+                None => Err(DISPLAYS_BUSY.to_owned()),
+                Some(_) if self.reconciler.suspended() => {
+                    Err("the desktop is suspended".to_owned())
+                }
+                Some(reservation) => {
+                    self.start_output(reservation, &connector, attach, then.clone())
+                }
+            };
+            if let Err(why) = started {
+                self.output_changed(then, connector, attach, Err(why));
+            }
+        }
+        self.wait_for_displays();
+    }
+
+    /// Starts the change of [`Self::change_local_output`], the displays reserved for it.
+    fn start_output(
+        &mut self,
+        reservation: Reserved,
+        connector: &str,
+        attach: bool,
+        then: OutputFor,
+    ) -> Result<(), String> {
+        use lbm_ipc::displays::Change;
+        let change = if attach {
+            Change::Attach
+        } else {
+            Change::Detach
+        };
+        let job = self.world.change_output_now(connector, change)?;
+        let (moved, events, connector) = (
+            self.moved.clone(),
+            self.vcp_events.clone(),
+            connector.to_owned(),
+        );
+        tokio::spawn(async move {
+            let result = run_job(job).await.map(|_| ());
+            // Even a failed tool may have partially changed the desktop.
+            moved.say();
+            // Before the loop hears of it: what it does next may change an output too.
+            drop(reservation);
+            let _ = events.send(VcpEvent::OutputChanged {
+                then,
+                connector,
+                attach,
+                result,
+            });
+        });
+        Ok(())
+    }
+
+    /// How a change of this machine's output went, for what it was for.
+    fn output_changed(
+        &mut self,
+        then: OutputFor,
+        connector: String,
+        attach: bool,
+        result: Result<(), String>,
+    ) {
+        let verb = if attach { "attach" } else { "detach" };
+        match then {
+            OutputFor::Choice { attempt } => self.attach_ended(attempt, result),
+            OutputFor::Panel { monitor, .. } => match result {
+                Ok(()) => eprintln!("[lbm-agent] {monitor}: {connector} {verb}ed here"),
+                Err(error) => {
+                    eprintln!("[lbm-agent] {monitor}: cannot {verb} {connector}: {error}")
+                }
+            },
+            OutputFor::Master {
+                from,
+                display,
+                request,
+            } => {
+                match &result {
+                    Ok(()) => eprintln!("[lbm-agent] {display} ({connector}) {verb}ed for {from}"),
+                    Err(error) => {
+                        eprintln!("[lbm-agent] {from} asked to {verb} {display}: {error}")
+                    }
+                }
+                if let Some(peers) = self.peers.as_mut() {
+                    peers.output_set(&from, &display, attach, request, result.err());
+                }
+            }
+        }
+    }
+
+    /// The switch numbered `attempt` went well: the output of the machine left, when its
+    /// panel detaches its hidden machines, goes — unless the panel was chosen again since.
+    /// Found on the input wanted, the panel may still show a machine whose input is that
+    /// one or is not known; written, it shows the machine whose input that is, should two
+    /// have it. Those keep their outputs.
+    fn detach_hidden(&mut self, attempt: u64, how: Left) {
+        let Some(swap) = self.swaps.remove(&attempt) else {
+            return;
+        };
+        if !self.input_failures.is_latest(&swap.monitor, attempt) {
+            return;
+        }
+        self.world.choice_ended(&swap.monitor);
+        self.shows.insert(swap.monitor.clone(), attempt);
+        for left in swap.detach {
+            let apart = self.world.inputs_apart(&swap.source, &left.source);
+            let gone = match how {
+                Left::Done => true,
+                Left::Written => apart != Some(false),
+                Left::Found => apart == Some(true),
+            };
+            if gone {
+                self.hide(&swap.monitor, &left.source, left.side);
+            } else {
+                eprintln!(
+                    "[lbm-agent] {}: {} is not detached: its input is not known to be another than that of {}",
+                    swap.monitor, left.source, swap.source
+                );
+            }
+        }
+    }
+
+    /// This machine's master asks for its output to `display` to be attached or detached.
+    fn output_asked(&mut self, from: String, display: String, attach: bool, request: Option<u64>) {
+        let then = OutputFor::Master {
+            from: from.clone(),
+            display: display.clone(),
+            request,
+        };
+        let started = if self.reconciler.suspended() {
+            Err("the desktop is suspended".to_owned())
+        } else {
+            self.world
+                .display_connector(&display)
+                .and_then(|connector| self.change_local_output(&connector, attach, then))
+        };
+        // Started: answered once done. Not even started: answered now.
+        if let Err(error) = started {
+            eprintln!("[lbm-agent] {from} asked to change {display}: {error}");
+            if let Some(peers) = self.peers.as_mut() {
+                peers.output_set(&from, &display, attach, request, Some(error));
+            }
+        }
+    }
+
+    /// A remote says how the `SetOutput` this machine sent it went.
+    fn remote_output_set(
+        &mut self,
+        from: String,
+        display: String,
+        attach: bool,
+        request: Option<u64>,
+        error: Option<String>,
+    ) {
+        match &error {
+            None => eprintln!(
+                "[lbm-agent] {from} {}ed {display}",
+                if attach { "attach" } else { "detach" }
+            ),
+            Some(error) => eprintln!("[lbm-agent] {from} could not change {display}: {error}"),
+        }
+        // Only the machine asked, about the output it was asked for, answers a choice.
+        let asked = Side::Remote {
+            machine_id: from,
+            display,
+        };
+        if let Some(attempt) =
+            request.filter(|r| attach && self.attaching.get(r).is_some_and(|a| a.side == asked))
+        {
+            self.attach_ended(attempt, error.map_or(Ok(()), Err));
+        }
+    }
+
+    /// Plays the macro that shows `source` on `monitor`. A network remote taken by another
+    /// command since the choice fails it: nothing is mixed into that command.
     fn play_source_macro(
         &mut self,
-        mut remote: tokio::sync::OwnedMutexGuard<crate::remote::Service>,
         monitor: &str,
         source: &str,
         brand: lbm_ipc::remote::Brand,
         m: lbm_ipc::remote::Macro,
         attempt: u64,
     ) {
+        let free = self.remote.clone().and_then(|r| r.try_lock_owned().ok());
+        let Some(mut remote) = free else {
+            let busy = Err("a network remote is busy; try again when it finishes".to_owned());
+            return self.macro_played(monitor, source, &m.name, attempt, busy);
+        };
         eprintln!(
             "[lbm-agent] switching {monitor} to {source} with the remote macro \"{}\"",
             m.name
@@ -1584,14 +2177,14 @@ impl<W: AgentWorld> Agent<W> {
             return;
         }
         match result {
-            Ok(()) => eprintln!("[lbm-agent] {monitor}: macro \"{name}\" played for {source}"),
+            Ok(()) => {
+                eprintln!("[lbm-agent] {monitor}: macro \"{name}\" played for {source}");
+                self.detach_hidden(attempt, Left::Done);
+            }
             Err(why) => {
                 eprintln!("[lbm-agent] {monitor}: macro \"{name}\" for {source} failed: {why}");
                 // A choice that only the macro could have made good is given up.
-                if let Some(now) = self.world.switch_failed(monitor, source) {
-                    self.input_failures.restored(monitor, now);
-                    self.reload_changed_zones();
-                }
+                self.give_up(monitor, source);
             }
         }
     }
@@ -1609,9 +2202,13 @@ impl<W: AgentWorld> Agent<W> {
         let request = Some(attempt);
         match outcome {
             Outcome::AlreadyShown => {
-                eprintln!("[lbm-agent] {monitor} already shows input {value:#04x}")
+                eprintln!("[lbm-agent] {monitor} already shows input {value:#04x}");
+                self.detach_hidden(attempt, Left::Found);
             }
-            Outcome::Written => eprintln!("[lbm-agent] {monitor} switched to input {value:#04x}"),
+            Outcome::Written => {
+                eprintln!("[lbm-agent] {monitor} switched to input {value:#04x}");
+                self.detach_hidden(attempt, Left::Written);
+            }
             Outcome::Ask(ask, why) => {
                 eprintln!(
                     "[lbm-agent] {monitor} cannot be switched from here ({why}): asking {}",
@@ -1623,9 +2220,31 @@ impl<W: AgentWorld> Agent<W> {
                     .is_some_and(|p| p.select_input(&ask.machine_id, &ask.display, value, request));
                 if !sent {
                     self.switch_given_up(&switch, &format!("{why}; the multi-PC mode is off"));
+                } else if self.swaps.contains_key(&attempt) {
+                    // Asleep or unlinked meanwhile: no answer comes, and the choice must
+                    // not stay under way.
+                    let events = self.vcp_events.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SWITCH_PATIENCE).await;
+                        let _ = events.send(VcpEvent::SwitchDue {
+                            from: ask.machine_id,
+                            display: ask.display,
+                            value,
+                            attempt,
+                        });
+                    });
                 }
             }
             Outcome::Failed(why) => self.switch_given_up(&switch, &why),
+        }
+    }
+
+    /// The remote asked to switch a panel for the choice numbered `attempt` had its time:
+    /// as if it had said it could not, unless it answered.
+    fn switch_due(&mut self, from: String, display: String, value: u16, attempt: u64) {
+        if self.input_failures.awaits(&from, attempt) {
+            let why = "the machine did not answer; it may be asleep or unlinked";
+            self.remote_switched(from, display, value, Some(attempt), false, Some(why.into()));
         }
     }
 
@@ -1642,10 +2261,7 @@ impl<W: AgentWorld> Agent<W> {
 
     /// A choice that only the switch could have made good is given up.
     fn abandon(&mut self, switch: &InputSwitch) {
-        if let Some(now) = self.world.switch_failed(&switch.monitor, &switch.source) {
-            self.input_failures.restored(&switch.monitor, now);
-            self.reload_changed_zones();
-        }
+        self.give_up(&switch.monitor, &switch.source);
     }
 
     /// This machine's master asks for one of its monitors to be switched.
@@ -1654,7 +2270,7 @@ impl<W: AgentWorld> Agent<W> {
             Ok(target) => target,
             Err(error) => {
                 eprintln!("[lbm-agent] {from} asked to switch {display}: {error}");
-                self.tell_master_switched(&from, &display, value, request, Some(error));
+                self.tell_master_switched(&from, &display, value, request, false, Some(error));
                 return;
             }
         };
@@ -1685,6 +2301,7 @@ impl<W: AgentWorld> Agent<W> {
         request: Option<u64>,
         result: Result<bool, String>,
     ) {
+        let wrote = result == Ok(true);
         let error = match result {
             Ok(true) => {
                 eprintln!("[lbm-agent] {display} switched to input {value:#04x}");
@@ -1701,7 +2318,7 @@ impl<W: AgentWorld> Agent<W> {
                 Some(error)
             }
         };
-        self.tell_master_switched(&from, &display, value, request, error);
+        self.tell_master_switched(&from, &display, value, request, wrote, error);
     }
 
     fn tell_master_switched(
@@ -1710,10 +2327,11 @@ impl<W: AgentWorld> Agent<W> {
         display: &str,
         value: u16,
         request: Option<u64>,
+        wrote: bool,
         error: Option<String>,
     ) {
         if let Some(peers) = &mut self.peers {
-            peers.input_switched(from, display, value, request, error);
+            peers.input_switched(from, display, value, request, wrote, error);
         }
     }
 
@@ -1724,9 +2342,12 @@ impl<W: AgentWorld> Agent<W> {
         display: String,
         value: u16,
         request: Option<u64>,
+        wrote: bool,
         error: Option<String>,
     ) {
         let failed = error.clone();
+        // Of a machine not asked, or no more: nothing is detached for it.
+        let awaited = request.filter(|r| self.input_failures.awaits(&from, *r));
         match self.input_failures.answered(&from, request, error) {
             Some(switch) => {
                 eprintln!(
@@ -1737,7 +2358,11 @@ impl<W: AgentWorld> Agent<W> {
                 self.abandon(&switch);
             }
             None if failed.is_none() => {
-                eprintln!("[lbm-agent] {from} switched {display} to input {value:#04x}")
+                eprintln!("[lbm-agent] {from} switched {display} to input {value:#04x}");
+                if let Some(attempt) = awaited {
+                    let left = if wrote { Left::Written } else { Left::Found };
+                    self.detach_hidden(attempt, left);
+                }
             }
             None => {}
         }
@@ -2325,9 +2950,14 @@ impl<W: AgentWorld> Agent<W> {
             self.publish();
             if self.quitting {
                 // What is queued for the loop may hold the displays (a probe back, a
-                // Start ready, a commit): dropped with its reservation, and anything
-                // sent later is dropped at the send.
-                drop((freshened.take(), started.take(), commits.take()));
+                // Start ready, a commit, an output's change that waited): dropped with its
+                // reservation, and anything sent later is dropped at the send.
+                drop((
+                    freshened.take(),
+                    started.take(),
+                    commits.take(),
+                    vcp_events.take(),
+                ));
                 self.leave().await;
                 return;
             }
@@ -2434,8 +3064,14 @@ impl<W: AgentWorld> Agent<W> {
                         Some(Notice::SelectInput { from, display, value, request }) => {
                             self.select_input(from, display, value, request)
                         }
-                        Some(Notice::InputSwitched { from, display, value, request, error }) => {
-                            self.remote_switched(from, display, value, request, error)
+                        Some(Notice::InputSwitched { from, display, value, request, wrote, error }) => {
+                            self.remote_switched(from, display, value, request, wrote, error)
+                        }
+                        Some(Notice::SetOutput { from, display, attach, request }) => {
+                            self.output_asked(from, display, attach, request)
+                        }
+                        Some(Notice::OutputSet { from, display, attach, request, error }) => {
+                            self.remote_output_set(from, display, attach, request, error)
                         }
                         Some(Notice::OverlayInput { from, input }) => {
                             self.peer_overlay_input(&from, &input)
@@ -2456,6 +3092,14 @@ impl<W: AgentWorld> Agent<W> {
                         }
                         Some(VcpEvent::Switched { switch, attempt, outcome }) => {
                             self.input_switched(*switch, attempt, outcome)
+                        }
+                        Some(VcpEvent::OutputChanged { then, connector, attach, result }) => {
+                            self.output_changed(then, connector, attach, result)
+                        }
+                        Some(VcpEvent::DisplaysFree(free)) => self.displays_free(free),
+                        Some(VcpEvent::AttachDue { attempt }) => self.attach_due(attempt),
+                        Some(VcpEvent::SwitchDue { from, display, value, attempt }) => {
+                            self.switch_due(from, display, value, attempt)
                         }
                         Some(VcpEvent::Played { monitor, source, name, attempt, result }) => {
                             self.macro_played(&monitor, &source, &name, attempt, result)
@@ -3024,6 +3668,91 @@ struct Started {
     reserved: Reserved,
 }
 
+/// How long a remote has to attach its output before the choice that needs it is given
+/// up: a desktop environment takes seconds to bring a screen back.
+const ATTACH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a change of this machine's output waits for another display change: less than
+/// a master waits for its answer ([`ATTACH_PATIENCE`]).
+const DISPLAYS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a remote has to switch a panel's input, for a choice that detaches the
+/// machines hidden: DDC/CI takes seconds, and waits for what else is asked of it.
+const SWITCH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What tells that a panel left the machines it showed ([`Agent::detach_hidden`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// All there was to do was done: a macro played, or nothing to switch.
+    Done,
+    /// Another input was written.
+    Written,
+    /// The monitor was only found on the input wanted, or may have been.
+    Found,
+}
+
+/// A choice of a panel that detaches its hidden machines, under way.
+struct Swap {
+    monitor: String,
+    /// The source chosen.
+    source: String,
+    /// The source the panel showed before.
+    previous: Option<String>,
+    /// Its output, once attached for this choice.
+    attached: Option<Side>,
+    /// What goes once the panel shows `source`: the source left, and what a choice
+    /// overtaken by this one had still to detach or had attached.
+    detach: Vec<Hidden>,
+    /// How the panel is made to show `source`: taken once its output is attached.
+    then: Option<Showing>,
+}
+
+/// An output being attached to bring `source` to `monitor`.
+struct Attaching {
+    monitor: String,
+    source: String,
+    side: Side,
+    /// Not waited for any more.
+    given_up: bool,
+}
+
+/// How a panel is made to show the source chosen.
+enum Showing {
+    /// Its input written over DDC/CI.
+    Input(Box<InputSwitch>),
+    /// A macro of its network remote. The remote is not held meanwhile: a newer choice,
+    /// of any panel, may need it.
+    Macro(lbm_ipc::remote::Brand, lbm_ipc::remote::Macro),
+    /// It follows by itself, or by a KVM.
+    Nothing,
+}
+
+/// A change of this machine's output waiting for the displays
+/// ([`Agent::change_local_output`]).
+struct WaitingOutput {
+    connector: String,
+    attach: bool,
+    then: OutputFor,
+    /// Given up then.
+    until: tokio::time::Instant,
+}
+
+/// What a change of this machine's output is for (`crate::output_swap`).
+#[derive(Clone)]
+enum OutputFor {
+    /// Attached for the choice numbered `attempt`.
+    Choice { attempt: u64 },
+    /// `source`, detached from `monitor`, which shows another machine, or attached to it
+    /// again.
+    Panel { monitor: String, source: String },
+    /// This machine's master `from` asked for it (`SetOutput`), numbered `request`.
+    Master {
+        from: String,
+        display: String,
+        request: Option<u64>,
+    },
+}
+
 /// Says a display change a job made, and counts it.
 #[derive(Clone)]
 struct DisplaysMoved {
@@ -3091,5 +3820,702 @@ mod tests {
             unavailable_now(Some(default), Some("  ")).as_deref(),
             Some(default)
         );
+    }
+}
+
+/// The order of a choice at a panel that detaches its hidden machines: attach, switch,
+/// detach (`crate::output_swap`).
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+    use crate::output_swap::OutputSwap;
+    use crate::reconcile::{LayoutState, World};
+    use lbm_ipc::displays::Change;
+
+    /// A panel with a source here ("here", on DP-3) and others elsewhere, detaching those
+    /// it does not show.
+    #[derive(Default)]
+    struct Desk {
+        shown: String,
+        plan: Option<OutputSwap>,
+        under_way: Option<String>,
+        /// Whether the inputs of its sources differ, when known.
+        apart: Option<bool>,
+        /// What the option has detached.
+        gone: Vec<Hidden>,
+        /// Whether its source here is attached by a tool that fails.
+        fails: bool,
+        /// The changes of this machine's outputs, in order.
+        changes: Vec<(String, Change)>,
+        /// How many times the outputs were put back, on the way out.
+        restored: usize,
+    }
+    impl World for Desk {
+        fn display_signature(&mut self) -> String {
+            String::new()
+        }
+        fn rebuild_layout(&mut self) {}
+        fn layout(&self) -> Option<LayoutState> {
+            None
+        }
+        fn set_enabled(&mut self, _: bool) {}
+    }
+    impl AgentWorld for Desk {
+        fn zones(&self) -> Option<(String, bool)> {
+            None
+        }
+        fn desktop(&self) -> Option<lbm_ipc::protocol::Desktop> {
+            None
+        }
+        fn save_enabled(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn save_layout(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn output_swap(&self, _: &str, _: &str) -> Result<Option<OutputSwap>, String> {
+            Ok(self.plan.clone())
+        }
+        fn show_again(&mut self, _: &str, source: &str, previous: &str) -> bool {
+            assert_eq!(self.shown, source);
+            self.shown = previous.to_owned();
+            true
+        }
+        fn hidden_outputs(&self, _: &str) -> Vec<Hidden> {
+            self.gone.clone()
+        }
+        fn choice_begun(&mut self, _: &str, source: &str) {
+            self.under_way = Some(source.to_owned());
+        }
+        fn choice_ended(&mut self, _: &str) {
+            self.under_way = None;
+        }
+        fn inputs_apart(&self, _: &str, _: &str) -> Option<bool> {
+            self.apart
+        }
+        fn set_detach_when_hidden(&mut self, _: &str, _: &str, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn hides(&self, _: &str, source: &str) -> bool {
+            self.shown != source
+        }
+        fn set_active_source(
+            &mut self,
+            _: &str,
+            _: &str,
+            source: &str,
+            _: bool,
+        ) -> Result<Option<InputSwitch>, String> {
+            self.shown = source.to_owned();
+            Ok(None)
+        }
+        fn display_connector(&self, _: &str) -> Result<String, String> {
+            Ok("DP-3".into())
+        }
+        fn restore_after_engine(&mut self) -> Option<crate::world::GapJob> {
+            self.restored += 1;
+            None
+        }
+        fn change_output_now(
+            &mut self,
+            connector: &str,
+            change: Change,
+        ) -> Result<crate::world::Job<lbm_ipc::displays::Outputs>, String> {
+            self.changes.push((connector.to_owned(), change));
+            crate::world::done(if self.fails {
+                Err("the tool failed".into())
+            } else {
+                Ok(crate::displays::outputs(
+                    lbm_display::linux::Backend::KScreen,
+                    Vec::new(),
+                ))
+            })
+        }
+    }
+
+    fn agent(world: Desk) -> Agent<Desk> {
+        let dir = tempfile::tempdir().unwrap();
+        let (hook, _) = HookClient::spawn(dir.path().join("nobody").display().to_string());
+        let (inputs, _) = tokio::sync::mpsc::unbounded_channel();
+        Agent::new(world, Default::default(), hook, inputs)
+    }
+
+    fn local() -> Side {
+        Side::Local {
+            connector: "DP-3".into(),
+        }
+    }
+    fn laptop() -> Side {
+        Side::Remote {
+            machine_id: "laptop".into(),
+            display: "P".into(),
+        }
+    }
+    fn hidden(source: &str, side: Side) -> Hidden {
+        Hidden {
+            source: source.into(),
+            side,
+        }
+    }
+    fn choose(agent: &mut Agent<Desk>, source: &str, plan: Option<OutputSwap>) {
+        agent.world.plan = plan;
+        agent
+            .choose_source("l".into(), "PHL".into(), source.into(), None)
+            .expect("taken");
+    }
+    /// The choice of "there", its output attached by the laptop, as if just asked: these
+    /// agents have no peer to ask.
+    fn asked_the_laptop(agent: &mut Agent<Desk>) -> u64 {
+        choose(agent, "there", None);
+        let attempt = agent.input_failures.begin("PHL");
+        agent.swaps.insert(
+            attempt,
+            Swap {
+                monitor: "PHL".into(),
+                source: "there".into(),
+                previous: Some("here".into()),
+                attached: None,
+                detach: vec![hidden("here", local())],
+                then: Some(Showing::Nothing),
+            },
+        );
+        agent.attaching.insert(
+            attempt,
+            Attaching {
+                monitor: "PHL".into(),
+                source: "there".into(),
+                side: laptop(),
+                given_up: false,
+            },
+        );
+        attempt
+    }
+    async fn output_done(agent: &mut Agent<Desk>) {
+        let event = agent.vcp_events_rx.as_mut().unwrap().recv();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), event)
+            .await
+            .expect("an output changes");
+        let Some(VcpEvent::OutputChanged {
+            then,
+            connector,
+            attach,
+            result,
+        }) = event
+        else {
+            panic!("an output's change");
+        };
+        agent.output_changed(then, connector, attach, result);
+    }
+    fn detached() -> Vec<(String, Change)> {
+        vec![("DP-3".to_owned(), Change::Detach)]
+    }
+
+    #[tokio::test]
+    async fn the_source_left_is_detached_only_once_the_one_chosen_is_attached() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        assert!(agent.world.changes.is_empty());
+        // Neither another machine, nor another output, nor a detach answers it.
+        for (from, display, attach) in [
+            ("desk", "P", true),
+            ("laptop", "Q", true),
+            ("laptop", "P", false),
+        ] {
+            agent.remote_output_set(from.into(), display.into(), attach, Some(attempt), None);
+            assert!(agent.world.changes.is_empty());
+        }
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        assert_eq!(agent.world.changes, detached());
+        assert!(agent.swaps.is_empty() && agent.attaching.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attach_that_fails_gives_the_choice_up_and_detaches_nothing() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        let error = Some("no such output".to_owned());
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), error);
+        assert!(agent.world.changes.is_empty());
+        assert_eq!(agent.world.shown, "here");
+        let failures = agent.input_failures.current();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].error, "no such output");
+        assert_eq!(failures[0].source, "there");
+        assert!(agent.swaps.is_empty() && agent.attaching.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_does_not_answer_is_not_waited_for_for_ever() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        agent.attach_due(attempt);
+        assert_eq!(agent.world.shown, "here");
+        assert!(agent.world.changes.is_empty());
+        assert_eq!(agent.input_failures.current().len(), 1);
+        // It had done it after all: the panel is not switched, nothing here is detached.
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        assert_eq!(agent.world.shown, "here");
+        assert!(agent.world.changes.is_empty());
+        assert!(agent.attaching.is_empty());
+
+        // Answered in time, the end of the wait changes nothing.
+        let attempt = asked_the_laptop(&mut agent);
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        agent.attach_due(attempt);
+        assert!(agent.input_failures.current().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_output_attached_for_a_choice_overtaken_goes_again() {
+        let mut agent = agent(Desk::default());
+        let back = OutputSwap {
+            attach: local(),
+            detach: vec![],
+            previous: Some("there".into()),
+        };
+        choose(&mut agent, "here", Some(back));
+        let attempt = asked_the_laptop(&mut agent);
+        output_done(&mut agent).await;
+        assert_eq!(agent.world.changes.len(), 1, "the laptop has not answered");
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        output_done(&mut agent).await;
+        assert_eq!(
+            agent.world.changes,
+            [
+                ("DP-3".to_owned(), Change::Attach),
+                ("DP-3".to_owned(), Change::Detach)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_attached_for_a_choice_made_again_since_stays() {
+        let mut agent = agent(Desk::default());
+        let back = OutputSwap {
+            attach: local(),
+            detach: vec![],
+            previous: Some("there".into()),
+        };
+        choose(&mut agent, "here", Some(back));
+        choose(&mut agent, "there", None);
+        choose(&mut agent, "here", None);
+        output_done(&mut agent).await;
+        assert_eq!(agent.world.changes, [("DP-3".to_owned(), Change::Attach)]);
+    }
+
+    #[tokio::test]
+    async fn a_choice_waits_for_its_output_before_anything_else() {
+        let mut agent = agent(Desk::default());
+        let other = Side::Local {
+            connector: "DP-1".into(),
+        };
+        let swap = OutputSwap {
+            attach: local(),
+            detach: vec![hidden("there", other)],
+            previous: Some("there".into()),
+        };
+        choose(&mut agent, "here", Some(swap));
+        let attach = ("DP-3".to_owned(), Change::Attach);
+        assert_eq!(agent.world.changes, std::slice::from_ref(&attach));
+        assert_eq!(agent.world.under_way.as_deref(), Some("here"));
+        assert!(agent.swaps.values().all(|swap| swap.then.is_some()));
+        output_done(&mut agent).await;
+        let detach = ("DP-1".to_owned(), Change::Detach);
+        assert_eq!(agent.world.changes, [attach, detach]);
+        assert_eq!(agent.world.under_way, None);
+    }
+
+    /// Asked to switch to the laptop's input, which is asked for it in turn.
+    fn asked_to_switch(agent: &mut Agent<Desk>) -> (u64, InputSwitch) {
+        let attempt = asked_the_laptop(agent);
+        agent.swaps.get_mut(&attempt).unwrap().then = None;
+        let switch = InputSwitch {
+            monitor: "PHL".into(),
+            source: "there".into(),
+            value: 0x0f,
+            local: Err("no DDC/CI".into()),
+            remote: None,
+        };
+        (attempt, switch)
+    }
+
+    #[tokio::test]
+    async fn an_input_found_shown_detaches_only_a_machine_known_to_be_on_another() {
+        for apart in [None, Some(false), Some(true)] {
+            let expected = |detaches| if detaches { detached() } else { vec![] };
+            let (found, written) = (
+                expected(apart == Some(true)),
+                expected(apart != Some(false)),
+            );
+            let desk = || Desk {
+                apart,
+                ..Default::default()
+            };
+            let mut agent = agent(desk());
+            let (attempt, switch) = asked_to_switch(&mut agent);
+            agent.input_switched(switch, attempt, Outcome::AlreadyShown);
+            assert_eq!(agent.world.changes, found, "{apart:?}, found here");
+
+            for (wrote, expected) in [(false, &found), (true, &written)] {
+                let mut agent = self::agent(desk());
+                let attempt = asked_to_switch_there(&mut agent);
+                agent.remote_switched(
+                    "laptop".into(),
+                    "P".into(),
+                    0x0f,
+                    Some(attempt),
+                    wrote,
+                    None,
+                );
+                assert_eq!(&agent.world.changes, expected, "{apart:?}, there: {wrote}");
+            }
+
+            // Written, the panel has moved: to the machine left, if that is its input.
+            let mut agent = self::agent(desk());
+            let (attempt, switch) = asked_to_switch(&mut agent);
+            agent.input_switched(switch, attempt, Outcome::Written);
+            assert_eq!(agent.world.changes, written, "{apart:?}, written here");
+        }
+    }
+
+    /// Asked to switch, and the laptop in turn, which has not answered.
+    fn asked_to_switch_there(agent: &mut Agent<Desk>) -> u64 {
+        let (attempt, switch) = asked_to_switch(agent);
+        let ask = input_switch::RemoteAsk {
+            machine_id: "laptop".into(),
+            display: "P".into(),
+        };
+        let asked = Outcome::Ask(ask, "no DDC/CI".into());
+        assert!(agent.input_failures.switched(&switch, attempt, &asked));
+        attempt
+    }
+
+    #[tokio::test]
+    async fn a_switch_never_answered_is_given_up() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_to_switch_there(&mut agent);
+        agent.switch_due("laptop".into(), "P".into(), 0x0f, attempt);
+        assert_eq!(agent.world.shown, "here");
+        assert!(agent.world.changes.is_empty() && agent.swaps.is_empty());
+        let failures = agent.input_failures.current();
+        assert_eq!(failures[0].remote.as_deref(), Some("laptop"));
+
+        // Answered in time, the end of the wait changes nothing.
+        let attempt = asked_to_switch_there(&mut agent);
+        let laptop = || ("laptop".to_owned(), "P".to_owned());
+        let (from, display) = laptop();
+        agent.remote_switched(from, display, 0x0f, Some(attempt), true, None);
+        let (from, display) = laptop();
+        agent.switch_due(from, display, 0x0f, attempt);
+        assert_eq!(agent.world.shown, "there");
+        assert!(agent.input_failures.current().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_choice_made_once_the_option_is_off_ends_the_one_under_way() {
+        let mut agent = agent(Desk::default());
+        let swap = OutputSwap {
+            attach: local(),
+            detach: vec![],
+            previous: Some("there".into()),
+        };
+        choose(&mut agent, "here", Some(swap));
+        assert_eq!(agent.world.under_way.as_deref(), Some("here"));
+        choose(&mut agent, "there", None);
+        assert_eq!(agent.world.under_way, None);
+        output_done(&mut agent).await;
+        assert_eq!(agent.world.under_way, None);
+        assert_eq!(agent.world.shown, "there");
+        // Nothing tells that "there" shows: what was attached stays.
+        assert_eq!(agent.world.changes, [("DP-3".to_owned(), Change::Attach)]);
+    }
+
+    #[tokio::test]
+    async fn an_output_attached_late_goes_once_the_newer_choice_shows() {
+        let mut agent = agent(Desk::default());
+        let back = OutputSwap {
+            attach: local(),
+            detach: vec![],
+            previous: Some("there".into()),
+        };
+        choose(&mut agent, "here", Some(back));
+        let attempt = asked_the_laptop(&mut agent);
+        // Known to the newer choice only by its late attach.
+        agent.swaps.get_mut(&attempt).unwrap().detach.clear();
+        output_done(&mut agent).await;
+        assert_eq!(agent.world.changes.len(), 1);
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        assert_eq!(agent.world.changes[1..], detached());
+    }
+
+    #[tokio::test]
+    async fn a_source_the_panel_shows_again_meanwhile_keeps_its_output() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        // A rebuild gave the panel back to this machine.
+        agent.world.shown = "here".into();
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        assert!(agent.world.changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_an_overtaken_choice_had_to_detach_goes_with_the_next() {
+        let mut agent = agent(Desk::default());
+        let third = Side::Local {
+            connector: "DP-9".into(),
+        };
+        let swap = |source: &str| OutputSwap {
+            attach: third.clone(),
+            detach: vec![],
+            previous: Some(source.into()),
+        };
+        // "here" was to go once "there" shows; a third source is chosen meanwhile.
+        asked_the_laptop(&mut agent);
+        choose(&mut agent, "third", Some(swap("there")));
+        let (_, waiting) = agent.swaps.iter().next().expect("under way");
+        assert_eq!(waiting.previous.as_deref(), Some("here"), "still shown");
+        output_done(&mut agent).await;
+        let attach = ("DP-9".to_owned(), Change::Attach);
+        let detach = ("DP-3".to_owned(), Change::Detach);
+        assert_eq!(agent.world.changes, [attach.clone(), detach]);
+        output_done(&mut agent).await;
+
+        // Chosen again itself, it stays.
+        agent.world.changes.clear();
+        asked_the_laptop(&mut agent);
+        choose(&mut agent, "here", Some(swap("there")));
+        assert!(agent.swaps.values().all(|swap| swap.detach.is_empty()));
+        output_done(&mut agent).await;
+        assert_eq!(agent.world.changes, [attach]);
+    }
+
+    #[tokio::test]
+    async fn asleep_nothing_goes_on_once_the_output_is_attached() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        agent
+            .reconciler
+            .handle(Input::Hook(HookEvent::Suspended), &mut agent.world);
+        agent.remote_output_set("laptop".into(), "P".into(), true, Some(attempt), None);
+        assert_eq!(agent.world.shown, "here");
+        assert!(agent.world.changes.is_empty());
+        assert!(agent.swaps.is_empty());
+        assert_eq!(agent.input_failures.current().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_no_switch_asked_detaches_nothing() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        agent.remote_switched("laptop".into(), "P".into(), 0x11, Some(attempt), true, None);
+        assert!(agent.world.changes.is_empty());
+        assert_eq!(agent.swaps.len(), 1, "still waiting for its output");
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_for_a_panel_gone_meanwhile() {
+        let mut agent = agent(Desk::default());
+        let attempt = asked_the_laptop(&mut agent);
+        // The panel left the layout meanwhile.
+        agent.input_failures.retain(|_| false);
+        agent.attach_due(attempt);
+        assert!(agent.swaps.is_empty());
+        assert!(agent.input_failures.current().is_empty());
+    }
+
+    /// The network remote serves every panel: a choice that waits for its output leaves it
+    /// to a newer one, and takes it again to play its macro.
+    #[tokio::test]
+    async fn a_choice_that_waits_for_its_output_leaves_the_network_remote_free() {
+        let dir = tempfile::tempdir().unwrap();
+        for busy in [false, true] {
+            let mut agent = agent(Desk::default()).with_remote_config(dir.path().join("none"));
+            choose(&mut agent, "there", None);
+            agent.world.plan = Some(OutputSwap {
+                attach: local(),
+                detach: vec![hidden("there", laptop())],
+                previous: Some("there".into()),
+            });
+            let m = lbm_ipc::remote::Macro {
+                id: "1".into(),
+                name: "to here".into(),
+                sequence: "KEY_SOURCE".into(),
+            };
+            let by_macro = Some((lbm_ipc::remote::Brand::Samsung, m));
+            agent
+                .choose_source("l".into(), "PHL".into(), "here".into(), by_macro)
+                .expect("taken");
+            let remote = agent.remote.clone().unwrap();
+            let other = remote.clone().try_lock_owned().expect("free meanwhile");
+            if busy {
+                output_done(&mut agent).await;
+                assert_eq!(agent.world.shown, "there", "given up");
+                let failures = agent.input_failures.current();
+                assert!(failures[0].error.contains("busy"), "{}", failures[0].error);
+                assert!(agent.swaps.is_empty());
+                continue;
+            }
+            drop(other);
+            output_done(&mut agent).await;
+            assert!(remote.try_lock().is_err(), "held while the macro plays");
+            let event = agent.vcp_events_rx.as_mut().unwrap().recv().await;
+            assert!(matches!(event, Some(VcpEvent::Played { .. })));
+        }
+    }
+
+    /// The displays said free for the first change that waits, or its time up.
+    async fn displays_freed(agent: &mut Agent<Desk>) {
+        let event = agent.vcp_events_rx.as_mut().unwrap().recv().await;
+        let Some(VcpEvent::DisplaysFree(free)) = event else {
+            panic!("the displays");
+        };
+        agent.displays_free(free);
+    }
+
+    /// A master that detached this machine's output has it attached again before the detach
+    /// is over: both are done, in that order.
+    #[tokio::test]
+    async fn what_a_master_asks_waits_for_the_change_under_way() {
+        let mut agent = agent(Desk::default());
+        let ask = |agent: &mut Agent<Desk>, attach| {
+            agent.output_asked("desk".into(), "P".into(), attach, None);
+        };
+        let held = agent.reserve_display();
+        ask(&mut agent, false);
+        ask(&mut agent, true);
+        assert!(agent.world.changes.is_empty());
+        drop(held);
+        // One asked now does not overtake them, the displays free or not.
+        ask(&mut agent, false);
+        assert!(agent.world.changes.is_empty());
+        for _ in 0..3 {
+            displays_freed(&mut agent).await;
+            output_done(&mut agent).await;
+        }
+        let changes: Vec<Change> = agent.world.changes.iter().map(|(_, c)| *c).collect();
+        assert_eq!(changes, [Change::Detach, Change::Attach, Change::Detach]);
+        assert!(agent.waiting.is_empty());
+        ask(&mut agent, true);
+        assert_eq!(agent.world.changes.len(), 4, "at once, nothing waiting");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_does_not_wait_for_the_displays_for_ever() {
+        let mut agent = agent(Desk::default());
+        let held = agent.reserve_display();
+        agent.output_asked("desk".into(), "P".into(), false, None);
+        displays_freed(&mut agent).await;
+        assert!(agent.world.changes.is_empty() && agent.waiting.is_empty());
+        drop(held);
+        assert!(agent.reserve_display().is_some(), "nothing holds them");
+    }
+
+    /// The change that waits gets the displays before the way out does, and nobody is left
+    /// to make it: it lets them go, and the outputs are put back.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_that_waits_does_not_hold_the_way_out() {
+        let mut agent = agent(Desk::default());
+        let held = agent.reserve_display();
+        agent.output_asked("desk".into(), "P".into(), false, None);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            drop(held);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (_, signals) = HookClient::spawn(dir.path().join("nobody").display().to_string());
+        let (_inputs, inputs) = tokio::sync::mpsc::unbounded_channel();
+        let began = tokio::time::Instant::now();
+        agent.run(signals, inputs, std::future::ready(())).await;
+        assert!(began.elapsed() < agent.quit_deadline, "waited in vain");
+        assert!(agent.world.changes.is_empty());
+        assert_eq!(agent.world.restored, 1);
+    }
+
+    /// What holds when a change was asked may not once the displays are free.
+    #[tokio::test]
+    async fn a_change_that_waited_is_decided_again() {
+        let mut agent = agent(Desk {
+            shown: "there".into(),
+            ..Default::default()
+        });
+        // Asked while the panel shows the laptop, which it no longer does.
+        let held = agent.reserve_display();
+        agent.hide("PHL", "here", local());
+        assert_eq!(agent.waiting.len(), 1);
+        agent.world.shown = "here".into();
+        drop(held);
+        displays_freed(&mut agent).await;
+        assert!(agent.world.changes.is_empty());
+        // Asleep since.
+        let held = agent.reserve_display();
+        agent.output_asked("desk".into(), "P".into(), true, None);
+        agent
+            .reconciler
+            .handle(Input::Hook(HookEvent::Suspended), &mut agent.world);
+        drop(held);
+        displays_freed(&mut agent).await;
+        assert!(agent.world.changes.is_empty());
+        assert!(agent.reserve_display().is_some(), "let go");
+    }
+
+    #[tokio::test]
+    async fn turning_the_option_off_attaches_what_it_detached() {
+        let mut agent = agent(Desk {
+            gone: vec![hidden("here", local())],
+            ..Default::default()
+        });
+        assert!(agent.set_detach_when_hidden("l", "PHL", true).is_ok());
+        assert!(agent.world.changes.is_empty());
+        let held = agent.reserve_display();
+        assert!(agent.set_detach_when_hidden("l", "PHL", false).is_err());
+        drop(held);
+        assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
+        assert_eq!(agent.world.changes, [("DP-3".to_owned(), Change::Attach)]);
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_fails_after_the_attach_detaches_nothing() {
+        let mut agent = agent(Desk::default());
+        choose(&mut agent, "here", None);
+        let attempt = agent.input_failures.begin("PHL");
+        agent.swaps.insert(
+            attempt,
+            Swap {
+                monitor: "PHL".into(),
+                source: "here".into(),
+                previous: Some("there".into()),
+                attached: Some(local()),
+                detach: vec![hidden("there", laptop())],
+                then: None,
+            },
+        );
+        agent.macro_played("PHL", "here", "m", attempt, Err("no answer".into()));
+        assert_eq!(agent.world.shown, "there");
+        assert!(agent.world.changes.is_empty(), "the laptop may be gone");
+        assert!(agent.swaps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_output_here_that_cannot_be_attached_gives_the_choice_up() {
+        let mut agent = agent(Desk {
+            fails: true,
+            ..Default::default()
+        });
+        let back = OutputSwap {
+            attach: local(),
+            detach: vec![hidden("there", laptop())],
+            previous: Some("there".into()),
+        };
+        choose(&mut agent, "here", Some(back.clone()));
+        output_done(&mut agent).await;
+        assert_eq!(agent.world.shown, "there");
+        assert_eq!(agent.input_failures.current()[0].error, "the tool failed");
+
+        // Another change holds the displays: refused, the choice not even taken.
+        let _held = agent.reserve_display().expect("free again");
+        agent.world.plan = Some(back);
+        let refused = agent.choose_source("l".into(), "PHL".into(), "here".into(), None);
+        assert_eq!(refused, Err(DISPLAYS_BUSY.to_owned()));
+        assert_eq!(agent.world.shown, "there");
     }
 }

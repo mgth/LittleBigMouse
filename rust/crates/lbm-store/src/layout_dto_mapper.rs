@@ -379,6 +379,9 @@ pub fn apply_monitor(layout: &mut Layout, id: &str, dto: &MonitorDto) {
     if let Some(excluded) = dto.excluded_from_layout {
         layout.set_excluded(id, excluded);
     }
+    if let Some(detach) = dto.detach_when_hidden {
+        layout.set_detach_when_hidden(id, detach);
+    }
 
     // Per-monitor bezel borders load whatever the current mode is, so switching to
     // PerMonitor is live (no restart required). Stored values only exist once the user
@@ -585,6 +588,7 @@ pub fn to_monitor_dto(layout: &Layout, monitor: &Monitor) -> MonitorDto {
         active_source: monitor.active_source.clone(),
         serial_number: monitor.serial_number.clone(),
         excluded_from_layout: Some(monitor.excluded_from_layout),
+        detach_when_hidden: monitor.detach_when_hidden.then_some(true),
         sources: Some(
             monitor
                 .sources

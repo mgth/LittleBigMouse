@@ -51,6 +51,17 @@ pub trait AgentWorld: World {
     ) -> Result<Job<lbm_ipc::displays::Outputs>, String> {
         Err("monitor actions are not available on this display backend".into())
     }
+    /// A monitor action on the outputs as they are when it runs, off the event loop: what
+    /// [`Self::change_output`] does, checked against the signature it reads itself
+    /// rather than a frontend's. For a shared panel's own output (`crate::output_swap`),
+    /// which no frontend listed.
+    fn change_output_now(
+        &mut self,
+        _connector: &str,
+        _change: lbm_ipc::displays::Change,
+    ) -> Result<Job<lbm_ipc::displays::Outputs>, String> {
+        Err("monitor actions are not available on this display backend".into())
+    }
     /// How to read the outputs as they are now, off the event loop, before a topology
     /// change is decided ([`crate::discovery::Discovery::fresh_probe`]); its report is
     /// handed back by [`Self::fresh_report`]. `None` when this world has nothing to
@@ -90,16 +101,77 @@ pub trait AgentWorld: World {
     /// Refused as [`edit`](Self::edit) is for another layout than the current one.
     /// What the choice asks of the monitor's input, when the source's input value is
     /// known (`crate::input_switch`): the caller carries it out, away from its loop.
-    /// `by_macro` says a network remote macro makes the monitor show `source` when its
-    /// input value is not known: the caller plays it.
+    /// `brought` says the caller brings `source` to the monitor when its input value is
+    /// not known — a network remote macro it plays, an output it attaches — so a source
+    /// not on its machine's desktop can be chosen.
     fn set_active_source(
         &mut self,
         _layout_id: &str,
         _monitor: &str,
         _source: &str,
-        _by_macro: bool,
+        _brought: bool,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         Err("this agent shows no other machine's screens".to_owned())
+    }
+
+    /// What choosing `source` on `monitor` asks of the machines' outputs, when the panel
+    /// detaches its hidden machines (`crate::output_swap`); none by default.
+    fn output_swap(
+        &self,
+        _monitor: &str,
+        _source: &str,
+    ) -> Result<Option<crate::output_swap::OutputSwap>, String> {
+        Ok(None)
+    }
+
+    /// The outputs to `monitor` of the machines it does not show
+    /// ([`crate::output_swap::hidden`]).
+    fn hidden_outputs(&self, _monitor: &str) -> Vec<crate::output_swap::Hidden> {
+        Vec::new()
+    }
+
+    /// The choice of `source` on `monitor` is under way: kept through every rebuild,
+    /// whatever its output is seen doing, and no input value is learnt there, until
+    /// [`Self::choice_ended`].
+    fn choice_begun(&mut self, _monitor: &str, _source: &str) {}
+
+    /// The choice under way on `monitor`, if any, is over.
+    fn choice_ended(&mut self, _monitor: &str) {}
+
+    /// Whether a monitor found on the input of one source does not show the other
+    /// ([`crate::output_swap::inputs_apart`]).
+    fn inputs_apart(&self, _a: &str, _b: &str) -> Option<bool> {
+        None
+    }
+
+    /// The choice of `source` on `monitor` could not be made good: the panel goes back to
+    /// `previous`, which it showed before, if that one still is on its machine's desktop
+    /// and nothing else was chosen. Whether it did.
+    fn show_again(&mut self, _monitor: &str, _source: &str, _previous: &str) -> bool {
+        false
+    }
+
+    /// Whether `source` is hidden on `monitor` and to be detached, as things are now
+    /// ([`crate::output_swap::hides`]).
+    fn hides(&self, _monitor: &str, _source: &str) -> bool {
+        false
+    }
+
+    /// Whether the machines detach their output to the shared panel `monitor` while it
+    /// shows another; saved.
+    fn set_detach_when_hidden(
+        &mut self,
+        _layout_id: &str,
+        _monitor: &str,
+        _detach: bool,
+    ) -> Result<(), String> {
+        Err("this agent shows no other machine's screens".to_owned())
+    }
+
+    /// The connector of this machine's output to its monitor `display` (as reported to a
+    /// master), for a master's `SetOutput`.
+    fn display_connector(&self, _display: &str) -> Result<String, String> {
+        Err("this agent changes no output".to_owned())
     }
 
     /// The panels of the current layout more than one machine shows; none by default.
@@ -418,6 +490,9 @@ pub struct SystemWorld<S, P> {
     /// to one machine only, that one is shown" would otherwise take it back before the
     /// other machine has reported the panel.
     switching: Vec<(String, String)>,
+    /// The choices whose outputs and switch are under way, by monitor
+    /// ([`AgentWorld::choice_begun`]).
+    under_way: Vec<(String, String)>,
     /// What is remembered of the panels shared with other machines (the id each had
     /// while two machines showed it, whether its inputs are kept apart): read from the
     /// store at the first rebuild, before the remotes are merged, which reads it.
@@ -516,6 +591,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             wallpaper: None,
             remotes: Vec::new(),
             switching: Vec::new(),
+            under_way: Vec::new(),
             panels: None,
             panels_unsaved: false,
             panels_read: false,
@@ -575,24 +651,48 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
 
     /// After a rebuild: the choices waiting for their switch are kept over the rule
     /// that would undo them, and given up once their source is on its machine's
-    /// desktop (the rule keeps it then) or gone from the layout.
+    /// desktop (the rule keeps it then) or gone from the layout. On a panel that detaches
+    /// its hidden machines, one whose source is now there is made and saved a last time —
+    /// a source the store did not have when it was chosen loses the choice in this
+    /// rebuild — and one still under way is kept whatever its output is seen doing.
     fn keep_switching(&mut self) {
         let Some(layout) = self.layout.as_mut() else {
             self.switching.clear();
             return;
         };
-        self.switching.retain(|(monitor, source)| {
-            let waiting = layout
+        let mut there = false;
+        let has = |layout: &Layout, monitor: &str, source: &String| {
+            layout
                 .monitor(monitor)
                 .is_some_and(|m| m.sources.contains(source))
-                && layout
-                    .source(source)
-                    .is_some_and(|s| !s.source.attached_to_desktop);
-            if waiting {
+        };
+        self.switching.retain(|(monitor, source)| {
+            if !has(layout, monitor, source) {
+                return false;
+            }
+            let waiting = layout
+                .source(source)
+                .is_some_and(|s| !s.source.attached_to_desktop);
+            let detaches = layout
+                .monitor(monitor)
+                .is_some_and(|m| m.detach_when_hidden);
+            if waiting || detaches {
                 layout.set_active_source(monitor, Some(source.clone()));
             }
+            there |= !waiting && detaches;
             waiting
         });
+        // The panel may be missing for a moment while an output changes: the choice is
+        // the agent's to end.
+        for (monitor, source) in &self.under_way {
+            if has(layout, monitor, source) {
+                layout.set_active_source(monitor, Some(source.clone()));
+                there = true;
+            }
+        }
+        if there {
+            self.save_own_change();
+        }
     }
 
     /// Take charge of the desktop background: the settings file, and where the slices go.
@@ -870,7 +970,8 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
                 self.layout = Some(layout);
                 self.keep_switching();
                 let adopted = self.layout.as_mut().is_some_and(|layout| {
-                    crate::input_switch::adopt_published(layout, &self.remotes)
+                    let moving = |monitor: &str| self.under_way.iter().any(|(m, _)| m == monitor);
+                    crate::input_switch::adopt_published(layout, &self.remotes, moving)
                 });
                 if adopted {
                     self.save_own_change();
@@ -1062,7 +1163,7 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         layout_id: &str,
         monitor: &str,
         source: &str,
-        by_macro: bool,
+        brought: bool,
     ) -> Result<Option<crate::input_switch::InputSwitch>, String> {
         self.editable(layout_id)?;
         let layout = self.layout.as_mut().ok_or("no layout yet")?;
@@ -1079,9 +1180,9 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .unwrap_or_default();
         // A source its machine's desktop does not hold has no zone: choosing it takes
         // the panel out of the engine until it is there. Only switching the monitor to
-        // it can bring it there, so it is refused unless its input value is known or a
-        // remote macro shows it.
-        if !attached && value.is_none() && !by_macro {
+        // it can bring it there, so it is refused unless its input value is known or the
+        // caller brings it (a remote macro, an output attached).
+        if !attached && value.is_none() && !brought {
             return Err(format!(
                 "{source} is not on its machine's desktop, and its input is not known: that machine cannot show {monitor}"
             ));
@@ -1101,11 +1202,130 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
         }
         Ok(switch)
     }
-    fn shared_screens(&self) -> Vec<crate::api::SharedScreen> {
+    fn output_swap(
+        &self,
+        monitor: &str,
+        source: &str,
+    ) -> Result<Option<crate::output_swap::OutputSwap>, String> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Ok(None);
+        };
+        let previous = layout
+            .monitor(monitor)
+            .and_then(|m| m.active_source.as_deref());
+        crate::output_swap::plan(layout, &self.remotes, monitor, source, previous)
+    }
+    fn hidden_outputs(&self, monitor: &str) -> Vec<crate::output_swap::Hidden> {
         self.layout
             .as_ref()
-            .map(crate::api::shared_screens)
+            .map(|layout| crate::output_swap::hidden(layout, &self.remotes, monitor))
             .unwrap_or_default()
+    }
+    fn choice_begun(&mut self, monitor: &str, source: &str) {
+        self.under_way.retain(|(m, _)| m != monitor);
+        self.under_way.push((monitor.to_owned(), source.to_owned()));
+    }
+    fn choice_ended(&mut self, monitor: &str) {
+        let Some(at) = self.under_way.iter().position(|(m, _)| m == monitor) else {
+            return;
+        };
+        let (monitor, source) = self.under_way.remove(at);
+        // Attached, the outputs say, but the layout has not seen it yet: it waits as a
+        // switch does.
+        let layout = self.layout.as_ref();
+        let unseen = layout
+            .and_then(|layout| layout.source(&source))
+            .is_some_and(|s| !s.source.attached_to_desktop)
+            && layout
+                .and_then(|layout| layout.monitor(&monitor))
+                .is_some_and(|m| m.active_source.as_ref() == Some(&source));
+        if unseen && !self.switching.iter().any(|(m, _)| *m == monitor) {
+            self.switching.push((monitor, source));
+        }
+    }
+    fn inputs_apart(&self, a: &str, b: &str) -> Option<bool> {
+        self.layout
+            .as_ref()
+            .and_then(|layout| crate::output_swap::inputs_apart(layout, a, b))
+    }
+    fn show_again(&mut self, monitor: &str, source: &str, previous: &str) -> bool {
+        let Some(layout) = self.layout.as_mut() else {
+            return false;
+        };
+        let can = layout.monitor(monitor).is_some_and(|m| {
+            m.active_source.as_deref() == Some(source) && m.sources.iter().any(|s| s == previous)
+        }) && layout
+            .source(previous)
+            .is_some_and(|s| s.source.attached_to_desktop);
+        if !can {
+            return false;
+        }
+        layout.set_active_source(monitor, Some(previous.to_owned()));
+        if let Some(preview) = self.preview.as_mut() {
+            preview.set_active_source(monitor, Some(previous.to_owned()));
+        }
+        self.switching.retain(|(m, _)| m != monitor);
+        self.save_own_change();
+        true
+    }
+    fn hides(&self, monitor: &str, source: &str) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|layout| crate::output_swap::hides(layout, monitor, source))
+    }
+    fn set_detach_when_hidden(
+        &mut self,
+        layout_id: &str,
+        monitor: &str,
+        detach: bool,
+    ) -> Result<(), String> {
+        let layout = self.editable(layout_id)?;
+        if layout.monitor(monitor).is_none() {
+            return Err(format!("{monitor} is not a monitor of this layout"));
+        }
+        layout.set_detach_when_hidden(monitor, detach);
+        let layout = self.layout.as_mut().ok_or("no layout yet")?;
+        self.persistence
+            .save(layout)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    fn display_connector(&self, display: &str) -> Result<String, String> {
+        let layout = self.layout.as_ref().ok_or("no layout yet")?;
+        if layout.is_virtual() {
+            return Err("a foreign layout cannot change system outputs".to_owned());
+        }
+        let monitor = display_monitor(layout, display)
+            .ok_or_else(|| format!("{display} is not a monitor of this machine"))?;
+        layout
+            .monitor(&monitor)
+            .into_iter()
+            .flat_map(|m| m.sources.iter())
+            .filter_map(|s| layout.source(s))
+            .find(|s| s.source.is_local())
+            .and_then(|s| s.source.interface_path.clone())
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| format!("{display} has no output of this machine"))
+    }
+    fn shared_screens(&self) -> Vec<crate::api::SharedScreen> {
+        let Some(layout) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        let mut screens = crate::api::shared_screens(layout);
+        // A detached source is chosen by attaching it.
+        for screen in &mut screens {
+            for source in screen.sources.iter_mut().filter(|s| !s.selectable) {
+                let plan = crate::output_swap::plan(
+                    layout,
+                    &self.remotes,
+                    &screen.monitor,
+                    &source.id,
+                    None,
+                );
+                source.selectable = matches!(plan, Ok(Some(_)));
+            }
+        }
+        screens
     }
     fn input_reads(&self, publishing: bool) -> Vec<crate::input_switch::InputRead> {
         self.layout
@@ -1114,10 +1334,16 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .unwrap_or_default()
     }
     fn learn_inputs(&mut self, readings: &[(crate::input_switch::InputRead, u16)]) {
+        // A monitor being switched may show either machine.
+        let still: Vec<_> = readings
+            .iter()
+            .filter(|(read, _)| !self.under_way.iter().any(|(m, _)| *m == read.monitor))
+            .cloned()
+            .collect();
         let learnt = self
             .layout
             .as_mut()
-            .is_some_and(|layout| crate::input_switch::learn(layout, readings));
+            .is_some_and(|layout| crate::input_switch::learn(layout, &still));
         if learnt {
             self.save_own_change();
         }
@@ -1361,6 +1587,54 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
                     lbm_ipc::displays::Change::Detach => Change::Detach,
                 };
                 Ok(Box::new(move || {
+                    topology::change_checked(action, &connector, &signature)
+                        .and_then(crate::displays::windows)
+                }))
+            }
+            _ => Err("Monitor actions are not available on this display backend.".into()),
+        }
+    }
+
+    fn change_output_now(
+        &mut self,
+        connector: &str,
+        change: lbm_ipc::displays::Change,
+    ) -> Result<Job<lbm_ipc::displays::Outputs>, String> {
+        let connector = connector.to_owned();
+        match self.discovery {
+            Discovery::Linux(_) | Discovery::LinuxNow => {
+                use lbm_display::linux::topology::{self, Change};
+                let fresh = self.discovery.fresh_probe();
+                let last = self.discovery.backend();
+                let action = match change {
+                    lbm_ipc::displays::Change::Primary => Change::Primary,
+                    lbm_ipc::displays::Change::Attach => Change::Attach,
+                    lbm_ipc::displays::Change::Detach => Change::Detach,
+                };
+                Ok(Box::new(move || {
+                    let answering = match fresh {
+                        Some(fresh) => fresh().and_then(|(backend, _)| backend),
+                        None => last,
+                    };
+                    let backend =
+                        topology::action_backend(answering, lbm_display::linux::Backend::detect())?;
+                    // The signature the outputs' list would give now.
+                    let signature =
+                        crate::displays::outputs(backend, backend.connected_outputs()?).signature;
+                    topology::change_checked(backend, action, &connector, &signature)
+                        .map(|live| crate::displays::outputs(backend, live))
+                }))
+            }
+            #[cfg(windows)]
+            Discovery::Windows => {
+                use lbm_display::windows::topology::{self, Change};
+                let action = match change {
+                    lbm_ipc::displays::Change::Primary => Change::Primary,
+                    lbm_ipc::displays::Change::Attach => Change::Attach,
+                    lbm_ipc::displays::Change::Detach => Change::Detach,
+                };
+                Ok(Box::new(move || {
+                    let signature = topology::connected_outputs()?.signature();
                     topology::change_checked(action, &connector, &signature)
                         .and_then(crate::displays::windows)
                 }))

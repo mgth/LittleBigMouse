@@ -150,6 +150,23 @@ pub fn parse_connected(stdout: &str, edids: &EdidMap) -> Vec<LinuxMonitor> {
     outputs
 }
 
+/// The mode `connector` is in and its rate, as `--mode` and `--rate` take them: the one
+/// xrandr marks `*` under that output.
+pub fn current_mode(stdout: &str, connector: &str) -> Option<(String, String)> {
+    stdout
+        .lines()
+        .skip_while(|line| line.split_whitespace().next() != Some(connector))
+        .skip(1)
+        .take_while(|line| line.starts_with(char::is_whitespace))
+        .find_map(|line| {
+            let (mode, rates) = line.trim_start().split_once(char::is_whitespace)?;
+            // `59.95*+`, or `60.00*` followed by the others.
+            let end = rates.find('*')?;
+            let rate = rates[..end].split_whitespace().last()?;
+            Some((mode.to_owned(), rate.to_owned()))
+        })
+}
+
 /// C# `RunXRandR`: `xrandr --query`'s output, when it exits successfully.
 pub fn run_xrandr() -> Option<String> {
     // Bounded, like the KScreen probe: an X server that has stopped answering must cost

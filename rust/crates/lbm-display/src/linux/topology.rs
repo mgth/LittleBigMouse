@@ -379,6 +379,7 @@ pub fn command(
     }
     let flag = match change {
         Change::Primary => "--primary",
+        // Alone, at 0,0 over another screen: [`attach_commands`] says where.
         Change::Attach => "--auto",
         Change::Detach => "--off",
     };
@@ -386,6 +387,115 @@ pub fn command(
         "xrandr",
         vec!["--output".to_owned(), connector.to_owned(), flag.to_owned()],
     )
+}
+
+/// The desktop as an output detached through xrandr leaves it: where it goes back.
+///
+/// X remembers nothing of an output switched off: `--auto` alone brings it back at 0,0,
+/// over another screen, and in its preferred mode. KWin keeps the place of a disabled
+/// output itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// Every output on the desktop then, itself included, and those detached before it
+    /// where they were: x, y, width, height.
+    desk: BTreeMap<String, [i64; 4]>,
+    /// The name of its mode and its rate, when xrandr said them.
+    mode: Option<(String, String)>,
+    orientation: i32,
+}
+
+/// The place of each output detached, by connector.
+pub type Places = BTreeMap<String, Place>;
+
+impl Place {
+    /// How far the outputs `now` are from their places here, all alike; `None` when one is
+    /// not there, has another size, or moved otherwise.
+    fn shift(&self, now: &BTreeMap<String, [i64; 4]>) -> Option<(i64, i64)> {
+        let mut moved = now.iter().map(|(name, [x, y, w, h])| {
+            let [was_x, was_y, was_w, was_h] = self.desk.get(name)?;
+            (w == was_w && h == was_h).then_some((x - was_x, y - was_y))
+        });
+        let first = moved.next().unwrap_or(Some((0, 0)))?;
+        moved.all(|m| m == Some(first)).then_some(first)
+    }
+
+    /// Its mode and rate, if the output takes in it the room it had: not when it was
+    /// scaled, which X forgets too.
+    fn mode_that_fits(&self, [.., width, height]: &[i64; 4]) -> Option<&(String, String)> {
+        let mode = self.mode.as_ref()?;
+        let (w, h) = mode.0.split_once('x')?;
+        // `1920x1080i`, `2560x1440_60.00` (cvt).
+        let h = h.split(|c: char| !c.is_ascii_digit()).next()?;
+        let size = (w.parse::<i64>().ok()?, h.parse::<i64>().ok()?);
+        let turned = matches!(self.orientation, 1 | 3);
+        let room = if turned {
+            (*height, *width)
+        } else {
+            (*width, *height)
+        };
+        (size == room).then_some(mode)
+    }
+}
+
+/// The outputs on the desktop, but `except`: x, y, width, height.
+fn desk(live: &[LinuxMonitor], except: Option<&str>) -> BTreeMap<String, [i64; 4]> {
+    live.iter()
+        .filter(|m| m.enabled && except != Some(m.connector_name.as_str()))
+        .map(|m| {
+            let rect = [m.logical_x, m.logical_y, m.logical_width, m.logical_height];
+            (m.connector_name.clone(), rect.map(round_i))
+        })
+        .collect()
+}
+
+/// The xrandr commands that attach `connector` to the desktop `live`, to be tried in
+/// turn: back where it was (`place`), in the mode it had, then beside the other screens.
+///
+/// Its old place holds only while the others still are as it left them. All of them may
+/// have moved together: xrandr puts the desktop's corner back at 0,0 when the leftmost
+/// output goes. So their places are given again with its own.
+pub fn attach_commands(
+    connector: &str,
+    live: &[LinuxMonitor],
+    place: Option<&Place>,
+) -> Vec<Vec<String>> {
+    let now = desk(live, Some(connector));
+    let output = || ["--output".to_owned(), connector.to_owned()];
+    let mut commands = Vec::new();
+    if let Some((place, at)) = place.and_then(|p| Some((p, p.desk.get(connector)?))) {
+        let fits = place.mode_that_fits(at);
+        if let Some((mode, rate)) = fits.filter(|_| place.shift(&now).is_some()) {
+            // From 0,0: an output of then may still be off.
+            let there = || now.keys().map(|name| &place.desk[name]).chain([at]);
+            let left = there().map(|[x, ..]| *x).min().unwrap_or(0);
+            let top = there().map(|[_, y, ..]| *y).min().unwrap_or(0);
+            let pos =
+                |[x, y, ..]: &[i64; 4]| ["--pos".to_owned(), format!("{}x{}", x - left, y - top)];
+            let mut args = Vec::new();
+            for name in now.keys() {
+                args.extend(["--output".to_owned(), name.clone()]);
+                args.extend(pos(&place.desk[name]));
+            }
+            args.extend(output());
+            args.extend(["--mode", mode.as_str(), "--rate", rate.as_str()].map(str::to_owned));
+            let rotation = match place.orientation {
+                1 => "left",
+                2 => "inverted",
+                3 => "right",
+                _ => "normal",
+            };
+            args.extend(["--rotate", rotation].map(str::to_owned));
+            args.extend(pos(at));
+            commands.push(args);
+        }
+    }
+    let mut beside = output().to_vec();
+    beside.push("--auto".to_owned());
+    if let Some((last, _)) = now.iter().max_by_key(|(_, [x, _, w, _])| x + w) {
+        beside.extend(["--right-of".to_owned(), last.clone()]);
+    }
+    commands.push(beside);
+    commands
 }
 
 /// Applies one change to one output.
@@ -458,12 +568,24 @@ pub fn change_checked(
     connector: &str,
     signature: &str,
 ) -> Result<Vec<LinuxMonitor>, String> {
-    change_checked_with(
-        backend,
-        action,
-        connector,
-        signature,
+    // For as long as this process runs. An output detached before is put beside the
+    // others.
+    static PLACES: std::sync::Mutex<Places> = std::sync::Mutex::new(Places::new());
+    let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = (backend == super::Backend::XRandR && action == Change::Detach)
+        .then(super::xrandr::run_xrandr)
+        .flatten()
+        .and_then(|text| super::xrandr::current_mode(&text, connector));
+    change_remembered(
+        Asked {
+            backend,
+            action,
+            connector,
+            signature,
+        },
         &super::drm::read_all(),
+        &mut places,
+        mode,
         || backend.connected_outputs(),
         |program, args| {
             let borrowed: Vec<_> = args.iter().map(String::as_str).collect();
@@ -477,15 +599,51 @@ pub fn change_checked(
     )
 }
 
+/// [`change_checked`] with no output detached before.
 pub fn change_checked_with(
     backend: super::Backend,
     action: Change,
     connector: &str,
     signature: &str,
     edids: &super::drm::EdidMap,
-    mut query: impl FnMut() -> Result<Vec<LinuxMonitor>, String>,
-    run: impl FnOnce(&str, &[String]) -> Result<(), String>,
+    query: impl FnMut() -> Result<Vec<LinuxMonitor>, String>,
+    run: impl FnMut(&str, &[String]) -> Result<(), String>,
 ) -> Result<Vec<LinuxMonitor>, String> {
+    let asked = Asked {
+        backend,
+        action,
+        connector,
+        signature,
+    };
+    change_remembered(asked, edids, &mut Places::new(), None, query, run)
+}
+
+/// The change [`change_checked`] is asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct Asked<'a> {
+    pub backend: super::Backend,
+    pub action: Change,
+    pub connector: &'a str,
+    /// The inventory the user chose from.
+    pub signature: &'a str,
+}
+
+/// [`change_checked`] over `query` and `run`, the outputs detached before in `places`.
+/// `mode`: the mode and rate of the output, when it is to be detached through xrandr.
+pub fn change_remembered(
+    asked: Asked,
+    edids: &super::drm::EdidMap,
+    places: &mut Places,
+    mode: Option<(String, String)>,
+    mut query: impl FnMut() -> Result<Vec<LinuxMonitor>, String>,
+    mut run: impl FnMut(&str, &[String]) -> Result<(), String>,
+) -> Result<Vec<LinuxMonitor>, String> {
+    let Asked {
+        backend,
+        action,
+        connector,
+        signature,
+    } = asked;
     let before = query()?;
     if super::inventory_signature(backend, &before, edids) != signature {
         return Err("the displays changed; refresh the output list".into());
@@ -511,7 +669,42 @@ pub fn change_checked_with(
         return Ok(before);
     }
     let (program, args) = command(backend, action, connector);
-    run(program, &args)?;
+    let xrandr = backend == super::Backend::XRandR;
+    let tries = if xrandr && action == Change::Attach {
+        attach_commands(connector, &before, places.get(connector))
+    } else {
+        vec![args]
+    };
+    if xrandr && action == Change::Detach {
+        let now = desk(&before, None);
+        let mut was = now.clone();
+        // The outputs detached before it too: they may be back before it is.
+        for off in before.iter().filter(|m| !m.enabled) {
+            let Some(place) = places.get(&off.connector_name) else {
+                continue;
+            };
+            if let (Some([x, y, w, h]), Some((dx, dy))) =
+                (place.desk.get(&off.connector_name), place.shift(&now))
+            {
+                was.insert(off.connector_name.clone(), [x + dx, y + dy, *w, *h]);
+            }
+        }
+        let place = Place {
+            desk: was,
+            mode,
+            orientation: output.orientation,
+        };
+        places.insert(connector.to_owned(), place);
+    }
+    let mut result = Ok(());
+    for args in tries {
+        // The mode it had may be gone: another monitor on that connector.
+        result = run(program, &args);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result?;
     let after = query()?;
     if !after
         .iter()

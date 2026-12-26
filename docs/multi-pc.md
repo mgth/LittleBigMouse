@@ -1156,7 +1156,7 @@ edge, then the count to the input, then `KEY_ENTER`.
   control is on (the remote's opt-in, as for its panel), the agent plays that source's
   macro on its paired remote — Samsung's first — after answering. A source not attached
   can then be chosen, as with a known value, and is given up if the macro fails. The
-  remote is held from the choice to the end of the macro: a remote command meanwhile is
+  remote is held while the macro plays: a remote command meanwhile is
   refused, and so is a source chosen meanwhile for a panel paired with a remote (busy, it
   cannot say whether that source has a macro). A panel paired with none, switched by
   DDC/CI or by routing only, does not wait. No macro is played while the desktop is
@@ -1214,12 +1214,17 @@ detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`
   switch was tried). Nothing is detached then, not even the output attached for the
   choice: the machine gone back to may have left since. The next choice detaches it. A
   choice of a machine that is not linked is refused.
+- **A network remote** is not held while a choice waits for its output, so that a newer
+  choice, of any panel, can use it. Taken by another command once the output is attached,
+  it fails the choice.
 - **A newer choice of the panel** overtakes the one under way: what that one had still to
   detach, or had attached, is detached once the newer one shows, unless it is what the
   panel shows. Refused while the desktop is suspended, or while another display change
   holds this machine's displays, if its own output is to change.
-- **Turned off**, the option has every other machine linked then attach its output again. It is the layout's: with another set of monitors, hence another layout, an
-  output already detached stays so until its source is attached by hand.
+- **Turned off**, the option has every other machine linked then attach its output again;
+  one that could not (its log says why) is asked again by turning the option on and off.
+  It is the layout's: with another set of monitors, hence another layout, an output
+  already detached stays so until its source is attached by hand.
 - **Who**: a machine changes its own outputs only. The master changes its own, and asks
   a remote with `SetOutput { Display, Attach, Request? }` (`Display` the `Id` of the
   remote's `PeerDisplay`), answered `OutputSet { Display, Attach, Request?, Error? }`. A
@@ -1227,8 +1232,15 @@ detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`
 - **While the engine runs**, unlike `ChangeOutput` (the window's monitor actions, which
   want it stopped): to the engine, a detach is an unplug, which it follows already. Off
   the event loop like `ChangeOutput`, and against the outputs as read when it runs
-  (`World::change_output_now`), since no frontend listed them; refused while another
-  display change holds the displays.
+  (`World::change_output_now`), since no frontend listed them. While another display
+  change holds the displays, it waits for them, 10 s at most, in the order asked: a
+  master may ask to attach what the machine is still detaching.
+- **Its place**, once attached again: KWin keeps that of a disabled output. xrandr (X11
+  without KDE) puts it at 0,0 over another screen, so the agent notes the desktop when it
+  detaches an output and gives it its place and mode back; beside the others when they
+  were arranged otherwise since, when it was scaled (`--scale`, which X forgets), or when
+  the agent was started again meanwhile. Windows is
+  left to choose, and is not known to choose the place it had.
 - **Never the last screen**: the system's own check (`change_checked`) refuses to
   detach the last attached output, on Linux and Windows.
 - **Not caused by display events**: only a choice changes an output, so a panel leaving

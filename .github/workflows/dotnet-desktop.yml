@@ -11,6 +11,10 @@
 # variables are configured; see SIGNING.md. Until they are, the tag build keeps
 # drafting the unsigned release exactly as before, so merging this cannot strand a
 # release behind an approval that has not landed yet.
+#
+# The switch here is SIGNPATH_MASTER_PROJECT_SLUG, left unset on purpose: variables
+# are repository-wide, and SIGNPATH_PROJECT_SLUG belongs to the 6.x releases (v6),
+# whose SignPath artifact configurations refuse what this branch builds.
 
 name: Build
 
@@ -200,7 +204,7 @@ jobs:
     # the linux/osx runtime folders are dead weight in a Windows installer and
     # would only slow the round-trip to SignPath.
     - name: Upload application for release signing
-      if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
+      if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_MASTER_PROJECT_SLUG != ''
       uses: actions/upload-artifact@v4
       with:
         name: LittleBigMouse-unsigned-win-x64
@@ -214,7 +218,7 @@ jobs:
     # Once the variables are set the signed release job below owns the draft, and
     # this step stands down so a tag can never produce two drafts.
     - name: Create draft release
-      if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG == ''
+      if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_MASTER_PROJECT_SLUG == ''
       uses: softprops/action-gh-release@v2
       with:
         draft: true
@@ -241,7 +245,7 @@ jobs:
   # unsigned, and those are what Windows checks once they are on disk.
   release:
     name: Sign and draft release
-    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_MASTER_PROJECT_SLUG != ''
     needs: build
     runs-on: windows-latest
     permissions:
@@ -284,7 +288,7 @@ jobs:
       with:
         api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
         organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+        project-slug: ${{ vars.SIGNPATH_MASTER_PROJECT_SLUG }}
         signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         artifact-configuration-slug: ${{ vars.SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG }}
         github-artifact-id: ${{ steps.signing-input-app.outputs.artifact-id }}
@@ -334,7 +338,7 @@ jobs:
       with:
         api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
         organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+        project-slug: ${{ vars.SIGNPATH_MASTER_PROJECT_SLUG }}
         signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
         github-artifact-id: ${{ steps.signing-input-installer.outputs.artifact-id }}

@@ -34,12 +34,12 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
 4. Add a release signing policy using the SignPath Foundation certificate.
 5. Store the API token as the `SIGNPATH_API_TOKEN` Actions **secret**, and add these Actions **variables**:
    - `SIGNPATH_ORGANIZATION_ID`
-   - `SIGNPATH_PROJECT_SLUG`
+   - `SIGNPATH_MASTER_PROJECT_SLUG` (`SIGNPATH_PROJECT_SLUG` on the `v6` branch, see below)
    - `SIGNPATH_SIGNING_POLICY_SLUG`
    - `SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG`
    - `SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG`
 
-`SIGNPATH_PROJECT_SLUG` is the switch. While it is unset, a `v*` tag drafts the unsigned installer exactly as it did before; once it is set, the signed release job takes over and the unsigned path stands down. Nothing has to be merged or reverted on the day the SignPath application is approved.
+`SIGNPATH_MASTER_PROJECT_SLUG` is the switch on this branch, the 5.x line, and it is **deliberately not set**: a `v*` tag drafts the unsigned installer. Repository variables apply to every branch, and `SIGNPATH_PROJECT_SLUG` turns on signing for the 6.x releases (`lbm-*` tags, built from `v6`), whose SignPath artifact configurations refuse the files built here. Signing a 5.x release would take artifact configurations of its own, and pointing the workflow at them; setting the variable alone is not enough.
 
 ## What the tag build does
 

@@ -5,6 +5,7 @@ using HLab.Base.ReactiveUI;
 using HLab.ColorTools;
 using HLab.Geo;
 using ReactiveUI;
+using System;
 
 namespace LittleBigMouse.DisplayLayout.Monitors;
 
@@ -86,6 +87,26 @@ public class DisplaySource : SavableReactiveModel
     /// </summary>
     [DataMember]
     public string SourceNumber { get; set => this.RaiseAndSetIfChanged(ref field, value); }
+    /// <summary>
+    /// Windows display number (DISPLAY1, DISPLAY2, ...)
+    /// </summary>
+    [IgnoreDataMember]
+    public string DisplayNumber
+    {
+        get
+        {
+            const string prefix = @"\\.\DISPLAY";
+
+            if (!string.IsNullOrEmpty(DisplayName) &&
+                DisplayName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(DisplayName.Substring(prefix.Length), out var number))
+            {
+                return number.ToString();
+            }
+
+            return SourceNumber;
+        }
+    }
 
     /// <summary>
     /// Current monitor frequency

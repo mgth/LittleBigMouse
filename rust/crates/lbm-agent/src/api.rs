@@ -406,9 +406,10 @@ pub enum Request {
     /// Refused while discovery does not run.
     PeerDiscover,
     /// Which machine a panel two machines know shows (`MultiPc`): `Source` is one of
-    /// the sources of `Monitor` in the current layout, on its machine's desktop. Saved,
-    /// and handed to a running engine. Refused for another layout than the current one,
-    /// as an edit is.
+    /// the sources of `Monitor` in the current layout, on its machine's desktop or that
+    /// the monitor can be switched to (a known input value, a remote macro). Saved, and
+    /// handed to a running engine. Refused for another layout than the current one, as an
+    /// edit is.
     SetActiveSource {
         #[serde(rename = "LayoutId")]
         layout_id: String,
@@ -467,6 +468,72 @@ pub struct RequestFrame {
     pub id: u64,
     #[serde(flatten)]
     pub request: Request,
+}
+
+/// A panel more than one machine shows (`Snapshot::shared_screens`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SharedScreen {
+    /// The layout's monitor id, what `SetActiveSource` names.
+    pub monitor: String,
+    /// The monitor's name, as the window shows it (the EDID's, else the monitor id).
+    pub name: String,
+    /// The source shown now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    pub sources: Vec<ScreenSource>,
+}
+
+/// A source of a [`SharedScreen`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ScreenSource {
+    pub id: String,
+    /// The machine it is on, by the name it goes by here; `None` for this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Whether `SetActiveSource` may take it: on its machine's desktop, or something can
+    /// bring the panel to it (a known input value, a macro of its network remote).
+    #[serde(default)]
+    pub selectable: bool,
+}
+
+/// The panels of `layout` whose sources are on more than one machine.
+pub fn shared_screens(layout: &lbm_layout::model::Layout) -> Vec<SharedScreen> {
+    if layout.is_virtual() {
+        return Vec::new();
+    }
+    layout
+        .monitors()
+        .iter()
+        .filter(|m| layout.spans_machines(m))
+        .map(|m| SharedScreen {
+            monitor: m.id.clone(),
+            // As the window names it.
+            name: layout
+                .model(&m.model)
+                .and_then(|model| model.pnp_device_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| m.id.clone()),
+            active: m.active_source.clone(),
+            sources: m
+                .sources
+                .iter()
+                .filter_map(|id| layout.source(id))
+                .map(|s| ScreenSource {
+                    id: s.source.id.clone(),
+                    machine: s.source.host.as_ref().map(|_| {
+                        s.source
+                            .interface_name
+                            .clone()
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| "another machine".to_owned())
+                    }),
+                    selectable: s.source.attached_to_desktop || s.source.input_source.is_some(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// What a frontend sees of the agent.
@@ -563,6 +630,11 @@ pub struct Snapshot {
     /// (`crate::input_sharing`): never watched in between. Additive; absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_sharing: Vec<lbm_ipc::sharing::Running>,
+    /// The panels of the current layout that more than one machine shows, with the
+    /// machine each source is on: what the tray offers to swap (`SetActiveSource`).
+    /// Additive; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_screens: Vec<SharedScreen>,
     /// The backend the hook routes with, as it said (Linux: `Evdev`, or one of the
     /// fallbacks `Portal` and `X11`, whose limits a window has to be able to tell). In
     /// the state because the hook says it once, as it starts. Additive; absent until a

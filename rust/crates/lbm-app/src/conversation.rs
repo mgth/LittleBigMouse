@@ -68,6 +68,10 @@ pub struct Conversation {
     /// The panels whose last input switch failed, as the agent keeps them: in its state,
     /// since the switch is carried out after the request was answered.
     pub switch_failures: Vec<crate::machines::SwitchFailure>,
+    /// The source each shared panel shows, as the agent last said it, until the window
+    /// has taken it: chosen elsewhere (the tray, another window), it changes neither the
+    /// layout's id nor its revision.
+    pub shown_sources: Option<Vec<(String, Option<String>)>>,
     /// The monitors whose inputs can be kept apart, and whether they are, as the agent
     /// says in its state.
     pub separable_panels: Vec<crate::machines::SeparablePanel>,
@@ -244,6 +248,7 @@ impl Conversation {
         // The agent keeps it: the hook may have said it before this window existed.
         self.shortcut_unavailable = snapshot["ShortcutUnavailable"].as_str().map(str::to_owned);
         self.switch_failures = crate::machines::switch_failures(snapshot);
+        self.shown_sources = Some(crate::machines::shown_sources(snapshot));
         self.separable_panels = crate::machines::separable_panels(snapshot);
         self.panels = crate::machines::panel_memory(snapshot);
         self.config_dir = snapshot["ConfigDir"]

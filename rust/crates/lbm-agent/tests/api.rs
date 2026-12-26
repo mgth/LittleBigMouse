@@ -4323,8 +4323,22 @@ async fn a_macro_switch_holds_the_remote_and_its_failure_says_the_source_given_b
         let _ = hung_up.await;
         drop(connection);
     });
+    let laptop = lbm_net::identity::Identity::load_or_create(&tmp.path().join("laptop")).unwrap();
+    let laptop_id = laptop.fingerprint().to_owned();
+    let dell_there = lbm_layout::remote::remote_source_id(&laptop_id, "HDMI-1");
+    std::fs::create_dir_all(tmp.path().join("remotes")).unwrap();
+    std::fs::write(
+        tmp.path().join("remotes/samsung-tizen.json"),
+        json!({SHARED_DELL: {
+            "IpAddress": "127.0.0.2", "Token": "t",
+            "Macros": [{"Id": "1", "Name": "Laptop", "Sequence": "KEY_SOURCE"}],
+            "SourceMacros": {dell_there.clone(): "1"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let mut master = Master::start(&tmp, lbm_agent::discovery::Discovery::Given(dell_here())).await;
-    let laptop_id = master.laptop_id();
+    assert_eq!(master.laptop_id(), laptop_id);
     let link = master.link_the_laptop().await;
     // The laptop's own panel, and the Dell on its HDMI, which its desktop does not
     // hold while the Dell shows this machine: only the macro can bring it there.
@@ -4337,23 +4351,27 @@ async fn a_macro_switch_holds_the_remote_and_its_failure_says_the_source_given_b
     ];
     let together = master.laptop_shows(&link, 1, screens.clone()).await;
     let layout_id = together["LayoutId"].as_str().unwrap().to_owned();
-    let dell_there = lbm_layout::remote::remote_source_id(&laptop_id, "HDMI-1");
     let options = master
         .frontend
         .ask(json!({"Method":"SaveOptions","Options":{"VcpControl":true}}))
         .await;
     assert!(options.get("Error").is_none(), "{options}");
-    std::fs::create_dir_all(tmp.path().join("remotes")).unwrap();
-    std::fs::write(
-        tmp.path().join("remotes/samsung-tizen.json"),
-        json!({SHARED_DELL: {
-            "IpAddress": "127.0.0.2", "Token": "t",
-            "Macros": [{"Id": "1", "Name": "Laptop", "Sequence": "KEY_SOURCE"}],
-            "SourceMacros": {dell_there.clone(): "1"},
-        }})
-        .to_string(),
-    )
-    .unwrap();
+    // Offered with the macro, which the agent has read before any command on the remote.
+    let selectable = |s: &Value| s["SharedScreens"][0]["Sources"][1]["Selectable"] == true;
+    let state = master.frontend.state(selectable).await;
+    let sources = &state["SharedScreens"][0]["Sources"];
+    assert_eq!(sources[1]["Id"], dell_there.as_str(), "{sources}");
+    // Taken from the source, then given back: the state follows each time.
+    for id in [Value::Null, json!("1")] {
+        let kept = !id.is_null();
+        let set = json!({"Method": "Remote", "LayoutId": layout_id,
+            "LayoutRevision": state["LayoutRevision"], "Monitor": SHARED_DELL,
+            "Command": {"Brand": "Samsung", "Action": "SetSourceMacro",
+                        "Source": dell_there, "MacroId": id}});
+        let set = master.frontend.ask(set).await;
+        assert!(set.get("Error").is_none(), "{set}");
+        master.frontend.state(|s| selectable(s) == kept).await;
+    }
     let choose = |source: &str| json!({"Method": "SetActiveSource", "LayoutId": layout_id, "Monitor": SHARED_DELL, "Source": source});
 
     let chosen = master.frontend.ask(choose(&dell_there)).await;
@@ -4451,6 +4469,20 @@ fn a_panel_switched_to_a_machine_not_showing_it_yet_keeps_the_choice_until_it_do
     world.rebuild_layout();
     let layout_id = world.layout_id().unwrap();
     assert_eq!(shown(&world), SHARED_DELL);
+    // In the state for the tray, with the machine of each source.
+    let shared = world.shared_screens();
+    assert_eq!(shared.len(), 1, "{shared:?}");
+    assert_eq!(shared[0].monitor, SHARED_DELL);
+    assert_eq!(shared[0].active.as_deref(), Some(SHARED_DELL));
+    let machines: Vec<Option<&str>> = shared[0]
+        .sources
+        .iter()
+        .map(|s| s.machine.as_deref())
+        .collect();
+    assert_eq!(machines, [None, Some("laptop")]);
+    // The laptop is not on its desktop and nothing is known to bring the panel to it.
+    let selectable: Vec<bool> = shared[0].sources.iter().map(|s| s.selectable).collect();
+    assert_eq!(selectable, [true, false]);
     // Nothing known of the laptop's input: it cannot be chosen, nothing could bring
     // the panel to it.
     assert!(world

@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
-use super::{follow, Action, TrayModel};
+use super::{escaped, follow, Action, Entry, Told, TrayModel};
 use crate::api::{self, Call};
 use crate::icons::{self, Badge, MenuIcon, Pixmap, TrayIcon};
 use crate::update::{Command, Notice};
@@ -120,9 +120,10 @@ pub async fn run(
             }
         })
     });
-    follow(&calls, client, frames, |state| {
-        model.lock().unwrap_or_else(|p| p.into_inner()).show(state);
-        post(WM_REDRAW)
+    follow(&calls, client, frames, |told| {
+        model.lock().unwrap_or_else(|p| p.into_inner()).told(&told);
+        // A refusal is a notice too.
+        post(WM_REDRAW) && (!matches!(told, Told::Refused(_)) || post(WM_NOTICE))
     })
     .await;
     if let Some(relay) = relay {
@@ -235,11 +236,16 @@ fn refresh(window: HWND) -> bool {
 
 /// `f` on the tray's model, if there is a tray.
 fn with_model(f: impl FnOnce(&mut TrayModel)) {
+    read_model(f);
+}
+
+/// What `f` reads of the tray's model, if there is a tray.
+fn read_model<T>(f: impl FnOnce(&mut TrayModel) -> T) -> Option<T> {
     TRAY.with(|tray| {
-        if let Some(tray) = tray.borrow().as_ref() {
-            f(&mut tray.model.lock().unwrap_or_else(|p| p.into_inner()));
-        }
-    });
+        tray.borrow()
+            .as_ref()
+            .map(|tray| f(&mut tray.model.lock().unwrap_or_else(|p| p.into_inner())))
+    })
 }
 
 /// Shows the notice waiting in the model as the icon's balloon, unless one is still on
@@ -385,14 +391,7 @@ unsafe extern "system" fn window_procedure(
 }
 
 fn act(action: Action) {
-    TRAY.with(|tray| {
-        if let Some(tray) = tray.borrow().as_ref() {
-            tray.model
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .act(action);
-        }
-    });
+    with_model(|model| model.act(action));
 }
 
 /// The menu at the cursor; the entry chosen, acted on.
@@ -401,6 +400,10 @@ fn act(action: Action) {
 /// a small icon on the screen the menu opens on (screens may differ in scale, and change)
 /// and freed once the menu is gone: a menu does not own its items' bitmaps.
 fn menu(window: HWND) {
+    // The entries as they are now; the one chosen is acted on as it was shown.
+    let Some(entries) = read_model(|model| model.entries()) else {
+        return;
+    };
     let mut at = POINT::default();
     // SAFETY: a position query.
     let _ = unsafe { GetCursorPos(&mut at) };
@@ -416,9 +419,15 @@ fn menu(window: HWND) {
             return;
         };
         let mut labels = Vec::new();
-        for (i, entry) in Action::MENU.iter().enumerate() {
+        for (i, entry) in entries.iter().enumerate() {
             match entry {
-                Some(action) => {
+                Entry::Swap { label, .. } => {
+                    let label = escaped(label, '&');
+                    labels.push(label.encode_utf16().chain(Some(0)).collect::<Vec<u16>>());
+                    let label = PCWSTR(labels.last().unwrap().as_ptr());
+                    let _ = AppendMenuW(menu, MF_STRING, i + 1, label);
+                }
+                Entry::Action(action) => {
                     labels.push(
                         action
                             .label()
@@ -439,7 +448,7 @@ fn menu(window: HWND) {
                         let _ = SetMenuItemInfoW(menu, (i + 1) as u32, false, &item);
                     }
                 }
-                None => {
+                Entry::Separator => {
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
             }
@@ -460,8 +469,15 @@ fn menu(window: HWND) {
         chosen.0 as usize
     };
     free(bitmaps);
-    if let Some(Some(action)) = chosen.checked_sub(1).and_then(|i| Action::MENU.get(i)) {
-        act(*action);
+    match chosen.checked_sub(1).and_then(|i| entries.get(i)) {
+        Some(Entry::Action(action)) => act(*action),
+        Some(Entry::Swap {
+            layout,
+            monitor,
+            source,
+            ..
+        }) => with_model(|model| model.swap(layout, monitor, source)),
+        _ => {}
     }
 }
 

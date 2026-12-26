@@ -57,6 +57,9 @@ fn hook_event(message: Event) -> HookEvent {
 
 /// What the monitor work done away from the loop (`input_switch`) reports back to it.
 enum VcpEvent {
+    /// A command on a network remote ended: it may have paired it, or given a source its
+    /// macro, which the state published after this says ([`Agent::shared_screens`]).
+    RemoteDone,
     /// The inputs read after the rebuild `rebuild`.
     Read {
         rebuild: u64,
@@ -477,7 +480,7 @@ impl<W: AgentWorld> Agent<W> {
 
     /// Drives the network TV remotes paired in `path` (`samsung-tizen.json`, …).
     pub fn with_remote_config(mut self, path: std::path::PathBuf) -> Self {
-        let service = crate::remote::Service::new(path);
+        let mut service = crate::remote::Service::new(path);
         self.remote_pairings = service.pairings();
         self.remote = Some(std::sync::Arc::new(tokio::sync::Mutex::new(service)));
         self
@@ -543,6 +546,7 @@ impl<W: AgentWorld> Agent<W> {
             driven_by: self.driven_by.clone(),
             pointer_locked: self.pointer_locked,
             input_sharing: self.input_sharing.clone(),
+            shared_screens: self.shared_screens(),
             input_backend: self.input_backend,
         }
     }
@@ -643,6 +647,26 @@ impl<W: AgentWorld> Agent<W> {
     ) {
         self.world.fresh_report(report);
         self.serve(call, Some(reserved));
+    }
+
+    /// The panels more than one machine shows, and the sources of theirs that can be
+    /// chosen: a network remote may have a macro for one nothing else brings.
+    fn shared_screens(&self) -> Vec<api::SharedScreen> {
+        let mut screens = self.world.shared_screens();
+        for screen in &mut screens {
+            if screen.sources.iter().all(|s| s.selectable) {
+                continue;
+            }
+            if self.world.remote_target(&screen.monitor).is_err() {
+                continue;
+            }
+            for source in &mut screen.sources {
+                source.selectable |= self
+                    .remote_pairings
+                    .has_source_macro(&screen.monitor, &source.id);
+            }
+        }
+        screens
     }
 
     /// The displays for one change, if no other is under way ([`Self::display_lock`]).
@@ -834,6 +858,7 @@ impl<W: AgentWorld> Agent<W> {
                                 .into(),
                         ),
                         Ok(mut remote) => {
+                            let events = self.vcp_events.clone();
                             tokio::spawn(async move {
                                 // A panel this machine is not wired to now is driven by the
                                 // remote it paired with it, and only read otherwise.
@@ -848,6 +873,7 @@ impl<W: AgentWorld> Agent<W> {
                                     Err("This monitor is on another machine.".into())
                                 };
                                 client.send(api::answer(id, result));
+                                let _ = events.send(VcpEvent::RemoteDone);
                             });
                             return;
                         }
@@ -2437,6 +2463,8 @@ impl<W: AgentWorld> Agent<W> {
                         Some(VcpEvent::Selected { from, display, value, request, result }) => {
                             self.selected(from, display, value, request, result)
                         }
+                        // The loop publishes what changed.
+                        Some(VcpEvent::RemoteDone) => {}
                         None => vcp_events = None,
                     }
                     continue;

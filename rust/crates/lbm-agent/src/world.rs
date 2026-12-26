@@ -102,6 +102,11 @@ pub trait AgentWorld: World {
         Err("this agent shows no other machine's screens".to_owned())
     }
 
+    /// The panels of the current layout more than one machine shows; none by default.
+    fn shared_screens(&self) -> Vec<crate::api::SharedScreen> {
+        Vec::new()
+    }
+
     /// Keeps the inputs of the panel `monitor` of the current layout shows apart, or
     /// lets them merge again (multi-PC, picture-by-picture): remembered for the panel,
     /// not the layout, since it decides which monitors the layout has. Refused as
@@ -1095,6 +1100,12 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             self.switching.push((monitor.to_owned(), source.to_owned()));
         }
         Ok(switch)
+    }
+    fn shared_screens(&self) -> Vec<crate::api::SharedScreen> {
+        self.layout
+            .as_ref()
+            .map(crate::api::shared_screens)
+            .unwrap_or_default()
     }
     fn input_reads(&self, publishing: bool) -> Vec<crate::input_switch::InputRead> {
         self.layout

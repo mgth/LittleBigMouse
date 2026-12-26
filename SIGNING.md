@@ -28,20 +28,13 @@ Little Big Mouse collects no analytics and sends no telemetry. What it stores, a
 
 ## One-time SignPath setup
 
-1. Apply for Little Big Mouse at SignPath Foundation and connect the `mgth/LittleBigMouse` repository through the SignPath GitHub App.
-2. Add an *application* artifact configuration: root is the GitHub artifact ZIP, signing `LittleBigMouse.Ui.Avalonia.exe`, `LittleBigMouse.Hook.exe` and the eligible DLLs it contains.
-3. Add an *installer* artifact configuration: root is the GitHub artifact ZIP, signing `LittleBigMouse_*.exe`.
-4. Add a release signing policy using the SignPath Foundation certificate.
-5. Store the API token as the `SIGNPATH_API_TOKEN` Actions **secret**, and add these Actions **variables**:
-   - `SIGNPATH_ORGANIZATION_ID`
-   - `SIGNPATH_PROJECT_SLUG`
-   - `SIGNPATH_SIGNING_POLICY_SLUG`
-   - `SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG`
-   - `SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG`
+**This branch, the 5.x line, is not signed, and nothing has to be set up for it:** a `v*` tag drafts the unsigned installer. The SignPath project, its artifact configurations and the GitHub variables are for the 6.x releases (`lbm-*` tags), as [SIGNING.md on the `v6` branch](https://github.com/mgth/LittleBigMouse/blob/v6/SIGNING.md) describes.
 
-`SIGNPATH_PROJECT_SLUG` is the switch. While it is unset, a `v*` tag drafts the unsigned installer exactly as it did before; once it is set, the signed release job takes over and the unsigned path stands down. Nothing has to be merged or reverted on the day the SignPath application is approved.
+The workflow here only signs if the variable `SIGNPATH_MASTER_PROJECT_SLUG` exists. **Do not add it.** Repository variables apply to every branch, so this branch does not read `SIGNPATH_PROJECT_SLUG`, which turns on signing for 6.x: those artifact configurations refuse the files built here. Signing a 5.x release would take artifact configurations of its own, and new variable names for their slugs, since the ones this workflow reads are shared with `v6`.
 
 ## What the tag build does
+
+On this branch, only the unsigned installer is drafted. What follows is what the signing job does if it is ever set up for 5.x.
 
 Signing the setup `.exe` alone would leave the binaries inside it unsigned, and those are the ones Windows judges once they are installed on disk. So the binaries are signed first, then the installer is **recompiled** from the signed files (`ISCC /DSourceDir=...`) and signed in turn.
 

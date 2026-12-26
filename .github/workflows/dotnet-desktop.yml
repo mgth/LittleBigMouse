@@ -248,6 +248,15 @@ jobs:
         # Also fails the step if ISCC somehow reported success without producing it.
         Get-ChildItem LittleBigMouse.Setup\LittleBigMouse_*.exe | Select-Object Name, Length
 
+    # The setup program is signed under the same two constraints as the programs it
+    # carries (SIGNING.md), and Inno Setup writes its version resource, not Cargo: it
+    # pads the two strings with spaces, removed here so that the installer tested,
+    # uploaded and signed is the one that was checked.
+    - name: Verify installer version resource
+      run: |
+        ./LittleBigMouse.Setup/Trim-InstallerVersion.ps1
+        ./LittleBigMouse.Setup/Test-InstallerVersion.ps1 -Version "${{ steps.ver.outputs.version }}"
+
     # Compiling proves little about the [Code] section: install over what a 5.x
     # installation leaves, its logon task included, and uninstall. The runner is
     # thrown away afterwards.
@@ -352,6 +361,10 @@ jobs:
         signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         artifact-configuration-slug: ${{ vars.SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG }}
         github-artifact-id: ${{ steps.signing-input-app.outputs.artifact-id }}
+        # The artifact configuration refuses a file whose product version is not
+        # this one (SIGNING.md). Each value has to be a JSON string.
+        parameters: |
+          version: ${{ toJSON(steps.ver.outputs.version) }}
         wait-for-completion: true
         # The Foundation release policy gates on a human approving the request,
         # and the action's 10-minute default expires long before that happens.
@@ -385,6 +398,8 @@ jobs:
           "/DSourceDir=${{ steps.signed.outputs.dir }}" `
           LittleBigMouse.Setup\LittleBigMouse.iss
         Get-ChildItem LittleBigMouse.Setup\LittleBigMouse_*.exe | Select-Object Name, Length
+        ./LittleBigMouse.Setup/Trim-InstallerVersion.ps1
+        ./LittleBigMouse.Setup/Test-InstallerVersion.ps1 -Version "${{ steps.ver.outputs.version }}"
 
     - name: Upload installer signing input
       id: signing-input-installer
@@ -405,6 +420,8 @@ jobs:
         signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
         github-artifact-id: ${{ steps.signing-input-installer.outputs.artifact-id }}
+        parameters: |
+          version: ${{ toJSON(steps.ver.outputs.version) }}
         wait-for-completion: true
         wait-for-completion-timeout-in-seconds: 3600
         output-artifact-directory: artifacts\signed-installer

@@ -17,10 +17,20 @@
   #define AppVer GetVersionNumbersString(SourceDir + '\lbm-agent.exe')
 #endif
 
+; The numeric half of AppVer (6.0.0 of 6.0.0-beta.1): the binary version fields of
+; the setup .exe hold numbers only.
+#define AppNumVer Pos("-", AppVer) > 0 ? Copy(AppVer, 1, Pos("-", AppVer) - 1) : AppVer
+
 [Setup]
 AppId={{C170D4ED-CDCC-4383-8907-B85461E643FF}
 AppName=Little Big Mouse
 AppVersion={#AppVer}
+; The version resource of the setup .exe. SignPath signs it only under this product
+; name and this product version (SIGNING.md), the same two the programs carry.
+VersionInfoVersion={#AppNumVer}
+VersionInfoProductVersion={#AppNumVer}
+VersionInfoProductName=Little Big Mouse
+VersionInfoProductTextVersion={#AppVer}
 DefaultDirName={commonpf}\LittleBigMouse
 DefaultGroupName=Little Big Mouse
 UninstallDisplayIcon={app}\lbm-app.exe

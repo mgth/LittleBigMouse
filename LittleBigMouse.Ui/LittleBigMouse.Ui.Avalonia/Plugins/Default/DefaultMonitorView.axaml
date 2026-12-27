@@ -49,7 +49,7 @@
                 <Label
                     FontSize="{Binding Path=Bounds.Height, ElementName=Center, Converter={StaticResource Scale},ConverterParameter=0.5}"
                     Margin="0,-7,0,-5"
-                    Content ="{Binding Path=Model.ActiveSource.Source.SourceNumber,FallbackValue=X}"
+                    Content ="{Binding Path=Model.ActiveSource.Source.DisplayNumber,FallbackValue=X}"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
 					HorizontalContentAlignment="Center"

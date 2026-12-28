@@ -84,8 +84,10 @@ pub fn plan(
         return Ok(None);
     }
     let attach = side(layout, remotes, source).ok_or_else(|| {
-        let (why, _) = unasked(layout, remotes, source);
-        format!("{why}: its output to {monitor} cannot be attached")
+        format!(
+            "{}: its output to {monitor} cannot be attached",
+            unasked(source)
+        )
     })?;
     Ok(Some(OutputSwap {
         attach,
@@ -114,9 +116,9 @@ pub fn hidden(
     let unknown = elsewhere(layout, panel, shown)
         .find(|s| s.source.host.is_some() && side(layout, remotes, &s.source.id).is_none());
     if let Some(s) = unknown {
-        let (why, once) = unasked(layout, remotes, &s.source.id);
         return Err(format!(
-            "{why}: its output to {monitor} cannot be attached again; try again once {once}"
+            "{}: its output to {monitor} cannot be attached again; try again once it is back",
+            unasked(&s.source.id)
         ));
     }
     Ok(others(layout, remotes, panel, shown, false))
@@ -178,17 +180,11 @@ pub fn hides(layout: &Layout, monitor: &str, source: &str) -> bool {
         })
 }
 
-/// Why nothing can be asked of the output of the source `id` ([`side`] has none), and
-/// what to wait for.
-fn unasked(layout: &Layout, remotes: &[RemoteScreens], id: &str) -> (String, &'static str) {
-    let host = layout.source(id).and_then(|s| s.source.host.as_deref());
-    let linked = host.is_none_or(|host| remotes.iter().any(|r| r.machine_id == host));
-    if linked {
-        let why = format!("the machine of {id} no longer reports that display");
-        (why, "it does")
-    } else {
-        (format!("the machine of {id} is not linked"), "it is")
-    }
+/// Why nothing can be asked of the output of the source `id`, [`side`] having none. Both
+/// causes at once: a machine linked that reports no display at all has no
+/// [`RemoteScreens`] either.
+fn unasked(id: &str) -> String {
+    format!("the machine of {id} is not linked, or no longer reports that display")
 }
 
 /// The machine of the source `id`, and its name for the output.
@@ -214,6 +210,9 @@ fn side(layout: &Layout, remotes: &[RemoteScreens], id: &str) -> Option<Side> {
 mod tests {
     use super::*;
     use crate::input_switch::tests::{desk, LAPTOP};
+    use crate::peers::tests::{entry, state};
+    use crate::peers::PeerState;
+    use lbm_net::wire::Role;
 
     fn laptop() -> Side {
         Side::Remote {
@@ -314,19 +313,19 @@ mod tests {
                 hidden(&d.layout, &d.remotes, &d.dell),
                 Ok(vec![left(&d.there, laptop())])
             );
-            // That display just gone, or its link, the layout not rebuilt yet: it could
-            // not be asked, and why is said.
-            let refused = |d: &crate::input_switch::tests::Desk, why: &str| {
+            // That display just gone, then all of them, as a machine still linked says it,
+            // the layout not rebuilt yet: it could not be asked, and why is said.
+            for displays in [1, 0] {
+                let mut laptop = entry(LAPTOP, Role::Remote, PeerState::Paired, true);
+                laptop.peer.displays.truncate(displays);
+                d.remotes = state(true, LAPTOP, vec![laptop]).remote_screens();
+                assert_eq!(d.remotes.len(), displays);
                 let off = hidden(&d.layout, &d.remotes, &d.dell).unwrap_err();
                 let chosen = plan(&d.layout, &d.remotes, &d.dell, &d.there, Some(&d.here));
                 for said in [off, chosen.unwrap_err()] {
-                    assert!(said.contains(why), "{said}");
+                    assert!(said.contains("no longer reports that display"), "{said}");
                 }
-            };
-            d.remotes[0].displays.retain(|d| d.id != "HDMI-1");
-            refused(&d, "no longer reports that display");
-            d.remotes.clear();
-            refused(&d, "is not linked");
+            }
         }
     }
 }

@@ -133,12 +133,17 @@ impl Returns {
             if off.seen_off {
                 return !on;
             }
-            off.seen_off = !on;
-            if !up_to_date {
-                off.since = None;
-                return true;
+            // Before anything else: its time may have passed since this was last looked at.
+            if off.since.is_some_and(|since| since.elapsed() >= LAYOUT_LAG) {
+                return false;
             }
-            off.since.get_or_insert_with(Instant::now).elapsed() < LAYOUT_LAG
+            off.seen_off = !on;
+            if up_to_date {
+                off.since.get_or_insert_with(Instant::now);
+            } else {
+                off.since = None;
+            }
+            true
         });
     }
 
@@ -304,6 +309,19 @@ mod tests {
         assert!(said(&returns).is_empty());
         tokio::time::advance(LAYOUT_LAG / 2).await;
         returns.settle(|_| Some(true), true);
+        returns.settle(|_| None, true);
+        assert!(said(&returns).is_empty());
+    }
+
+    /// Nothing looks at it between two events: its time may have passed long before the one
+    /// that makes the layout old.
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_past_its_time_is_not_revived_by_a_layout_out_of_date() {
+        let mut returns = asked();
+        returns.ended(&laptop().side, Some(1), Err("suspended".into()));
+        returns.settle(|_| Some(true), true);
+        tokio::time::advance(LAYOUT_LAG).await;
+        returns.settle(|_| Some(true), false);
         returns.settle(|_| None, true);
         assert!(said(&returns).is_empty());
     }

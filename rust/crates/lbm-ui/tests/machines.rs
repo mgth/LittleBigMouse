@@ -113,6 +113,32 @@ fn the_page_says_another_sharing_tool_runs() {
     assert!(h.query_by_label(warning).is_some());
 }
 
+/// The bottom bar's word may be the only place that says what to do: all of it is read, in
+/// the smallest window too.
+#[test]
+fn what_to_do_about_an_output_that_may_be_off_fits_the_smallest_window() {
+    let off = lbm_ipc::displays::StillOff {
+        monitor: "LG".into(),
+        screen: "LG".into(),
+        source: "there".into(),
+        machine: Some("laptop".into()),
+        error: "the link to it was lost before it answered".into(),
+    };
+    let size = egui::vec2(480.0, 320.0);
+    let mut h = Harness::builder().with_size(size).build_ui(|ui| {
+        lbm_ui::theme::install(ui.ctx());
+        egui::Panel::bottom("controls").show(ui, |ui| {
+            ui.horizontal(|ui| machines::still_off_status(ui, std::slice::from_ref(&off)));
+        });
+    });
+    h.run();
+    h.get_by_label("An output may be off").hover();
+    h.run_steps(60);
+    let said = h.get_by_label_contains("may still be off").rect();
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    assert!(window.contains_rect(said), "{said:?}");
+}
+
 /// Reported on v6 d51f72d7: with Deskflow's window open and nothing started from it,
 /// the bar said "Deskflow also running". The window alone is "open"; only a process
 /// that routes, or may, is "running".

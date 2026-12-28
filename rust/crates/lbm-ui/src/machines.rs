@@ -413,7 +413,12 @@ pub fn still_off_status(ui: &mut egui::Ui, off: &[lbm_ipc::displays::StillOff]) 
         several => format!("{several} outputs may be off"),
     };
     let said: Vec<String> = off.iter().map(lbm_ipc::displays::StillOff::text).collect();
-    crate::theme::status(ui, &text, crate::theme::AMBER).on_hover_text(said.join("\n"));
+    crate::theme::status(ui, &text, crate::theme::AMBER).on_hover_ui(|ui| {
+        // Room for the tooltip's own margins on both sides, in a small window.
+        let room = ui.ctx().content_rect().width() - 32.0;
+        ui.set_max_width(room.min(ui.spacing().tooltip_width));
+        ui.label(said.join("\n"));
+    });
 }
 
 /// The Machines page. `rescue` is the rescue shortcut, which the pointer lock's may not

@@ -2029,10 +2029,33 @@ impl<W: AgentWorld> Agent<W> {
             self.wait_for_displays();
         }
         if let Some(older) = overtaken {
-            let why = "a newer request for that output took its place".to_owned();
-            self.output_changed(older.then, older.connector, older.attach, Err(why));
+            self.retired(older);
         }
         Ok(())
+    }
+
+    /// A master's order to have its output to `display` attached, or not, was refused at
+    /// once. One to the contrary still waiting is not its last word all the same: carried
+    /// out later, it would leave the output as it is no longer wanted.
+    fn retire_contrary(&mut self, display: &str, attach: bool) {
+        let contrary = |w: &WaitingOutput| {
+            w.attach != attach
+                && matches!(&w.then, OutputFor::Masters(orders)
+                    if orders.iter().any(|o| o.display == display))
+        };
+        // The wait begun for it goes on, for the next change or for none
+        // ([`Self::displays_free`]).
+        while let Some(at) = self.waiting.iter().position(contrary) {
+            if let Some(older) = self.waiting.remove(at) {
+                self.retired(older);
+            }
+        }
+    }
+
+    /// `older`, no longer waiting, is answered: it is not carried out.
+    fn retired(&mut self, older: WaitingOutput) {
+        let why = "a newer request for that output took its place".to_owned();
+        self.output_changed(older.then, older.connector, older.attach, Err(why));
     }
 
     /// Waits for the displays for the first change of [`Self::waiting`]
@@ -2216,6 +2239,7 @@ impl<W: AgentWorld> Agent<W> {
         // Started: answered once done. Not even started: answered now.
         if let Err(error) = started {
             eprintln!("[lbm-agent] {from} asked to change {display}: {error}");
+            self.retire_contrary(&display, attach);
             if let Some(peers) = self.peers.as_mut() {
                 peers.output_set(&from, &display, attach, request, Some(error));
             }
@@ -3994,6 +4018,8 @@ mod swap_tests {
         gone: Vec<Hidden>,
         /// Whether its source here is attached by a tool that fails.
         fails: bool,
+        /// Its layout lacks the monitors a master names.
+        unknown: bool,
         /// The changes of this machine's outputs, in order.
         changes: Vec<(String, Change)>,
         /// How many times the outputs were put back, on the way out.
@@ -4059,6 +4085,9 @@ mod swap_tests {
             Ok(None)
         }
         fn display_connector(&self, _: &str) -> Result<String, String> {
+            if self.unknown {
+                return Err("not a monitor of this machine".into());
+            }
             Ok("DP-3".into())
         }
         fn restore_after_engine(&mut self) -> Option<crate::world::GapJob> {
@@ -4542,6 +4571,53 @@ mod swap_tests {
         assert!(agent.waiting.is_empty());
         ask(&mut agent, false);
         assert_eq!(agent.world.changes.len(), 3, "at once, nothing waiting");
+    }
+
+    /// The master's last word is refused at once, while its older one waits: that one is
+    /// not carried out once the displays are free, whatever the state then. The same
+    /// asked twice still is, and what waits behind is.
+    #[tokio::test]
+    async fn an_order_refused_at_once_overtakes_the_one_that_waits() {
+        for (suspended, last, made) in [
+            (true, true, &[Change::Attach][..]),
+            (false, true, &[Change::Attach]),
+            (true, false, &[Change::Detach, Change::Attach]),
+        ] {
+            let mut agent = agent(Desk {
+                shown: "here".into(),
+                ..Default::default()
+            });
+            let held = agent.reserve_display();
+            agent.output_asked("desk".into(), "P".into(), false, None);
+            // This machine's own change, behind it.
+            let own = OutputFor::Panel {
+                monitor: "PHL".into(),
+                source: "here".into(),
+            };
+            agent.change_local_output("DP-3", true, own).unwrap();
+            if suspended {
+                agent.handle(Input::Hook(HookEvent::Suspended));
+            } else {
+                agent.world.unknown = true;
+            }
+            agent.output_asked("desk".into(), "P".into(), last, None);
+            assert_eq!(agent.waiting.len(), made.len());
+            if suspended {
+                agent.handle(Input::Hook(HookEvent::Resumed));
+            }
+            agent.world.unknown = false;
+            drop(held);
+            for _ in made {
+                displays_freed(&mut agent).await;
+                output_done(&mut agent).await;
+            }
+            let changes: Vec<Change> = agent.world.changes.iter().map(|(_, c)| *c).collect();
+            assert_eq!(changes, made, "suspended {suspended}, last {last}");
+            // Nothing waits any more, and the next is done at once.
+            assert!(agent.waiting.is_empty());
+            agent.output_asked("desk".into(), "P".into(), false, None);
+            assert_eq!(agent.world.changes.len(), made.len() + 1);
+        }
     }
 
     /// A master's order takes the place of its own only: this machine's change goes first,

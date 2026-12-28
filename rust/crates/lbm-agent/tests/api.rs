@@ -5016,16 +5016,17 @@ async fn a_remote_still_changing_an_output_waits_and_keeps_its_masters_last_word
 }
 
 /// A remote whose hook says the desktop is suspended tells its master, before it refuses
-/// what it is asked meanwhile, and again once the desktop is back.
+/// what it is asked, that its screens may be old; and that they no longer are only once
+/// it has read them again and told what it found.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_remote_suspended_by_its_hook_tells_its_master() {
+async fn a_remote_suspended_by_its_hook_is_believed_once_its_screens_are_read() {
     use lbm_net::wire::{Control, Hello, Role};
     let tmp = tempfile::tempdir().unwrap();
     let desk = lbm_net::identity::Identity::load_or_create(&tmp.path().join("desk")).unwrap();
     let fake = FakeHook::bind(&endpoints(&tmp).0).unwrap();
-    let outputs = LaptopOutputs::new(false, Duration::ZERO);
-    let (_frontend, _, address) = laptop_agent(&tmp, outputs, desk.fingerprint()).await;
+    let outputs = LaptopOutputs::new(true, Duration::ZERO);
+    let (_frontend, _, address) = laptop_agent(&tmp, outputs.clone(), desk.fingerprint()).await;
     let listens = || fake.received().iter().any(|c| matches!(c, Command::Listen));
     eventually(listens, "the agent on its hook").await;
     let mut link = lbm_net::link::connect(
@@ -5039,30 +5040,38 @@ async fn a_remote_suspended_by_its_hook_tells_its_master() {
     .accept()
     .await
     .unwrap();
-    let word = |c: &Control| {
-        matches!(
-            c,
-            Control::DesktopSuspended { .. } | Control::OutputSet { .. }
-        )
-    };
+    // Its output is on, and nothing about it is changing.
+    let on = |c: &Control| matches!(c, Control::Displays { displays, .. } if displays[1].attached);
+    next_control_where(&mut link, on).await;
 
+    // It goes off, and the laptop to sleep before it could say so.
     fake.broadcast(&Event::Suspended);
-    let said = next_control_where(&mut link, word).await;
-    assert_eq!(said, Control::DesktopSuspended { suspended: true });
+    let any = |c: &Control| !matches!(c, Control::Wallpapers { .. });
+    let said = next_control_where(&mut link, any).await;
+    assert_eq!(said, Control::DisplaysStale { stale: true });
+    outputs
+        .attached
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let order = Control::SetOutput {
         display: "HDMI-1".into(),
         attach: true,
         request: Some(1),
     };
     link.sender().control(&order).await.unwrap();
-    let answer = next_control_where(&mut link, word).await;
+    let answer = next_control_where(&mut link, any).await;
     assert!(
         matches!(&answer, Control::OutputSet { error: Some(why), .. } if why.contains("suspended")),
         "{answer:?}"
     );
+
     fake.broadcast(&Event::Resumed);
-    let said = next_control_where(&mut link, word).await;
-    assert_eq!(said, Control::DesktopSuspended { suspended: false });
+    let said = next_control_where(&mut link, any).await;
+    assert!(
+        matches!(&said, Control::Displays { displays, .. } if !displays[1].attached),
+        "{said:?}"
+    );
+    let said = next_control_where(&mut link, any).await;
+    assert_eq!(said, Control::DisplaysStale { stale: false });
 }
 
 /// Two agents: the desk turns "Detach from the machine it does not show" off, and the

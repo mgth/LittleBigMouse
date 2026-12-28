@@ -135,7 +135,8 @@ impl Returns {
         self.off.retain_mut(|off| {
             let on = attached(&off.asked) == Some(true);
             if off.seen_off {
-                return !on;
+                // An old word that it is on takes nothing back.
+                return !(on && up_to_date(&off.asked));
             }
             // Before anything else: its time may have passed since this was last looked at.
             if off.since.is_some_and(|since| since.elapsed() >= LAYOUT_LAG) {

@@ -641,7 +641,7 @@ impl<W: AgentWorld> Agent<W> {
                 self.reconciler.up_to_date()
                     && match &asked.side {
                         Side::Remote { machine_id, .. } => {
-                            !peers.is_some_and(|p| p.suspended(machine_id))
+                            !peers.is_some_and(|p| p.displays_stale(machine_id))
                         }
                         Side::Local { .. } => true,
                     }
@@ -3461,13 +3461,8 @@ impl<W: AgentWorld> Agent<W> {
     /// One input through the reconciler, then its effects.
     pub fn handle(&mut self, input: Input) {
         let rebuilds = self.reconciler.rebuild_count();
-        let suspended = self.reconciler.suspended();
+        let was_up_to_date = self.reconciler.up_to_date();
         let effects = self.reconciler.handle(input, &mut self.world);
-        if self.reconciler.suspended() != suspended {
-            if let Some(peers) = &mut self.peers {
-                peers.suspended(!suspended);
-            }
-        }
         for effect in effects {
             self.apply(effect);
         }
@@ -3483,6 +3478,13 @@ impl<W: AgentWorld> Agent<W> {
             // only ever reaches the layout and the masters, never a monitor.
             self.read_inputs();
             self.read_wallpapers();
+        }
+        // After the screens themselves: told they are up to date, a master believes them.
+        let up_to_date = self.reconciler.up_to_date();
+        if up_to_date != was_up_to_date {
+            if let Some(peers) = &mut self.peers {
+                peers.displays_stale(!up_to_date);
+            }
         }
     }
 
@@ -4732,7 +4734,7 @@ mod swap_tests {
         for suspended in [true, false] {
             let mut agent = agent(Desk::default());
             let mut asleep = peers(true, true, true);
-            asleep.peers[0].suspended = suspended;
+            asleep.peers[0].displays_stale = suspended;
             agent.peers_changed(asleep);
             let asked = Asked {
                 monitor: "PHL".into(),
@@ -4753,6 +4755,25 @@ mod swap_tests {
             agent.peers_changed(peers(true, true, false));
             agent.publish();
             assert_eq!(agent.returns.current().len(), usize::from(suspended));
+        }
+    }
+
+    /// The laptop said off is linked again while suspended: it tells what it knew of its
+    /// output, on, which takes nothing back until it has read its screens again.
+    #[tokio::test]
+    async fn a_suspended_remote_linked_again_does_not_take_back_a_failure() {
+        for on in [true, false] {
+            let mut agent = laptop_said_off();
+            agent.peers_changed(peers(false, false, false));
+            agent.publish();
+            let mut asleep = peers(true, true, true);
+            asleep.peers[0].displays_stale = true;
+            agent.peers_changed(asleep);
+            agent.publish();
+            assert_eq!(agent.returns.current().len(), 1);
+            agent.peers_changed(peers(true, true, on));
+            agent.publish();
+            assert_eq!(agent.returns.current().len(), usize::from(!on));
         }
     }
 

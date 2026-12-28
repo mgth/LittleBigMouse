@@ -81,8 +81,9 @@ pub(super) enum Command {
     PointerLockShortcut(String),
     /// The hook locked the pointer, or let it go (`Service::hook_locked`).
     PointerLocked(bool),
-    /// This machine's desktop is suspended, or back (`Service::suspended`).
-    Suspended(bool),
+    /// What was told of this machine's screens may be old, or no longer
+    /// (`Service::displays_stale`).
+    DisplaysStale(bool),
     /// Whether this machine's hook reads the lock keys' state (`Service::hook_reads_locks`).
     HookReadsLocks(bool),
     /// Whether this machine's hook names the machine of every crossing
@@ -215,7 +216,7 @@ pub(super) struct Start {
     pub options: link::Options,
     pub input_endpoint: Option<String>,
     pub hook_reads_locks: bool,
-    pub suspended: bool,
+    pub displays_stale: bool,
     /// Whether this machine's hook names the machine of every crossing
     /// (`Service::hook_names_hosts`): every linked remote is then driven at once.
     pub hook_names_hosts: bool,
@@ -265,8 +266,8 @@ struct Live {
     /// The wallpapers it last sent (a remote's only): their revision on that link, the
     /// stamp the frontends know them by, and the pictures.
     wallpapers: Option<(u64, u64, Vec<PeerWallpaper>)>,
-    /// It said its desktop is suspended (a remote's only): `Control::DesktopSuspended`.
-    suspended: bool,
+    /// It said `displays` may be old (a remote's only): `Control::DisplaysStale`.
+    displays_stale: bool,
     /// What it last said of the input this machine sends it (a remote's only):
     /// `Control::InjectionBlocked`.
     blocked: Option<InjectionBlock>,
@@ -391,8 +392,8 @@ struct Actor {
     problems: HashMap<String, LinkProblem>,
     /// This machine's screens, and how many times they changed.
     displays: Vec<PeerDisplay>,
-    /// This machine's desktop is suspended: `displays` may be old.
-    suspended: bool,
+    /// `displays` may be old: they are changing, or the desktop is suspended.
+    displays_stale: bool,
     revision: u64,
     /// This machine's wallpapers, and how many times they changed.
     wallpapers: Vec<PeerWallpaper>,
@@ -561,7 +562,7 @@ pub(super) async fn run(
         // the first change after it is told apart.
         revision: u64::from(start.displays.is_some()),
         displays: start.displays.unwrap_or_default(),
-        suspended: start.suspended,
+        displays_stale: start.displays_stale,
         wallpapers: Vec::new(),
         wallpaper_revision: 0,
         wallpaper_stamp: 0,
@@ -706,7 +707,7 @@ impl Actor {
                     },
                     role: paired.role,
                     state: PeerState::Paired,
-                    suspended: live.is_some_and(|live| live.suspended),
+                    displays_stale: live.is_some_and(|live| live.displays_stale),
                     problem: self.problems.get(&paired.machine_id).cloned(),
                     overlay_error: self.overlay_errors.get(&paired.machine_id).cloned(),
                     // What the agent last said is kept for when the stream goes back to
@@ -746,7 +747,7 @@ impl Actor {
                 problem: None,
                 overlay_error: None,
                 injection_blocked: None,
-                suspended: false,
+                displays_stale: false,
             }
         }));
         PeersState {
@@ -823,7 +824,7 @@ impl Actor {
                 self.sharing.set_options(options, &peers);
             }
             Command::PointerLocked(locked) => self.pointer_locked = locked,
-            Command::Suspended(suspended) => self.local_suspended(suspended),
+            Command::DisplaysStale(stale) => self.local_displays_stale(stale),
             Command::HookReadsLocks(reads) => self.hook.set_reads_locks(reads),
             Command::HookNamesHosts(names) if names != self.names_hosts => {
                 eprintln!(
@@ -1119,7 +1120,7 @@ impl Actor {
             problem: None,
             overlay_error: None,
             injection_blocked: None,
-            suspended: false,
+            displays_stale: false,
         }
     }
 
@@ -1271,9 +1272,7 @@ impl Actor {
             self.internal.clone(),
             self.hook.sink(),
         ));
-        // This machine is the remote: its screens, from the first moment.
         if info.hello.role == Role::Master {
-            self.send_displays(&sender);
             // What was last read: the agent reads again for a master that links, and a
             // newer reading follows under a higher revision if the desktop changed since.
             if self.wallpaper_revision > 0 {
@@ -1301,16 +1300,20 @@ impl Actor {
                 }
             }
         });
-        // This machine is the remote: its screens may not be as it reports them.
-        if self.suspended && info.hello.role == Role::Master {
-            let _ = outputs.send(Control::DesktopSuspended { suspended: true });
+        // This machine is the remote: its screens, from the first moment, and first whether
+        // they may not be so any more.
+        if info.hello.role == Role::Master {
+            if self.displays_stale {
+                let _ = outputs.send(Control::DisplaysStale { stale: true });
+            }
+            self.send_displays(&outputs);
         }
         let live = Live {
             id,
             sender,
             outputs,
             info,
-            suspended: false,
+            displays_stale: false,
             displays: None,
             wallpapers: None,
             overlay_revision: 0,
@@ -1454,8 +1457,8 @@ impl Actor {
                     live.displays = Some((revision, displays));
                 }
             }
-            Control::DesktopSuspended { suspended } if live.info.hello.role == Role::Remote => {
-                live.suspended = suspended;
+            Control::DisplaysStale { stale } if live.info.hello.role == Role::Remote => {
+                live.displays_stale = stale;
             }
             Control::Wallpapers {
                 revision,
@@ -2213,24 +2216,20 @@ impl Actor {
                 self.overlay_failed(&overlaid.master, overlaid.revision, error);
             }
         }
-        let masters: Vec<LinkSender> = self
-            .links
-            .values()
-            .filter(|live| live.info.hello.role == Role::Master)
-            .map(|live| live.sender.clone())
-            .collect();
-        for sender in masters {
-            self.send_displays(&sender);
+        for live in self.links.values() {
+            if live.info.hello.role == Role::Master {
+                self.send_displays(&live.outputs);
+            }
         }
     }
 
-    /// This machine's desktop is suspended, or back: every master this machine is the remote
-    /// of is told, in order with the answers to what it asks of the outputs.
-    fn local_suspended(&mut self, suspended: bool) {
-        self.suspended = suspended;
+    /// What was told of this machine's screens may be old, or no longer: every master this
+    /// machine is the remote of is told, in order with what it is told of them.
+    fn local_displays_stale(&mut self, stale: bool) {
+        self.displays_stale = stale;
         for live in self.links.values() {
             if live.info.hello.role == Role::Master {
-                let _ = live.outputs.send(Control::DesktopSuspended { suspended });
+                let _ = live.outputs.send(Control::DisplaysStale { stale });
             }
         }
     }
@@ -2254,8 +2253,9 @@ impl Actor {
         }
     }
 
-    /// As `send_displays`, and in a task of its own for the same reason. The pictures go
-    /// from the remote to the master, the opposite way to the input stream, so they never
+    /// In a task of its own, for a control message may wait for room on a busy link, and
+    /// this loop may not. Two sends can overtake each other that way, which the revision
+    /// makes harmless — the master keeps the highest. The pictures go from the remote to the master, the opposite way to the input stream, so they never
     /// queue ahead of a click.
     fn send_wallpapers(&self, sender: &LinkSender) {
         let message = Control::Wallpapers {
@@ -2289,22 +2289,18 @@ impl Actor {
         }))
     }
 
-    /// Queued in a task of its own: a control message may wait for room on a busy
-    /// link, and this loop may not. Two sends can overtake each other that way, which
-    /// the revision makes harmless — the master keeps the highest.
-    fn send_displays(&self, sender: &LinkSender) {
+    /// On the ordered queue of the link (`Live::outputs`): a control message may wait for
+    /// room on a busy link, and this loop may not; and what is said of these screens
+    /// around it (`Control::DisplaysStale`) may not overtake it.
+    fn send_displays(&self, outputs: &mpsc::UnboundedSender<Control>) {
         // Nothing before this machine's screens were read once: an empty list would say
         // "no screen" to a master (#849 review). They are sent when they are.
         if self.revision == 0 {
             return;
         }
-        let message = Control::Displays {
+        let _ = outputs.send(Control::Displays {
             revision: self.revision,
             displays: self.displays.clone(),
-        };
-        let sender = sender.clone();
-        tokio::spawn(async move {
-            let _ = sender.control(&message).await;
         });
     }
 

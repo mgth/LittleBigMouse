@@ -44,6 +44,8 @@ struct FakeWorld {
     /// What each rebuild adopts, when the world says ([`World::built_signature`]).
     adopts: Option<Box<dyn FnMut() -> String>>,
     adopted: Option<String>,
+    /// The read begun at the last change is still under way ([`World::displays_read_since`]).
+    reading: bool,
 }
 
 /// The display of the desktop a [`Harness::over`] reading with `-short` leaves out.
@@ -62,6 +64,10 @@ impl World for FakeWorld {
 
     fn built_signature(&mut self) -> Option<String> {
         self.adopted.clone()
+    }
+
+    fn displays_read_since(&self) -> bool {
+        !self.reading
     }
 
     fn missing_displays(&self) -> Vec<String> {
@@ -118,6 +124,7 @@ impl Harness {
                 wanted: None,
                 adopts: None,
                 adopted: None,
+                reading: false,
             },
             now: Duration::ZERO,
             timers: Vec::new(),
@@ -702,6 +709,46 @@ fn the_first_layout_is_checked_as_well() {
     assert_eq!(h.reconciler.last_built_signature(), "three");
 }
 
+/// The tools that read the displays answer after the settle loop, which had the last
+/// report twice: the engine is hooked at once on the layout of that one, but the layout
+/// is not said up to date before what they say is in it, whether it is the same or not.
+#[test]
+fn a_layout_is_up_to_date_once_the_displays_are_read_since_their_change() {
+    for (event, after) in [
+        (HookEvent::DisplayChanged, "two"),
+        (HookEvent::Resumed, "two"),
+        (HookEvent::Resumed, "one"),
+    ] {
+        let (mut h, now) = Harness::over("one");
+        h.send(Input::DisplayChanged);
+        h.settle();
+        assert!(h.reconciler.up_to_date());
+        // The hook unhooks itself over it.
+        h.send(Input::Hook(HookEvent::Stopped));
+        let starts = h.starts();
+        if event == HookEvent::Resumed {
+            h.send(Input::Hook(HookEvent::Suspended));
+        }
+        h.send(Input::Hook(event.clone()));
+        h.world.reading = true;
+        h.advance(Duration::from_millis(50));
+        assert!(!h.reconciler.up_to_date(), "{event:?}, {after}");
+        assert!(h.starts() > starts, "hooked meanwhile");
+        // A Refresh reads the same old report.
+        h.send(Input::Refresh);
+        h.advance(Duration::from_millis(50));
+        assert!(!h.reconciler.up_to_date(), "{event:?}, {after}");
+        assert_eq!(h.display_timers(), 1, "one chain");
+
+        now.set(after);
+        h.world.reading = false;
+        h.settle();
+        assert!(h.reconciler.up_to_date());
+        assert_eq!(h.reconciler.last_built_signature(), after);
+        assert_eq!(h.display_timers(), 0);
+    }
+}
+
 /// Nothing missing, nothing waiting: no timer is left behind.
 #[test]
 fn a_complete_layout_is_not_read_again() {
@@ -1135,6 +1182,7 @@ fn focused_processes_are_reported() {
         wanted: None,
         adopts: None,
         adopted: None,
+        reading: false,
     };
     let effects = r.handle(
         Input::Hook(HookEvent::FocusChanged("/usr/bin/game".into())),

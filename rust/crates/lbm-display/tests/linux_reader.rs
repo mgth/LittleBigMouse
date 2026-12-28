@@ -161,6 +161,31 @@ fn a_silent_kscreen_holds_back_no_probe_and_its_return_is_said() {
     assert_eq!(report.unwrap()[0].connector_name, "KDE-panel");
 }
 
+/// A probe asked for is over once one started after the asking is, not the one that was
+/// running, whose report may be of the outputs as they were.
+#[test]
+fn a_probe_asked_for_is_not_the_one_running() {
+    let session = session(false);
+    let (reader, _changes) = reader(&session);
+    assert_eq!(reader.last_probe(), 0);
+    let held = session.xrandr_stall.lock().unwrap();
+    reader.latest();
+    // It has read DP-1 by then.
+    std::thread::sleep(Duration::from_millis(100));
+    *session.xrandr_output.lock().unwrap() = "HDMI-9".to_owned();
+    let asked = reader.ask();
+    assert_eq!(reader.ask(), asked, "one probe for both");
+    assert!(reader.last_probe() < asked);
+    drop(held);
+    let started = Instant::now();
+    while reader.last_probe() < asked {
+        assert!(started.elapsed() < Duration::from_secs(5), "never over");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let report = reader.latest().1 .1.unwrap();
+    assert_eq!(report[0].connector_name, "HDMI-9");
+}
+
 #[test]
 fn a_fresh_read_waits_for_a_probe_started_after_it_and_no_longer_than_asked() {
     let session = session(false);

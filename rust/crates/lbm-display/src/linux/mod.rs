@@ -105,6 +105,17 @@ pub fn report_numbered() -> (u64, Report) {
     reader().latest()
 }
 
+/// Has the outputs read by a probe started after this call, without waiting for it: its
+/// number, which [`last_probe`] reaches once it is over.
+pub fn start_probe() -> u64 {
+    reader().ask()
+}
+
+/// The number of the probe that made the last report, 0 before the first. Starts none.
+pub fn last_probe() -> u64 {
+    reader().last_probe()
+}
+
 /// A report made by a probe started after this call, waiting `budget` at most: `None`
 /// when none came in time. Off any event loop: the window's display read, a command's
 /// check of the outputs it acts on.
@@ -235,14 +246,7 @@ impl<S: Sources> Reader<S> {
     /// `budget` at most; `None` when none came in time.
     pub fn fresh(&self, budget: std::time::Duration) -> Option<(u64, Report)> {
         let mut state = lock(&self.shared.state);
-        let wanted = if state.probing {
-            // The running probe may have read before this call: the next one is its.
-            state.again = true;
-            state.started + 1
-        } else {
-            start(&self.sources, &self.shared, &mut state);
-            state.started
-        };
+        let wanted = self.probe_after(&mut state);
         let made = |s: &State| s.last.as_ref().is_some_and(|(n, _)| *n >= wanted);
         let (state, _) = self
             .shared
@@ -250,6 +254,29 @@ impl<S: Sources> Reader<S> {
             .wait_timeout_while(state, budget, |s| !made(s))
             .unwrap_or_else(|p| p.into_inner());
         made(&state).then(|| state.last.clone()).flatten()
+    }
+
+    /// See [`start_probe`].
+    pub fn ask(&self) -> u64 {
+        self.probe_after(&mut lock(&self.shared.state))
+    }
+
+    /// See [`last_probe`].
+    pub fn last_probe(&self) -> u64 {
+        let state = lock(&self.shared.state);
+        state.last.as_ref().map_or(0, |(number, _)| *number)
+    }
+
+    /// The number of a probe started from now on, `state` held.
+    fn probe_after(&self, state: &mut State) -> u64 {
+        if state.probing {
+            // The running probe may have read before this call: the next one is its.
+            state.again = true;
+            state.started + 1
+        } else {
+            start(&self.sources, &self.shared, state);
+            state.started
+        }
     }
 
     /// No probe and no question to `kscreen-doctor` is running (tests wait on it).

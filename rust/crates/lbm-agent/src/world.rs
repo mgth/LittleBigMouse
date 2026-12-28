@@ -531,6 +531,8 @@ pub struct SystemWorld<S, P> {
     /// A topology change found the outputs other than those the layout was made of:
     /// the runtime rebuilds it ([`AgentWorld::take_stale_displays`]).
     stale_displays: bool,
+    /// The read of the displays begun at their last change ([`World::displays_changing`]).
+    probe: u64,
 }
 
 /// `path` from the root, against this process's working directory when relative, as
@@ -606,6 +608,7 @@ impl<S: LayoutStore, P: PersistencePlatform> SystemWorld<S, P> {
             missing: Vec::new(),
             fresh: None,
             stale_displays: false,
+            probe: 0,
         }
     }
 
@@ -1013,6 +1016,14 @@ impl<S: LayoutStore, P: PersistencePlatform> World for SystemWorld<S, P> {
 
     fn rebuild_layout(&mut self) {
         self.rebuild_from_displays();
+    }
+
+    fn displays_changing(&mut self) {
+        self.probe = self.discovery.start_probe();
+    }
+
+    fn displays_read_since(&self) -> bool {
+        self.discovery.has_probed(self.probe)
     }
 
     fn missing_displays(&self) -> Vec<String> {

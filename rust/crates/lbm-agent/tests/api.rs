@@ -4832,6 +4832,8 @@ struct LaptopOutputs {
     attached: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
     takes: Duration,
+    /// The tools reading its outputs since they last changed have not answered yet.
+    reading: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The changes made, in order.
     changes: std::sync::Arc<std::sync::Mutex<Vec<lbm_ipc::displays::Change>>>,
 }
@@ -4842,6 +4844,7 @@ impl LaptopOutputs {
             attached: std::sync::Arc::new(attached.into()),
             fails: Default::default(),
             takes,
+            reading: Default::default(),
             changes: Default::default(),
         }
     }
@@ -4854,6 +4857,9 @@ impl LaptopOutputs {
 impl World for LaptopOutputs {
     fn display_signature(&mut self) -> String {
         format!("{}", self.is_attached())
+    }
+    fn displays_read_since(&self) -> bool {
+        !self.reading.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn rebuild_layout(&mut self) {}
     fn layout(&self) -> Option<LayoutState> {
@@ -5044,14 +5050,11 @@ async fn a_remote_suspended_by_its_hook_is_believed_once_its_screens_are_read() 
     let on = |c: &Control| matches!(c, Control::Displays { displays, .. } if displays[1].attached);
     next_control_where(&mut link, on).await;
 
-    // It goes off, and the laptop to sleep before it could say so.
+    // It goes to sleep, its output going off, which it does not know yet.
     fake.broadcast(&Event::Suspended);
     let any = |c: &Control| !matches!(c, Control::Wallpapers { .. });
     let said = next_control_where(&mut link, any).await;
     assert_eq!(said, Control::DisplaysStale { stale: true });
-    outputs
-        .attached
-        .store(false, std::sync::atomic::Ordering::SeqCst);
     let order = Control::SetOutput {
         display: "HDMI-1".into(),
         attach: true,
@@ -5064,12 +5067,22 @@ async fn a_remote_suspended_by_its_hook_is_believed_once_its_screens_are_read() 
         "{answer:?}"
     );
 
+    // Back, its tools take their time: until they answer, it has the old report only.
+    let is = std::sync::atomic::Ordering::SeqCst;
+    outputs.reading.store(true, is);
     fake.broadcast(&Event::Resumed);
-    let said = next_control_where(&mut link, any).await;
-    assert!(
-        matches!(&said, Control::Displays { displays, .. } if !displays[1].attached),
-        "{said:?}"
-    );
+    // Longer than its settle loop, which has that report twice.
+    let early = tokio::time::timeout(Duration::from_millis(1500), async {
+        next_control_where(&mut link, |c| *c == Control::DisplaysStale { stale: false }).await
+    });
+    assert!(early.await.is_err(), "believed on an old report");
+    outputs.attached.store(false, is);
+    outputs.reading.store(false, is);
+    let off = |c: &Control| match c {
+        Control::Displays { displays, .. } => !displays[1].attached,
+        said => panic!("before its screens: {said:?}"),
+    };
+    next_control_where(&mut link, off).await;
     let said = next_control_where(&mut link, any).await;
     assert_eq!(said, Control::DisplaysStale { stale: false });
 }

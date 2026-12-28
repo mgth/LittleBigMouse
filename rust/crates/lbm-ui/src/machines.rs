@@ -404,6 +404,18 @@ pub fn sharing_status(ui: &mut egui::Ui, running: &[lbm_ipc::sharing::Running]) 
     }
 }
 
+/// The bottom bar's word for the outputs that may still be off, what to do on hover:
+/// whatever is selected, and though the screen may have left the layout with its machines.
+pub fn still_off_status(ui: &mut egui::Ui, off: &[lbm_ipc::displays::StillOff]) {
+    let text = match off.len() {
+        0 => return,
+        1 => "An output may be off".to_owned(),
+        several => format!("{several} outputs may be off"),
+    };
+    let said: Vec<String> = off.iter().map(lbm_ipc::displays::StillOff::text).collect();
+    crate::theme::status(ui, &text, crate::theme::AMBER).on_hover_text(said.join("\n"));
+}
+
 /// The Machines page. `rescue` is the rescue shortcut, which the pointer lock's may not
 /// be; `busy` greys the controls while a request is out; `error` is the last request the
 /// agent refused; `sharing` the other sharing tools the agent found running.

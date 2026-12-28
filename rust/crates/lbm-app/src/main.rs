@@ -1780,6 +1780,16 @@ impl App {
         ))
     }
 
+    /// What the bottom bar says beside the agent, whatever is selected.
+    fn agent_statuses(&self, ui: &mut egui::Ui) {
+        if self.without_agent.is_some() {
+            return;
+        }
+        // The one thing that moves the mouse to other machines with the engine stopped.
+        lbm_ui::machines::sharing_status(ui, &self.agent.sharing);
+        lbm_ui::machines::still_off_status(ui, &self.agent.still_off);
+    }
+
     /// What the agent says of the outputs to `monitor` that may still be off, in words.
     fn still_off(&self, monitor: &str) -> Option<String> {
         let said: Vec<String> = self
@@ -4305,11 +4315,7 @@ impl eframe::App for App {
                                 lbm_ui::theme::status(ui, "Agent connected", lbm_ui::theme::ACCENT);
                             }
                         }
-                        // Said beside the agent: the one thing that moves the mouse to other
-                        // machines with the engine stopped.
-                        if self.without_agent.is_none() {
-                            lbm_ui::machines::sharing_status(ui, &self.agent.sharing);
-                        }
+                        self.agent_statuses(ui);
                     })
                 {
                     for effect in lbm_ui::update(&mut self.state, lbm_ui::Action::Pressed(press)) {
@@ -7592,6 +7598,37 @@ mod machines_tests {
             let (text, _) = properties(&mut app);
             assert!(!text.contains("may still be off"), "{text}");
         }
+    }
+
+    /// A screen only remotes show leaves the layout with the multi-PC mode: it cannot be
+    /// selected, and what is said of it stays within reach.
+    #[test]
+    fn an_output_to_a_screen_the_layout_lost_is_said_in_the_bottom_bar() {
+        let (mut app, _incoming) = app_with(desk_and_laptop(false));
+        let statuses = |app: &App| {
+            let ctx = egui::Context::default();
+            lbm_ui::theme::install(&ctx);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.agent_statuses(ui));
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        app.without_agent = None;
+        assert_eq!(statuses(&app), "");
+        let off = lbm_ipc::displays::StillOff {
+            monitor: "a screen between two remotes".into(),
+            screen: "LG".into(),
+            source: "there".into(),
+            machine: Some("laptop".into()),
+            error: "the machine did not answer".into(),
+        };
+        app.agent.still_off = vec![off.clone()];
+        assert_eq!(statuses(&app), "An output may be off");
+        app.agent.still_off.push(off);
+        assert_eq!(statuses(&app), "2 outputs may be off");
     }
 
     #[test]

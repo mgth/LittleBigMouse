@@ -481,19 +481,18 @@ impl TrayModel {
             [] => return self.state(),
             [off] => {
                 let machine = off.machine.as_deref().unwrap_or("this machine");
-                let screen = &off.screen;
                 let whole = format!(
-                    "The output of {machine} to {screen} may be off: select {screen} in the \
-                     window"
+                    "The output of {machine} to {} may be off: see the bottom of the window",
+                    off.screen
                 );
                 if whole.encode_utf16().count() <= room {
                     whole
                 } else {
-                    "An output may be off: select its screen in the window".to_owned()
+                    "An output may be off: see the bottom of the window".to_owned()
                 }
             }
             several => format!(
-                "{} outputs may be off: select their screens in the window",
+                "{} outputs may be off: see the bottom of the window",
                 several.len()
             ),
         };
@@ -851,15 +850,15 @@ mod tests {
         };
         assert_eq!(
             tip(vec![off("DELL")]),
-            "The output of laptop to DELL may be off: select DELL in the window"
+            "The output of laptop to DELL may be off: see the bottom of the window"
         );
         assert_eq!(
             tip(vec![off(&"é".repeat(60))]),
-            "An output may be off: select its screen in the window"
+            "An output may be off: see the bottom of the window"
         );
         assert_eq!(
             tip(vec![off("DELL"), off("LG")]),
-            "2 outputs may be off: select their screens in the window"
+            "2 outputs may be off: see the bottom of the window"
         );
         let (mut tray, _calls, _) = model();
         tray.show(&json!({ "Engine": "Running", "LayoutId": "l" }));

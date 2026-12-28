@@ -101,6 +101,17 @@ pub trait World {
         Vec::new()
     }
 
+    /// The displays changed, or are back: they are to be read from now on, if
+    /// [`Self::display_signature`] gives the last read there is without waiting for the
+    /// one it starts.
+    fn displays_changing(&mut self) {}
+
+    /// Whether [`Self::display_signature`] gives a read begun since
+    /// [`Self::displays_changing`].
+    fn displays_read_since(&self) -> bool {
+        true
+    }
+
     /// The current layout; `None` before the first build.
     fn layout(&self) -> Option<LayoutState>;
 
@@ -238,6 +249,9 @@ enum DisplayFlow {
     },
     /// The layout lacks a display of the desktop: waiting to read them again.
     Rechecking,
+    /// The layout is that of the last read there is, begun before the change: waiting for
+    /// the end of one begun since ([`World::displays_read_since`]).
+    Confirming,
 }
 
 /// The resume watchdog of one generation.
@@ -319,6 +333,13 @@ impl Reconciler {
         self.suspended
     }
 
+    /// Whether the layout is that of the displays as last heard of: none of their changes is
+    /// being looked into, nor waits for the display to be back or for the displays to be
+    /// read since.
+    pub fn up_to_date(&self) -> bool {
+        !self.suspended && self.display == DisplayFlow::Idle
+    }
+
     /// The hook's state as its events tell it.
     pub fn engine(&self) -> EngineState {
         self.engine
@@ -348,7 +369,7 @@ impl Reconciler {
                 self.recheck_if_incomplete(world, &mut out);
             }
             Input::DisplayChanged => {
-                self.display_changed(&mut out);
+                self.display_changed(world, &mut out);
             }
             Input::Hook(event) => self.hook_event(event, world, &mut out),
             Input::Refresh => self.refresh(world, &mut out),
@@ -442,7 +463,7 @@ impl Reconciler {
                 }
             }
             HookEvent::SettingsChanged | HookEvent::DesktopChanged | HookEvent::DisplayChanged => {
-                self.display_changed(out);
+                self.display_changed(world, out);
             }
             // The display is back: rebuild only if the configuration changed while it was
             // off, then keep re-hooking through the post-resume re-enumeration storm.
@@ -450,7 +471,7 @@ impl Reconciler {
                 // A wake is when the devices lag behind the desktop: displays given up
                 // on at an earlier one are looked for again (#878 review).
                 self.gave_up_on = None;
-                if self.display_changed(out) {
+                if self.display_changed(world, out) {
                     self.resume_after.push(self.display_generation);
                 } else {
                     self.start_watchdog(world, out);
@@ -478,10 +499,11 @@ impl Reconciler {
     /// makes any flow in progress stale, and the debounce. Returns whether a flow
     /// started (not while the display is off: nothing at all then, the hook's Resumed
     /// reconciles once there is a desktop).
-    fn display_changed(&mut self, out: &mut Vec<Effect>) -> bool {
+    fn display_changed(&mut self, world: &mut impl World, out: &mut Vec<Effect>) -> bool {
         if self.suspended {
             return false;
         }
+        world.displays_changing();
         self.display_generation += 1;
         self.display = DisplayFlow::Debouncing;
         self.rechecks = 0;
@@ -503,6 +525,8 @@ impl Reconciler {
             self.resumed_flow_done(generation, world, out);
             return;
         }
+        // Before the displays are read below: the read they wait for may end after.
+        let read_since = world.displays_read_since();
         let settled = match std::mem::replace(&mut self.display, DisplayFlow::Idle) {
             DisplayFlow::Idle => return,
             DisplayFlow::Debouncing => {
@@ -533,7 +557,22 @@ impl Reconciler {
                 if signature == self.built(world) {
                     // Still not there: nothing to rebuild, nothing to hand the hook.
                     self.recheck_if_incomplete(world, out);
+                    self.confirm(read_since, out);
                 } else {
+                    self.settle(signature, 0, out);
+                }
+                return;
+            }
+            DisplayFlow::Confirming => {
+                if self.suspended {
+                    return;
+                }
+                if !read_since {
+                    self.confirm(read_since, out);
+                    return;
+                }
+                let signature = world.display_signature();
+                if signature != self.built(world) {
                     self.settle(signature, 0, out);
                 }
                 return;
@@ -556,6 +595,7 @@ impl Reconciler {
                 self.reconcile_fresh_layout(world, out);
             }
             self.recheck_if_incomplete(world, out);
+            self.confirm(read_since, out);
         }
         // Without waiting for the re-reads: an incomplete layout is hooked meanwhile.
         self.resumed_flow_done(generation, world, out);
@@ -606,6 +646,20 @@ impl Reconciler {
         });
     }
 
+    /// Once a flow is over with nothing else to wait for: unless the displays were read
+    /// since they changed (`read_since`), it goes on until they are. The hook has the
+    /// layout meanwhile; only [`Self::up_to_date`] waits.
+    fn confirm(&mut self, read_since: bool, out: &mut Vec<Effect>) {
+        if read_since || self.display != DisplayFlow::Idle {
+            return;
+        }
+        self.display = DisplayFlow::Confirming;
+        out.push(Effect::WakeAfter {
+            wake: Wake::Display(self.display_generation),
+            after: self.timings.stability_step,
+        });
+    }
+
     fn settle(&mut self, signature: String, steps: u32, out: &mut Vec<Effect>) {
         self.display = DisplayFlow::Settling { signature, steps };
         out.push(Effect::WakeAfter {
@@ -649,6 +703,7 @@ impl Reconciler {
             return;
         }
         self.stop_previewing(world);
+        let read_since = world.displays_read_since();
         self.rebuild(world, out);
         self.last_built_signature = match world.built_signature() {
             Some(built) => built,
@@ -661,11 +716,12 @@ impl Reconciler {
         match self.display {
             // A display change in progress ends with its own check.
             DisplayFlow::Debouncing | DisplayFlow::Settling { .. } => {}
-            DisplayFlow::Idle | DisplayFlow::Rechecking => {
+            DisplayFlow::Idle | DisplayFlow::Rechecking | DisplayFlow::Confirming => {
                 // The re-read already waiting stands down.
                 self.display_generation += 1;
                 self.display = DisplayFlow::Idle;
                 self.recheck_if_incomplete(world, out);
+                self.confirm(read_since, out);
             }
         }
     }

@@ -228,8 +228,9 @@ struct App {
     switching: Option<lbm_app::machines::Switch>,
     /// `SetDetachWhenHidden` in flight: its id, the panel and the choice.
     detaching: Option<(u64, String, bool)>,
-    /// What became of the last switch, when it is worth saying.
-    switch_note: Option<String>,
+    /// What became of the last switch, or of the last change of its option, when it is worth
+    /// saying: the panel and the words.
+    switch_note: Option<(String, String)>,
     /// The attempts whose given-back source this window has seen, by monitor: each is
     /// given back once, not every time the panel shows that source again (#870 review).
     /// Kept across reconnections: an agent still running says its failures again, and
@@ -1485,11 +1486,13 @@ impl App {
             lbm_app::machines::Switched::Taken => self.switch_locally(&switch, true),
             lbm_app::machines::Switched::Unknown => {
                 self.switch_locally(&switch, false);
-                self.switch_note =
-                    Some("This agent cannot switch screens yet: Save to keep the choice.".into());
+                self.switch_note = Some((
+                    switch.monitor,
+                    "This agent cannot switch screens yet: Save to keep the choice.".into(),
+                ));
             }
             lbm_app::machines::Switched::Refused(why) => {
-                self.switch_note = Some(format!("Switch refused: {why}"));
+                self.switch_note = Some((switch.monitor, format!("Switch refused: {why}")));
             }
         }
     }
@@ -1654,7 +1657,7 @@ impl App {
         if asleep {
             ui.small("The desktop is suspended: switching by the network remote waits for it.");
         }
-        if let Some(note) = &self.switch_note {
+        if let Some((_, note)) = self.switch_note.as_ref().filter(|(of, _)| *of == id) {
             ui.small(note);
         }
         if let Some(why) = self.remote.source_macro_refused(&id) {
@@ -1670,24 +1673,7 @@ impl App {
         match did {
             Some(lbm_ui::machines::SwitchDid::Show(source)) => self.switch_source(&id, &source),
             Some(lbm_ui::machines::SwitchDid::DetachWhenHidden(detach)) => {
-                let Some(requests) = &self.requests else {
-                    return;
-                };
-                let layout_id = self
-                    .layout
-                    .as_deref()
-                    .map(|l| l.id.clone())
-                    .unwrap_or_default();
-                let request_id = self.next_id;
-                self.next_id += 1;
-                let extra =
-                    serde_json::json!({"LayoutId": layout_id, "Monitor": id, "Detach": detach});
-                if requests
-                    .send((request_id, "SetDetachWhenHidden", extra))
-                    .is_ok()
-                {
-                    self.detaching = Some((request_id, id.clone(), detach));
-                }
+                self.set_detach_when_hidden(&id, detach);
             }
             Some(lbm_ui::machines::SwitchDid::Macro { source, macro_id }) => {
                 self.remote_request(lbm_ipc::remote::Command {
@@ -1696,6 +1682,22 @@ impl App {
                 })
             }
             None => {}
+        }
+    }
+
+    /// Asks the agent for the option of `monitor` that detaches the machines it does not
+    /// show. What was said of an earlier try goes.
+    fn set_detach_when_hidden(&mut self, monitor: &str, detach: bool) {
+        let (Some(requests), Some(layout)) = (&self.requests, self.layout.as_deref()) else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let extra =
+            serde_json::json!({"LayoutId": layout.id, "Monitor": monitor, "Detach": detach});
+        if requests.send((id, "SetDetachWhenHidden", extra)).is_ok() {
+            self.switch_note = None;
+            self.detaching = Some((id, monitor.to_owned(), detach));
         }
     }
 
@@ -1778,6 +1780,28 @@ impl App {
         ))
     }
 
+    /// What the bottom bar says beside the agent, whatever is selected.
+    fn agent_statuses(&self, ui: &mut egui::Ui) {
+        if self.without_agent.is_some() {
+            return;
+        }
+        // The one thing that moves the mouse to other machines with the engine stopped.
+        lbm_ui::machines::sharing_status(ui, &self.agent.sharing);
+        lbm_ui::machines::still_off_status(ui, &self.agent.still_off);
+    }
+
+    /// What the agent says of the outputs to `monitor` that may still be off, in words.
+    fn still_off(&self, monitor: &str) -> Option<String> {
+        let said: Vec<String> = self
+            .agent
+            .still_off
+            .iter()
+            .filter(|off| off.monitor == monitor)
+            .map(lbm_ipc::displays::StillOff::text)
+            .collect();
+        (!said.is_empty()).then(|| said.join("\n"))
+    }
+
     /// The badge of every monitor in `shown`, in its order: `None` for a local one.
     fn tags(&self, shown: &[MapMonitor<'_>]) -> Vec<Option<lbm_app::machines::Tag>> {
         let Some(layout) = self.layout.as_deref() else {
@@ -1789,6 +1813,7 @@ impl App {
                 lbm_app::machines::tag(layout, m.id, self.machines.here()).map(|tag| {
                     lbm_app::machines::Tag {
                         problem: self.switch_failure(layout, m.id),
+                        still_off: self.still_off(m.id),
                         ..tag
                     }
                 })
@@ -2146,7 +2171,9 @@ impl App {
                             reference.also(|l| l.set_detach_when_hidden(&monitor, detach));
                         }
                     }
-                    Err(error) => self.switch_note = Some(format!("Not changed: {error}")),
+                    Err(error) => {
+                        self.switch_note = Some((monitor, format!("Not changed: {error}")));
+                    }
                 }
                 return;
             }
@@ -3012,6 +3039,12 @@ impl App {
             egui::ScrollArea::vertical()
                 .id_salt(("monitor-properties-scroll", self.mode.id()))
                 .show(ui, |ui| {
+                    // Of a shared screen, or of one whose other machine is gone with the
+                    // link. Too long to stay above the controls of a short window.
+                    if let Some(off) = self.selected.as_deref().and_then(|id| self.still_off(id)) {
+                        ui.colored_label(ui.visuals().error_fg_color, off);
+                        ui.separator();
+                    }
                     if location {
                         self.crossing_controls(ui);
                         ui.separator();
@@ -4282,11 +4315,7 @@ impl eframe::App for App {
                                 lbm_ui::theme::status(ui, "Agent connected", lbm_ui::theme::ACCENT);
                             }
                         }
-                        // Said beside the agent: the one thing that moves the mouse to other
-                        // machines with the engine stopped.
-                        if self.without_agent.is_none() {
-                            lbm_ui::machines::sharing_status(ui, &self.agent.sharing);
-                        }
+                        self.agent_statuses(ui);
                     })
                 {
                     for effect in lbm_ui::update(&mut self.state, lbm_ui::Action::Pressed(press)) {
@@ -7535,6 +7564,149 @@ mod machines_tests {
     }
 
     #[test]
+    fn an_output_that_may_still_be_off_is_said_even_once_its_machine_is_gone() {
+        for linked in [true, false] {
+            // Without the laptop's link, the panel is this machine's alone.
+            let layout = desk_and_laptop(linked);
+            let dell = dell_of(&layout);
+            let (mut app, _incoming) = app_with(layout);
+            app.mode = lbm_ui::mode::Mode::Size;
+            app.selected = Some(dell.clone());
+            let off = lbm_ipc::displays::StillOff {
+                monitor: dell.clone(),
+                screen: "DELL".into(),
+                source: "there".into(),
+                machine: Some("laptop".into()),
+                error: "the machine did not answer".into(),
+            };
+            let said = off.text();
+            app.agent.still_off = vec![off];
+            let (text, _) = properties(&mut app);
+            assert!(text.contains(&said), "{linked}: {text}");
+
+            let logos = HashMap::new();
+            let monitors = app.monitors(&logos);
+            let tags = app.tags(&monitors).into_iter().zip(&monitors);
+            let tag = tags.filter(|(_, m)| m.id == dell).find_map(|(tag, _)| tag);
+            assert_eq!(tag.is_some(), linked);
+            if let Some(tag) = tag {
+                assert_eq!(tag.still_off, Some(said));
+                assert!(tag.host().badge().ends_with("an output may be off"));
+            }
+
+            app.agent.still_off.clear();
+            let (text, _) = properties(&mut app);
+            assert!(!text.contains("may still be off"), "{text}");
+        }
+    }
+
+    /// A screen only remotes show leaves the layout with the multi-PC mode: it cannot be
+    /// selected, and what is said of it stays within reach.
+    #[test]
+    fn an_output_to_a_screen_the_layout_lost_is_said_in_the_bottom_bar() {
+        let (mut app, _incoming) = app_with(desk_and_laptop(false));
+        let statuses = |app: &App| {
+            let ctx = egui::Context::default();
+            lbm_ui::theme::install(&ctx);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.agent_statuses(ui));
+            output.textures_delta.clear();
+            let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join("\n")
+        };
+        app.without_agent = None;
+        assert_eq!(statuses(&app), "");
+        let off = lbm_ipc::displays::StillOff {
+            monitor: "a screen between two remotes".into(),
+            screen: "LG".into(),
+            source: "there".into(),
+            machine: Some("laptop".into()),
+            error: "the machine did not answer".into(),
+        };
+        app.agent.still_off = vec![off.clone()];
+        assert_eq!(statuses(&app), "An output may be off");
+        app.agent.still_off.push(off);
+        assert_eq!(statuses(&app), "2 outputs may be off");
+    }
+
+    #[test]
+    fn a_refused_change_of_the_option_is_said_of_its_screen_until_tried_again() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, mut incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Size;
+        app.selected = Some(dell.clone());
+        let mut answered = |app: &mut App, result: Result<serde_json::Value, String>| {
+            app.set_detach_when_hidden(&dell, false);
+            let (id, method, _) = methods(&mut incoming).remove(0);
+            assert_eq!(method, "SetDetachWhenHidden");
+            app.agent_said(Message::Answer { id, result });
+            properties(app).0
+        };
+        let refused = "the machine of there is not linked";
+        let text = answered(&mut app, Err(refused.into()));
+        assert!(text.contains(refused), "{text}");
+        let of = app.switch_note.clone();
+        app.switch_note = of.clone().map(|(_, note)| ("another".into(), note));
+        let (text, _) = properties(&mut app);
+        assert!(!text.contains(refused), "said of another screen: {text}");
+        app.switch_note = of;
+        let text = answered(&mut app, Ok(serde_json::Value::Null));
+        assert!(!text.contains(refused), "{text}");
+    }
+
+    /// Said above the controls, it would push them out of a short window.
+    #[test]
+    fn an_output_that_may_still_be_off_leaves_the_controls_within_reach() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, _incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Location;
+        app.selected = Some(dell.clone());
+        // Where what is scrolled starts and ends, by the text `needle` in it.
+        let scrolled = |app: &mut App, needle: &str| {
+            let ctx = egui::Context::default();
+            lbm_ui::theme::install(&ctx);
+            let screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 480.),
+            ));
+            let input = || egui::RawInput {
+                screen_rect,
+                ..Default::default()
+            };
+            // Laid out once first, as a window that stays open.
+            ctx.run_ui(input(), |ui| app.properties(ui))
+                .textures_delta
+                .clear();
+            let mut output = ctx.run_ui(input(), |ui| app.properties(ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                        Some(shape.clip_rect.y_range())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{needle} is not shown"))
+        };
+        let before = scrolled(&mut app, "Show crossings");
+        assert!(before.span() > 0.);
+        app.agent.still_off = vec![lbm_ipc::displays::StillOff {
+            monitor: dell,
+            screen: "DELL".into(),
+            source: "there".into(),
+            machine: Some("laptop".into()),
+            error: "the link to it was lost before it answered".into(),
+        }];
+        assert_eq!(scrolled(&mut app, "may still be off"), before);
+    }
+
+    #[test]
     fn a_refused_source_macro_is_said_under_the_shared_screen_switch_in_any_mode() {
         use lbm_ipc::remote::{Action, Brand, Command};
         let layout = desk_and_laptop(true);
@@ -7912,6 +8084,7 @@ mod machines_tests {
                 remote: true,
                 shared: true,
                 problem: None,
+                still_off: None,
             }
         );
         assert!(!app.dirty(), "the agent holds the switch: nothing to save");
@@ -7957,8 +8130,8 @@ mod machines_tests {
         );
         assert!(app
             .switch_note
-            .as_deref()
-            .is_some_and(|n| n.contains("not connected")));
+            .as_ref()
+            .is_some_and(|(_, n)| n.contains("not connected")));
     }
 
     #[test]

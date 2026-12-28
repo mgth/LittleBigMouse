@@ -602,6 +602,11 @@ pub struct Snapshot {
     /// a window opened later must still see it. Additive; absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_switch_failures: Vec<crate::input_switch::Failure>,
+    /// The outputs that may still be detached once "Detach from the machine it does not
+    /// show" was turned off, and why: until they are attached or the option is set again.
+    /// In the state for the same reasons. Additive; absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs_still_off: Vec<lbm_ipc::displays::StillOff>,
     /// The monitors of the current layout whose inputs can be kept apart
     /// (`SetInputsSeparate`), and whether they are. Additive; absent when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

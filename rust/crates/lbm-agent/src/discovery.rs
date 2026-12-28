@@ -106,6 +106,23 @@ impl Discovery {
         }
     }
 
+    /// Has the displays read from now on, where a read gives the last report there is
+    /// ([`Self::report`]): what [`Self::has_probed`] tells the end of.
+    pub fn start_probe(&self) -> u64 {
+        match self {
+            Discovery::LinuxNow => lbm_display::linux::start_probe(),
+            _ => 0,
+        }
+    }
+
+    /// Whether the read numbered `probe` ([`Self::start_probe`]), or a later one, is over.
+    pub fn has_probed(&self, probe: u64) -> bool {
+        match self {
+            Discovery::LinuxNow => lbm_display::linux::last_probe() >= probe,
+            _ => true,
+        }
+    }
+
     /// One read of the displays ([`Reading`]): the last Linux report, or the Windows
     /// device tree now.
     pub fn read(&self) -> Reading {

@@ -425,6 +425,8 @@ pub struct Tag {
     pub shared: bool,
     /// Why the last switch of the panel failed, in words, while it stands.
     pub problem: Option<String>,
+    /// Which outputs to the panel may still be off, in words, while they may.
+    pub still_off: Option<String>,
 }
 
 impl Tag {
@@ -434,6 +436,7 @@ impl Tag {
             remote: self.remote,
             shared: self.shared,
             problem: self.problem.as_deref(),
+            still_off: self.still_off.as_deref(),
         }
     }
 }
@@ -451,6 +454,7 @@ pub fn tag(layout: &Layout, monitor: &str, here: &str) -> Option<Tag> {
         machine: remote.unwrap_or_else(|| this_machine(here)),
         shared,
         problem: None,
+        still_off: None,
     })
 }
 

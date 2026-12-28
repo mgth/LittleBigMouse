@@ -66,6 +66,11 @@ the Windows secure desktop (UAC, lock screen), the portal and X11 backends as ma
   - `Paired` / `Refused { Reason }` — the answer to a first `Hello`
   - `Displays { Revision, Displays: [PeerDisplay] }` — remote → master, at connection
     and on every display change
+  - `DisplaysStale { Stale }` — remote → master, whether the screens it last reported may
+    be old: they are changing, or its desktop is suspended and they are not read; on a
+    change, `false` only after the `Displays` that came of it, and at connection while it
+    is so; added after protocol 1 without a new version, an older master ignores it as an
+    unknown type
   - `Wallpapers { Revision, Wallpapers: [{ Display, Image | Color }] }` — remote →
     master, at link-up, after every display change and when the remote's desktop says
     its wallpaper changed (see "Wallpapers"); added after
@@ -1228,8 +1233,19 @@ detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`
   detach, or had attached, is detached once the newer one shows, unless it is what the
   panel shows. Refused while the desktop is suspended, or while another display change
   holds this machine's displays, if its own output is to change.
-- **Turned off**, the option has every other machine linked then attach its output again;
-  one that could not (its log says why) is asked again by turning the option on and off.
+- **Turned off**, the option has every other machine linked then attach its output again,
+  each request numbered. One that could not, did not answer after 15 s, or whose link was
+  lost before it answered is in the state once the layout shows its output off, or its
+  machine gone (one on all along is no news): `OutputsStillOff: [{ Monitor, Screen,
+  Source, Machine?, Error }]` (`Machine` absent for this one). The window says it on the
+  badge of a shared panel, in its properties, there still once the machine has left the
+  layout, and in its bottom bar, whatever is selected and though the panel may have left
+  the layout too; the tray says it in its tooltip, on Windows in one line that sends to
+  the window.
+  It goes when the output is attached, by whatever means (a linked remote the layout does
+  not have says so itself), when its machine is forgotten, or when the option is set again:
+  turning it on and off asks again. Turning it off is refused while a machine's link was
+  just lost and the layout still has its screens.
   It is the layout's: with another set of monitors, hence another layout, an output
   already detached stays so until its source is attached by hand.
 - **Who**: a machine changes its own outputs only. The master changes its own, and asks
@@ -1241,7 +1257,9 @@ detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`
   the event loop like `ChangeOutput`, and against the outputs as read when it runs
   (`World::change_output_now`), since no frontend listed them. While another display
   change holds the displays, it waits for them, 10 s at most, in the order asked: a
-  master may ask to attach what the machine is still detaching.
+  master may ask to attach what the machine is still detaching. A master's newer order for
+  an output replaces the one still waiting, which is answered with an error if it asked
+  for the opposite, and with the newer one's outcome otherwise.
 - **Its place**, once attached again: KWin keeps that of a disabled output. xrandr (X11
   without KDE) puts it at 0,0 over another screen, so the agent notes the desktop when it
   detaches an output and gives it its place and mode back; beside the others when they

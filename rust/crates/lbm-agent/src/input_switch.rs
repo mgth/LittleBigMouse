@@ -417,6 +417,13 @@ impl Failures {
         self.last_attempt
     }
 
+    /// A number of its own for a request that is no choice: a remote gives it back with its
+    /// answer, as it does an attempt's.
+    pub fn number(&mut self) -> u64 {
+        self.last_attempt += 1;
+        self.last_attempt
+    }
+
     /// How the attempt numbered `attempt` went on this machine's side. Whether it is the
     /// latest at its panel: when it is not, nothing is recorded and the caller acts on
     /// nothing. A switch asked of a remote is settled by its answer

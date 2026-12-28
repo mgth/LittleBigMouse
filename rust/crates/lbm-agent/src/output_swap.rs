@@ -21,7 +21,7 @@
 //! change. In doubt an output stays attached: a desktop over a hidden screen is a
 //! nuisance, a panel no machine shows any more is a user without a screen.
 
-use lbm_layout::model::{Layout, Monitor};
+use lbm_layout::model::{Layout, Monitor, PhysicalSource};
 use lbm_layout::remote::remote_source_id;
 
 use crate::peers::RemoteScreens;
@@ -59,7 +59,7 @@ pub struct Hidden {
 /// What choosing `source` on `monitor` asks of outputs, `previous` being the source shown
 /// until now. `None` when the panel does not detach its hidden machines, or when nothing
 /// is to change. Refused when the output of `source` is not known (its machine is not
-/// linked): it could not be attached.
+/// linked, or does not report that display): it could not be attached.
 pub fn plan(
     layout: &Layout,
     remotes: &[RemoteScreens],
@@ -84,7 +84,10 @@ pub fn plan(
         return Ok(None);
     }
     let attach = side(layout, remotes, source).ok_or_else(|| {
-        format!("the machine of {source} is not linked: its output to {monitor} cannot be attached")
+        format!(
+            "{}: its output to {monitor} cannot be attached",
+            unasked(source)
+        )
     })?;
     Ok(Some(OutputSwap {
         attach,
@@ -95,14 +98,30 @@ pub fn plan(
 
 /// The outputs to `monitor` of the machines it does not show, attached or not as far as
 /// the layout knows (it is behind: one may be detaching): what turning the option off is
-/// to attach again. None when it is off.
-pub fn hidden(layout: &Layout, remotes: &[RemoteScreens], monitor: &str) -> Vec<Hidden> {
-    layout
+/// to attach again. None when it is off. Refused while the layout has a source of a remote
+/// whose link was just lost, or which just stopped reporting that display: it could not be asked, and once the option is off nothing
+/// would.
+pub fn hidden(
+    layout: &Layout,
+    remotes: &[RemoteScreens],
+    monitor: &str,
+) -> Result<Vec<Hidden>, String> {
+    let shown = layout
         .monitor(monitor)
         .filter(|panel| panel.detach_when_hidden && !layout.is_virtual())
-        .and_then(|panel| Some((panel, panel.active_source.as_deref()?)))
-        .map(|(panel, shown)| others(layout, remotes, panel, shown, false))
-        .unwrap_or_default()
+        .and_then(|panel| Some((panel, panel.active_source.as_deref()?)));
+    let Some((panel, shown)) = shown else {
+        return Ok(Vec::new());
+    };
+    let unknown = elsewhere(layout, panel, shown)
+        .find(|s| s.source.host.is_some() && side(layout, remotes, &s.source.id).is_none());
+    if let Some(s) = unknown {
+        return Err(format!(
+            "{}: its output to {monitor} cannot be attached again; try again once it is back",
+            unasked(&s.source.id)
+        ));
+    }
+    Ok(others(layout, remotes, panel, shown, false))
 }
 
 /// Whether the inputs of the sources `a` and `b` are two, `None` while one is not known.
@@ -120,16 +139,8 @@ fn others(
     source: &str,
     attached: bool,
 ) -> Vec<Hidden> {
-    let Some(chosen) = layout.source(source) else {
-        return Vec::new();
-    };
-    panel
-        .sources
-        .iter()
-        .filter_map(|id| layout.source(id))
-        .filter(|s| {
-            s.source.host != chosen.source.host && (!attached || s.source.attached_to_desktop)
-        })
+    elsewhere(layout, panel, source)
+        .filter(|s| !attached || s.source.attached_to_desktop)
         .filter_map(|s| {
             Some(Hidden {
                 source: s.source.id.clone(),
@@ -137,6 +148,20 @@ fn others(
             })
         })
         .collect()
+}
+
+/// The sources of `panel` on other machines than `source`'s; none when it is not known.
+fn elsewhere<'a>(
+    layout: &'a Layout,
+    panel: &'a Monitor,
+    source: &str,
+) -> impl Iterator<Item = &'a PhysicalSource> {
+    let chosen = layout.source(source).map(|s| &s.source.host);
+    panel
+        .sources
+        .iter()
+        .filter_map(|id| layout.source(id))
+        .filter(move |s| chosen.is_some_and(|chosen| s.source.host != *chosen))
 }
 
 /// Whether `source` is to be detached from `monitor` as things are now: a panel that
@@ -153,6 +178,13 @@ pub fn hides(layout: &Layout, monitor: &str, source: &str) -> bool {
         && panel.active_source.as_deref().is_some_and(|shown| {
             shown != source && host(shown).is_some() && host(shown) != host(source)
         })
+}
+
+/// Why nothing can be asked of the output of the source `id`, [`side`] having none. Both
+/// causes at once: a machine linked that reports no display at all has no
+/// [`RemoteScreens`] either.
+fn unasked(id: &str) -> String {
+    format!("the machine of {id} is not linked, or no longer reports that display")
 }
 
 /// The machine of the source `id`, and its name for the output.
@@ -178,6 +210,9 @@ fn side(layout: &Layout, remotes: &[RemoteScreens], id: &str) -> Option<Side> {
 mod tests {
     use super::*;
     use crate::input_switch::tests::{desk, LAPTOP};
+    use crate::peers::tests::{entry, state};
+    use crate::peers::PeerState;
+    use lbm_net::wire::Role;
 
     fn laptop() -> Side {
         Side::Remote {
@@ -218,7 +253,7 @@ mod tests {
             plan(&d.layout, &d.remotes, &d.dell, &d.there, Some(&d.here)),
             Ok(None)
         );
-        assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), []);
+        assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), Ok(vec![]));
     }
 
     #[test]
@@ -272,12 +307,25 @@ mod tests {
         for attached in [false, true] {
             let mut d = desk(true, true, attached);
             d.layout.set_active_source(&d.dell, Some(d.here.clone()));
-            assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), []);
+            assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), Ok(vec![]));
             d.layout.set_detach_when_hidden(&d.dell, true);
             assert_eq!(
                 hidden(&d.layout, &d.remotes, &d.dell),
-                [left(&d.there, laptop())]
+                Ok(vec![left(&d.there, laptop())])
             );
+            // That display just gone, then all of them, as a machine still linked says it,
+            // the layout not rebuilt yet: it could not be asked, and why is said.
+            for displays in [1, 0] {
+                let mut laptop = entry(LAPTOP, Role::Remote, PeerState::Paired, true);
+                laptop.peer.displays.truncate(displays);
+                d.remotes = state(true, LAPTOP, vec![laptop]).remote_screens();
+                assert_eq!(d.remotes.len(), displays);
+                let off = hidden(&d.layout, &d.remotes, &d.dell).unwrap_err();
+                let chosen = plan(&d.layout, &d.remotes, &d.dell, &d.there, Some(&d.here));
+                for said in [off, chosen.unwrap_err()] {
+                    assert!(said.contains("no longer reports that display"), "{said}");
+                }
+            }
         }
     }
 }

@@ -97,6 +97,10 @@ pub struct PeerEntry {
     /// until it says otherwise or the link ends. Additive: absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection_blocked: Option<InjectionBlock>,
+    /// A remote linked to this machine says the screens it reported may be old
+    /// (`Control::DisplaysStale`). For the agent, not in the API.
+    #[serde(skip)]
+    pub displays_stale: bool,
 }
 
 /// A remote where Windows drops the input this machine sends (the agent's state, for the
@@ -320,6 +324,32 @@ impl PeersState {
             .collect()
     }
 
+    /// Whether the machine linked as a remote of this one says its output `display` is on
+    /// its desktop; `None` when it is not linked, or does not say.
+    pub fn output_attached(&self, machine_id: &str, display: &str) -> Option<bool> {
+        self.peers
+            .iter()
+            .find(|p| {
+                self.enabled
+                    && p.state == PeerState::Paired
+                    && p.role == Role::Remote
+                    && p.peer.connected
+                    && p.peer.machine_id == machine_id
+            })?
+            .peer
+            .displays
+            .iter()
+            .find(|d| d.id == display)
+            .map(|d| d.attached)
+    }
+
+    /// Whether the remote `machine_id` says the screens it reported may be old.
+    pub fn displays_stale(&self, machine_id: &str) -> bool {
+        self.peers
+            .iter()
+            .any(|p| p.peer.machine_id == machine_id && p.displays_stale)
+    }
+
     /// The screens the layout is to hold besides this machine's: those of the selected
     /// remote ([`PeersState::selected_remote`]), a paired machine linked as a remote of
     /// this one. One remote at a time: the input stream carries no destination, so a
@@ -517,6 +547,8 @@ pub struct Service {
     notices_rx: Option<mpsc::UnboundedReceiver<Notice>>,
     /// What this machine's hook last said it reads ([`Service::hook_reads_locks`]).
     hook_reads_locks: bool,
+    /// The screens in `displays` may be old ([`Service::displays_stale`]).
+    displays_stale: bool,
     /// What this machine's hook last said of naming machines ([`Service::hook_names_hosts`]).
     hook_names_hosts: bool,
     /// What draws the rulers a master of this machine asks for.
@@ -542,6 +574,7 @@ impl Service {
             notices,
             notices_rx: Some(notices_rx),
             hook_reads_locks: false,
+            displays_stale: false,
             hook_names_hosts: false,
             painter: overlay::Painter::default(),
             secure_input: None,
@@ -567,6 +600,15 @@ impl Service {
         self.displays = Some(displays.clone());
         if let Some(running) = &self.running {
             let _ = running.commands.send(Command::LocalDisplays(displays));
+        }
+    }
+
+    /// What [`Service::local_displays`] was last told may be old, as this machine's screens
+    /// change or are not read, or no longer: its masters are told.
+    pub fn displays_stale(&mut self, stale: bool) {
+        self.displays_stale = stale;
+        if let Some(running) = &self.running {
+            let _ = running.commands.send(Command::DisplaysStale(stale));
         }
     }
 
@@ -969,6 +1011,7 @@ impl Service {
             options: self.setup.options.clone(),
             input_endpoint: self.setup.input_endpoint.clone(),
             hook_reads_locks: self.hook_reads_locks,
+            displays_stale: self.displays_stale,
             hook_names_hosts: self.hook_names_hosts,
             pointer_lock_shortcut: self
                 .settings
@@ -1053,6 +1096,7 @@ impl Service {
                     problem: None,
                     overlay_error: None,
                     injection_blocked: None,
+                    displays_stale: false,
                 })
                 .collect(),
         }
@@ -1062,10 +1106,10 @@ impl Service {
 const STOPPED: &str = "the multi-PC manager stopped";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn entry(id: &str, role: Role, state: PeerState, connected: bool) -> PeerEntry {
+    pub(crate) fn entry(id: &str, role: Role, state: PeerState, connected: bool) -> PeerEntry {
         PeerEntry {
             peer: Peer {
                 machine_id: id.to_owned(),
@@ -1098,10 +1142,11 @@ mod tests {
             problem: None,
             overlay_error: None,
             injection_blocked: None,
+            displays_stale: false,
         }
     }
 
-    fn state(enabled: bool, selected: &str, peers: Vec<PeerEntry>) -> PeersState {
+    pub(crate) fn state(enabled: bool, selected: &str, peers: Vec<PeerEntry>) -> PeersState {
         PeersState {
             enabled,
             port: 24817,

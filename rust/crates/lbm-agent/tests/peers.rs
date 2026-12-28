@@ -438,6 +438,70 @@ async fn a_remote_publishes_its_screens_at_link_up_and_after_a_display_change() 
     assert!(quiet.is_err(), "nothing new to say: {quiet:?}");
 }
 
+/// A remote says when what it reported of its screens may be old: before them to a master
+/// that links meanwhile, and that they no longer are after what came of it.
+#[tokio::test]
+async fn a_remote_says_its_screens_may_be_old_before_them_and_no_longer_after() {
+    let master_dir = tempfile::tempdir().unwrap();
+    let master = Identity::load_or_create(master_dir.path()).unwrap();
+    let tower_dir = tempfile::tempdir().unwrap();
+    pair(tower_dir.path(), master.fingerprint(), "", Role::Master);
+    let mut tower = Node::new(tower_dir.path(), None);
+    let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
+    tower.service.local_displays(vec![display("A", 0)]);
+    tower.service.displays_stale(true);
+    let mut link = master_connects(&master, &address)
+        .await
+        .accept()
+        .await
+        .unwrap();
+    let told = async |link: &mut Link, x: i32| {
+        let said = next_control(link).await;
+        assert!(
+            matches!(&said, Control::Displays { displays, .. } if *displays == [display("A", x)]),
+            "{said:?}"
+        );
+    };
+    let old = Control::DisplaysStale { stale: true };
+    assert_eq!(next_control(&mut link).await, old);
+    told(&mut link, 0).await;
+    for x in 1..50 {
+        tower.service.local_displays(vec![display("A", x)]);
+        tower.service.displays_stale(false);
+        tower.service.displays_stale(true);
+        told(&mut link, x).await;
+        let new = Control::DisplaysStale { stale: false };
+        assert_eq!(next_control(&mut link).await, new);
+        assert_eq!(next_control(&mut link).await, old);
+    }
+}
+
+/// And the master holds it until the remote says otherwise, or its link is gone.
+#[tokio::test]
+async fn a_master_knows_which_remotes_screens_may_be_old() {
+    let (desk_dir, tower_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desk_id = Identity::load_or_create(desk_dir.path()).unwrap();
+    let tower_id = Identity::load_or_create(tower_dir.path()).unwrap();
+    let tower_id = tower_id.fingerprint().to_owned();
+    pair(tower_dir.path(), desk_id.fingerprint(), "", Role::Master);
+    let mut tower = Node::new(tower_dir.path(), None);
+    let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
+    pair(desk_dir.path(), &tower_id, &address, Role::Remote);
+    let mut desk = Node::new(desk_dir.path(), None);
+    desk.turn_on(0, "desk").await;
+    desk.until(|s| linked(s, &tower_id)).await;
+    for stale in [true, false, true] {
+        tower.service.displays_stale(stale);
+        desk.until(|s| s.displays_stale(&tower_id) == stale).await;
+    }
+    tower
+        .ask(PeerRequest::Forget(desk_id.fingerprint().to_owned()))
+        .await
+        .unwrap();
+    desk.until(|s| !linked(s, &tower_id)).await;
+    assert!(!desk.state().await.displays_stale(&tower_id));
+}
+
 /// A stand-in for a hook's input endpoint: what it is sent, batch by batch, and `None`
 /// when the client closes the connection.
 #[cfg(unix)]

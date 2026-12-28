@@ -3486,11 +3486,8 @@ impl Master {
     ) -> Master {
         use lbm_net::wire::{Hello, Role};
 
-        let dir = tmp.path();
-        let (hook_endpoint, api_endpoint) = endpoints(tmp);
-        let fake = FakeHook::bind(&hook_endpoint).unwrap();
-        let config = dir.join("config");
-        let laptop = lbm_net::identity::Identity::load_or_create(&dir.join("laptop")).unwrap();
+        let laptop =
+            lbm_net::identity::Identity::load_or_create(&tmp.path().join("laptop")).unwrap();
         let listener = lbm_net::link::listen(
             "127.0.0.1:0",
             &laptop,
@@ -3502,12 +3499,48 @@ impl Master {
         )
         .await
         .unwrap();
+        let address = listener.local_addr().to_string();
+        let (fake, api_endpoint, ddc) = Master::agent(
+            tmp,
+            discovery,
+            input_endpoint,
+            laptop.fingerprint(),
+            &address,
+        );
+        let mut frontend = Frontend::connect(&api_endpoint).await;
+        frontend.ask(json!({ "Method": "Subscribe" })).await;
+        frontend.ask(json!({ "Method": "Start" })).await;
+        let alone = frontend.state(|s| s["Engine"] == "Running").await;
+        Master {
+            frontend,
+            api_endpoint,
+            fake,
+            laptop,
+            listener,
+            alone,
+            ddc,
+        }
+    }
+
+    /// The master's agent, running, paired with the remote `laptop_id` at `address`: its
+    /// hook, where its frontends connect, and its monitors' DDC/CI.
+    fn agent(
+        tmp: &tempfile::TempDir,
+        discovery: lbm_agent::discovery::Discovery,
+        input_endpoint: Option<String>,
+        laptop_id: &str,
+        address: &str,
+    ) -> (FakeHook, String, std::sync::Arc<lbm_agent::vcp::FakeDdc>) {
+        let dir = tmp.path();
+        let (hook_endpoint, api_endpoint) = endpoints(tmp);
+        let fake = FakeHook::bind(&hook_endpoint).unwrap();
+        let config = dir.join("config");
         lbm_net::peers::PeerStore::load(&config)
             .insert(lbm_net::peers::PairedPeer {
-                machine_id: laptop.fingerprint().to_owned(),
+                machine_id: laptop_id.to_owned(),
                 name: "laptop".into(),
-                address: listener.local_addr().to_string(),
-                role: Role::Remote,
+                address: address.to_owned(),
+                role: lbm_net::wire::Role::Remote,
             })
             .unwrap();
 
@@ -3538,20 +3571,7 @@ impl Master {
                 .with_remote_config(remotes);
             agent.run(signals, inputs_rx, std::future::pending()).await;
         });
-
-        let mut frontend = Frontend::connect(&api_endpoint).await;
-        frontend.ask(json!({ "Method": "Subscribe" })).await;
-        frontend.ask(json!({ "Method": "Start" })).await;
-        let alone = frontend.state(|s| s["Engine"] == "Running").await;
-        Master {
-            frontend,
-            api_endpoint,
-            fake,
-            laptop,
-            listener,
-            alone,
-            ddc,
-        }
+        (fake, api_endpoint, ddc)
     }
 
     fn laptop_id(&self) -> String {
@@ -4770,7 +4790,7 @@ fn a_choice_brought_by_an_attach_outlives_the_rebuild_it_sets_off() {
     world
         .set_detach_when_hidden(&layout_id, SHARED_DELL, true)
         .unwrap();
-    assert_eq!(world.hidden_outputs(SHARED_DELL).len(), 1);
+    assert_eq!(world.hidden_outputs(SHARED_DELL).unwrap().len(), 1);
     world
         .set_active_source(&layout_id, SHARED_DELL, &there, true)
         .unwrap();
@@ -4802,6 +4822,335 @@ fn a_choice_brought_by_an_attach_outlives_the_rebuild_it_sets_off() {
     world.set_remote_screens(laptop(false));
     world.rebuild_layout();
     assert!(!world.show_again(SHARED_DELL, SHARED_DELL, &there));
+}
+
+/// The laptop's outputs, simulated: the shared Dell on HDMI-1, changed by a tool that
+/// takes its time. No real screen is reached.
+#[derive(Clone)]
+struct LaptopOutputs {
+    /// Whether the laptop has the Dell on its desktop.
+    attached: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fails: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    takes: Duration,
+    /// The tools reading its outputs since they last changed have not answered yet.
+    reading: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The changes made, in order.
+    changes: std::sync::Arc<std::sync::Mutex<Vec<lbm_ipc::displays::Change>>>,
+}
+
+impl LaptopOutputs {
+    fn new(attached: bool, takes: Duration) -> LaptopOutputs {
+        LaptopOutputs {
+            attached: std::sync::Arc::new(attached.into()),
+            fails: Default::default(),
+            takes,
+            reading: Default::default(),
+            changes: Default::default(),
+        }
+    }
+
+    fn is_attached(&self) -> bool {
+        self.attached.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl World for LaptopOutputs {
+    fn display_signature(&mut self) -> String {
+        format!("{}", self.is_attached())
+    }
+    fn displays_read_since(&self) -> bool {
+        !self.reading.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn rebuild_layout(&mut self) {}
+    fn layout(&self) -> Option<LayoutState> {
+        None
+    }
+    fn set_enabled(&mut self, _: bool) {}
+}
+
+impl AgentWorld for LaptopOutputs {
+    fn zones(&self) -> Option<(String, bool)> {
+        None
+    }
+    fn desktop(&self) -> Option<lbm_ipc::protocol::Desktop> {
+        None
+    }
+    fn save_enabled(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn save_layout(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn peer_displays(&mut self) -> Vec<lbm_ipc::peer::PeerDisplay> {
+        let dell = lbm_ipc::peer::PeerDisplay {
+            attached: self.is_attached(),
+            ..laptop_screen("HDMI-1", Some(dell_edid("ABC123", 2)), 0)
+        };
+        vec![laptop_screen("eDP-1", None, -1920), dell]
+    }
+    fn display_connector(&self, display: &str) -> Result<String, String> {
+        Ok(display.to_owned())
+    }
+    fn change_output_now(
+        &mut self,
+        connector: &str,
+        change: lbm_ipc::displays::Change,
+    ) -> Result<lbm_agent::world::Job<lbm_ipc::displays::Outputs>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(connector, "HDMI-1");
+        self.changes.lock().unwrap().push(change);
+        let outputs = self.clone();
+        Ok(Box::new(move || {
+            std::thread::sleep(outputs.takes);
+            if outputs.fails.load(SeqCst) {
+                return Err("the tool failed".into());
+            }
+            let on = change == lbm_ipc::displays::Change::Attach;
+            outputs.attached.store(on, SeqCst);
+            let backend = lbm_display::linux::Backend::KScreen;
+            Ok(lbm_agent::displays::outputs(backend, Vec::new()))
+        }))
+    }
+}
+
+/// The laptop's agent, running with `outputs` and its multi-PC mode on, paired with the
+/// master `master_id`: a frontend of it, its machine id and its address.
+async fn laptop_agent(
+    tmp: &tempfile::TempDir,
+    outputs: LaptopOutputs,
+    master_id: &str,
+) -> (Frontend, String, String) {
+    let (hook_endpoint, api_endpoint) = endpoints(tmp);
+    let config = tmp.path().join("config");
+    lbm_net::peers::PeerStore::load(&config)
+        .insert(lbm_net::peers::PairedPeer {
+            machine_id: master_id.to_owned(),
+            name: "desk".into(),
+            address: String::new(),
+            role: lbm_net::wire::Role::Master,
+        })
+        .unwrap();
+    let id = lbm_net::identity::Identity::load_or_create(&config).unwrap();
+    let id = id.fingerprint().to_owned();
+    let (hook, signals) = HookClient::spawn(hook_endpoint);
+    let (inputs, inputs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, listening) = listen(&api_endpoint);
+    let peers = lbm_agent::peers::Service::new(
+        config,
+        lbm_agent::peers::Setup {
+            bind: "127.0.0.1".parse().unwrap(),
+            input_endpoint: None,
+            options: lbm_net::link::Options::default(),
+            clipboard: lbm_agent::clipboard::memory::Memory::new().factory(),
+            discovery: None,
+        },
+    );
+    tokio::spawn(async move {
+        let _listening = listening;
+        let mut agent = Agent::new(outputs, Timings::default(), hook, inputs)
+            .with_api(calls)
+            .with_peers(peers);
+        agent.run(signals, inputs_rx, std::future::pending()).await;
+    });
+    let mut frontend = Frontend::connect(&api_endpoint).await;
+    let on = frontend
+        .ask(json!({ "Method": "SetMultiPc", "Enabled": true, "Port": 0, "Name": "laptop" }))
+        .await;
+    let address = on["Result"]["ListenAddress"].as_str().unwrap().to_owned();
+    (frontend, id, address)
+}
+
+/// What a master asks of an output while its last order is still being carried out (#882
+/// review): turning the option off right after a switch, choosing the laptop again, or
+/// leaving it again. The last word is what the output ends up as; the orders it overtook
+/// are answered, and never carried out.
+#[tokio::test]
+async fn a_remote_still_changing_an_output_waits_and_keeps_its_masters_last_word() {
+    use lbm_ipc::displays::Change;
+    use lbm_net::wire::{Control, Hello, Role};
+    for (orders, made) in [
+        (&[false, true][..], &[Change::Detach, Change::Attach][..]),
+        (&[true, false], &[Change::Attach, Change::Detach]),
+        (
+            &[false, true, false, true, true],
+            &[Change::Detach, Change::Attach],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let desk = lbm_net::identity::Identity::load_or_create(&tmp.path().join("desk")).unwrap();
+        let outputs = LaptopOutputs::new(true, Duration::from_millis(400));
+        let (_frontend, _, address) = laptop_agent(&tmp, outputs.clone(), desk.fingerprint()).await;
+        let mut link = lbm_net::link::connect(
+            address.as_str(),
+            &desk,
+            Hello::new("desk", "0", Role::Master),
+            lbm_net::link::Options::default(),
+        )
+        .await
+        .unwrap()
+        .accept()
+        .await
+        .unwrap();
+        for (request, attach) in orders.iter().enumerate() {
+            let order = Control::SetOutput {
+                display: "HDMI-1".into(),
+                attach: *attach,
+                request: Some(request as u64),
+            };
+            link.sender().control(&order).await.unwrap();
+        }
+        // Each is answered: carried out, or overtaken by another.
+        let mut answers = std::collections::BTreeMap::new();
+        while answers.len() < orders.len() {
+            let answer =
+                next_control_where(&mut link, |c| matches!(c, Control::OutputSet { .. })).await;
+            let Control::OutputSet { request, error, .. } = answer else {
+                unreachable!()
+            };
+            answers.insert(request.unwrap(), error);
+        }
+        assert_eq!(*outputs.changes.lock().unwrap(), made, "{orders:?}");
+        let last = *orders.last().unwrap();
+        assert_eq!(outputs.is_attached(), last, "{orders:?}");
+        for (request, error) in answers {
+            // The first was under way; the others were overtaken by the opposite, unless
+            // only the same was asked since.
+            let done = request == 0 || orders[request as usize..].iter().all(|o| *o == last);
+            assert_eq!(error.is_none(), done, "{orders:?}, {request}: {error:?}");
+        }
+    }
+}
+
+/// A remote whose hook says the desktop is suspended tells its master, before it refuses
+/// what it is asked, that its screens may be old; and that they no longer are only once
+/// it has read them again and told what it found.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remote_suspended_by_its_hook_is_believed_once_its_screens_are_read() {
+    use lbm_net::wire::{Control, Hello, Role};
+    let tmp = tempfile::tempdir().unwrap();
+    let desk = lbm_net::identity::Identity::load_or_create(&tmp.path().join("desk")).unwrap();
+    let fake = FakeHook::bind(&endpoints(&tmp).0).unwrap();
+    let outputs = LaptopOutputs::new(true, Duration::ZERO);
+    let (_frontend, _, address) = laptop_agent(&tmp, outputs.clone(), desk.fingerprint()).await;
+    let listens = || fake.received().iter().any(|c| matches!(c, Command::Listen));
+    eventually(listens, "the agent on its hook").await;
+    let mut link = lbm_net::link::connect(
+        address.as_str(),
+        &desk,
+        Hello::new("desk", "0", Role::Master),
+        lbm_net::link::Options::default(),
+    )
+    .await
+    .unwrap()
+    .accept()
+    .await
+    .unwrap();
+    // Its output is on, and nothing about it is changing.
+    let on = |c: &Control| matches!(c, Control::Displays { displays, .. } if displays[1].attached);
+    next_control_where(&mut link, on).await;
+
+    // It goes to sleep, its output going off, which it does not know yet.
+    fake.broadcast(&Event::Suspended);
+    let any = |c: &Control| !matches!(c, Control::Wallpapers { .. });
+    let said = next_control_where(&mut link, any).await;
+    assert_eq!(said, Control::DisplaysStale { stale: true });
+    let order = Control::SetOutput {
+        display: "HDMI-1".into(),
+        attach: true,
+        request: Some(1),
+    };
+    link.sender().control(&order).await.unwrap();
+    let answer = next_control_where(&mut link, any).await;
+    assert!(
+        matches!(&answer, Control::OutputSet { error: Some(why), .. } if why.contains("suspended")),
+        "{answer:?}"
+    );
+
+    // Back, its tools take their time: until they answer, it has the old report only.
+    let is = std::sync::atomic::Ordering::SeqCst;
+    outputs.reading.store(true, is);
+    fake.broadcast(&Event::Resumed);
+    // Longer than its settle loop, which has that report twice.
+    let early = tokio::time::timeout(Duration::from_millis(1500), async {
+        next_control_where(&mut link, |c| *c == Control::DisplaysStale { stale: false }).await
+    });
+    assert!(early.await.is_err(), "believed on an old report");
+    outputs.attached.store(false, is);
+    outputs.reading.store(false, is);
+    let off = |c: &Control| match c {
+        Control::Displays { displays, .. } => !displays[1].attached,
+        said => panic!("before its screens: {said:?}"),
+    };
+    next_control_where(&mut link, off).await;
+    let said = next_control_where(&mut link, any).await;
+    assert_eq!(said, Control::DisplaysStale { stale: false });
+}
+
+/// Two agents: the desk turns "Detach from the machine it does not show" off, and the
+/// laptop does not attach its output again. The desk says so until it does.
+#[tokio::test]
+async fn an_output_that_does_not_come_back_is_said_until_it_does() {
+    let (desk_dir, laptop_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desk_id =
+        lbm_net::identity::Identity::load_or_create(&desk_dir.path().join("config")).unwrap();
+    // Detached by an earlier choice.
+    let outputs = LaptopOutputs::new(false, Duration::from_millis(300));
+    outputs
+        .fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut laptop, laptop_id, address) =
+        laptop_agent(&laptop_dir, outputs.clone(), desk_id.fingerprint()).await;
+    let (_fake, endpoint, _ddc) = Master::agent(
+        &desk_dir,
+        lbm_agent::discovery::Discovery::Given(dell_here()),
+        None,
+        &laptop_id,
+        &address,
+    );
+    let mut desk = Frontend::connect(&endpoint).await;
+    desk.ask(json!({ "Method": "Subscribe" })).await;
+    desk.ask(json!({ "Method": "SetMultiPc", "Enabled": true, "Port": 0 }))
+        .await;
+    let shared = |s: &Value| s["SharedScreens"][0]["Sources"].as_array().map(Vec::len) == Some(2);
+    let layout = desk.state(shared).await["LayoutId"].clone();
+    let set = |detach: bool| json!({ "Method": "SetDetachWhenHidden", "LayoutId": layout, "Monitor": SHARED_DELL, "Detach": detach });
+    let off = |s: &Value| s["OutputsStillOff"].as_array().map_or(0, Vec::len);
+
+    // Its tool fails.
+    for detach in [true, false] {
+        let answer = desk.ask(set(detach)).await;
+        assert!(answer.get("Error").is_none(), "{answer}");
+    }
+    let state = desk.state(|s| off(s) == 1).await;
+    let said = &state["OutputsStillOff"][0];
+    assert_eq!(said["Monitor"], SHARED_DELL, "{said}");
+    assert_eq!(said["Machine"], "laptop");
+    assert_eq!(said["Error"], "the tool failed");
+
+    // Asked again as the message says: it comes back, and nothing is said any more.
+    outputs
+        .fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for detach in [true, false] {
+        desk.ask(set(detach)).await;
+    }
+    eventually(|| outputs.is_attached(), "the laptop's output attached").await;
+    let state = desk
+        .state(|s| off(s) == 0 && s["SharedScreens"][0]["DetachWhenHidden"].is_null())
+        .await;
+    assert!(state.get("OutputsStillOff").is_none(), "{state}");
+
+    // The laptop goes before it answers. Its screen leaves the layout, not the message.
+    for detach in [true, false] {
+        desk.ask(set(detach)).await;
+    }
+    laptop
+        .ask(json!({ "Method": "SetMultiPc", "Enabled": false }))
+        .await;
+    let state = desk.state(|s| off(s) == 1 && !shared(s)).await;
+    let error = state["OutputsStillOff"][0]["Error"].as_str().unwrap();
+    assert!(error.contains("link"), "{error}");
 }
 
 /// The pointer lock: the hook is told its shortcut only while the mode is on, and the

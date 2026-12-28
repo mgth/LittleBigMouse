@@ -202,6 +202,14 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Remote → master: whether what it last reported of its screens (`Displays`) may be
+    /// old: they are changing, or its desktop is suspended and they are not read. Said on
+    /// a change, `false` after the `Displays` that came of it if any, and at connection
+    /// while it is so, before `Displays`. Added after protocol 1 without a new version: an
+    /// older master ignores it as an unknown type.
+    DisplaysStale {
+        stale: bool,
+    },
     /// Master → remote: draw these overlays on the remote's screens, in place of any
     /// drawn before; an empty list takes them all down. `bands` are
     /// `lbm_overlay::scene::Band`s in the remote's own desktop pixels, read from the
@@ -556,6 +564,7 @@ mod tests {
                 request: Some(8),
                 error: Some("the last enabled screen cannot be detached".into()),
             },
+            Control::DisplaysStale { stale: true },
             Control::Ping,
             Control::Pong,
             Control::Bye {

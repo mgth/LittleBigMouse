@@ -173,6 +173,38 @@ pub fn begin_touch<E: CursorEnv>(engine: &Mutex<MouseEngine>, env: &mut E) {
     guard.begin_touch(env);
 }
 
+/// Whether the engine holds a clip of its own. `false` when a layout reload owns
+/// the engine: never block the hook for it.
+pub fn holds_clip(engine: &Mutex<MouseEngine>) -> bool {
+    match engine.try_lock() {
+        Ok(g) => g.holds_clip(),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().holds_clip(),
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    }
+}
+
+/// Let go of the clip the engine holds, if it still owns it (a clip another app
+/// set since is left alone), and forget the last report. Without the clip, a
+/// push that lands on the same point as the last report must reach the engine
+/// to confine it again: dropped as a duplicate, it would go to the OS
+/// unclipped and could slip onto a monitor Windows has behind that edge.
+/// Returns `false` when a layout reload owns the engine, so the caller can try
+/// again later.
+pub fn release_held_clip<E: CursorEnv>(
+    engine: &Mutex<MouseEngine>,
+    env: &mut E,
+    dedup: &mut MoveDedup,
+) -> bool {
+    let mut guard = match engine.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    guard.restore_managed_clip(env);
+    dedup.reset();
+    true
+}
+
 /// Do not block the hook while a layout reload owns the engine. The caller retains
 /// its saved touch position on contention and retries on the next physical move.
 pub fn restore_touch_position<E: CursorEnv>(
@@ -276,6 +308,88 @@ mod tests {
         assert!(
             d.accept((100, 201)),
             "after reset the same pixel is accepted again"
+        );
+    }
+
+    /// One OS report through the Windows callback's path: dedup, then route.
+    /// `None` when the report was dropped as a duplicate and went to the OS.
+    fn report(
+        engine: &Mutex<MouseEngine>,
+        env: &mut FakeCursor,
+        dedup: &mut MoveDedup,
+        x: i32,
+        y: i32,
+    ) -> Option<Routed> {
+        dedup
+            .accept((x, y))
+            .then(|| route_move(engine, env, Point::new(x, y)))
+    }
+
+    #[test]
+    fn idle_release_lets_go_of_the_edge_clip_only() {
+        let engine = engine_mutex();
+        let mut env = FakeCursor::new();
+        let mut dedup = MoveDedup::new();
+        let desktop = env.clip;
+        route_move(&engine, &mut env, Point::new(-2000, 10));
+        assert!(!holds_clip(&engine));
+
+        route_move(&engine, &mut env, Point::new(-2001, -1)); // push past the top edge
+        assert!(holds_clip(&engine), "the edge clip is held");
+        assert_eq!(env.clip, Rect::new(-3840, 0, 3840, 2160));
+
+        // The pointer rests: the idle release gives the desktop back.
+        assert!(release_held_clip(&engine, &mut env, &mut dedup));
+        assert!(!holds_clip(&engine));
+        assert_eq!(env.clip, desktop);
+
+        // Pushing again confines again.
+        route_move(&engine, &mut env, Point::new(-2002, -1));
+        assert!(holds_clip(&engine));
+
+        // A clip another app set since is left alone.
+        let game = Rect::new(-3000, 0, 500, 500);
+        env.clip = game;
+        assert!(release_held_clip(&engine, &mut env, &mut dedup));
+        assert_eq!(env.clip, game);
+    }
+
+    #[test]
+    fn a_push_at_the_last_point_after_the_idle_release_confines_again() {
+        let engine = engine_mutex();
+        let mut env = FakeCursor::new();
+        let mut dedup = MoveDedup::new();
+        let zone = Rect::new(-3840, 0, 3840, 2160);
+        report(&engine, &mut env, &mut dedup, -2000, 10);
+        report(&engine, &mut env, &mut dedup, -2001, -1); // push past the top edge
+        assert_eq!(env.clip, zone);
+
+        // A steady push repeats the point: dropped while the clip holds it.
+        assert_eq!(report(&engine, &mut env, &mut dedup, -2001, -1), None);
+
+        assert!(release_held_clip(&engine, &mut env, &mut dedup));
+        assert!(!holds_clip(&engine));
+
+        // The same point again must reach the engine, or it goes to the OS
+        // unclipped and can slip onto a monitor Windows has behind that edge.
+        assert!(
+            report(&engine, &mut env, &mut dedup, -2001, -1).is_some(),
+            "the push after the release reaches the engine"
+        );
+        assert!(holds_clip(&engine));
+        assert_eq!(env.clip, zone);
+    }
+
+    #[test]
+    fn idle_release_never_waits_for_a_reload() {
+        let engine = engine_mutex();
+        let mut env = FakeCursor::new();
+        let mut dedup = MoveDedup::new();
+        let _reload = engine.lock().unwrap();
+        assert!(!holds_clip(&engine));
+        assert!(
+            !release_held_clip(&engine, &mut env, &mut dedup),
+            "contended: retry later"
         );
     }
 

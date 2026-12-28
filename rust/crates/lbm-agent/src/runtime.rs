@@ -611,7 +611,8 @@ impl<W: AgentWorld> Agent<W> {
         let world = &self.world;
         self.input_failures
             .retain(|monitor| world.has_monitor(monitor));
-        let peers = self.peers_seen.as_ref().filter(|p| p.enabled);
+        // The machines paired are known with the mode off too, and may be forgotten then.
+        let peers = self.peers_seen.as_ref();
         self.returns.retain(
             |machine| {
                 peers.is_none_or(|p| {
@@ -623,7 +624,19 @@ impl<W: AgentWorld> Agent<W> {
             |monitor| world.has_monitor(monitor),
         );
         self.returns.settle(
-            |source| world.source_attached(source),
+            |asked| {
+                // The layout has one remote only when the hook names none: another one
+                // linked says by itself what is on.
+                world
+                    .source_attached(&asked.source)
+                    .or_else(|| match &asked.side {
+                        Side::Remote {
+                            machine_id,
+                            display,
+                        } => peers?.output_attached(machine_id, display),
+                        Side::Local { .. } => None,
+                    })
+            },
             self.reconciler.up_to_date(),
         );
         // Nor does its choice go on, holding the network remote.
@@ -4658,6 +4671,55 @@ mod swap_tests {
         assert_eq!(errors(&mut agent).len(), 1);
         assert!(agent.set_detach_when_hidden("l", "PHL", true).is_ok());
         assert!(errors(&mut agent).is_empty());
+    }
+
+    /// An agent that says the laptop's output may still be off, the laptop not linked.
+    fn laptop_said_off() -> Agent<Desk> {
+        let mut agent = agent(Desk {
+            gone: vec![hidden("there", laptop())],
+            ..Default::default()
+        });
+        assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
+        agent.peers_changed(peers(true, false, true));
+        agent.publish();
+        assert_eq!(agent.returns.current().len(), 1);
+        agent
+    }
+
+    /// The laptop paired, linked or not, its output on or not; another remote is selected.
+    fn peers(enabled: bool, connected: bool, attached: bool) -> crate::peers::PeersState {
+        use crate::peers::tests::{entry, state};
+        let mut laptop = entry(
+            "laptop",
+            lbm_net::wire::Role::Remote,
+            PeerState::Paired,
+            connected,
+        );
+        laptop.peer.displays[0].id = "P".into();
+        laptop.peer.displays[0].attached = attached;
+        state(enabled, "tower", vec![laptop])
+    }
+
+    #[tokio::test]
+    async fn a_remote_the_layout_does_not_have_says_itself_that_its_output_is_back() {
+        let mut agent = laptop_said_off();
+        agent.peers_changed(peers(true, true, false));
+        agent.publish();
+        assert_eq!(agent.returns.current().len(), 1);
+        agent.peers_changed(peers(true, true, true));
+        agent.publish();
+        assert!(agent.returns.current().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_machine_forgotten_with_the_mode_off_takes_what_was_said_of_it_along() {
+        let mut agent = laptop_said_off();
+        agent.peers_changed(peers(false, false, true));
+        agent.publish();
+        assert_eq!(agent.returns.current().len(), 1, "paired still");
+        agent.peers_changed(crate::peers::tests::state(false, "tower", Vec::new()));
+        agent.publish();
+        assert!(agent.returns.current().is_empty());
     }
 
     #[tokio::test]

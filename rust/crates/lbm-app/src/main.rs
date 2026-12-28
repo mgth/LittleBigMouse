@@ -228,8 +228,9 @@ struct App {
     switching: Option<lbm_app::machines::Switch>,
     /// `SetDetachWhenHidden` in flight: its id, the panel and the choice.
     detaching: Option<(u64, String, bool)>,
-    /// What became of the last switch, when it is worth saying.
-    switch_note: Option<String>,
+    /// What became of the last switch, or of the last change of its option, when it is worth
+    /// saying: the panel and the words.
+    switch_note: Option<(String, String)>,
     /// The attempts whose given-back source this window has seen, by monitor: each is
     /// given back once, not every time the panel shows that source again (#870 review).
     /// Kept across reconnections: an agent still running says its failures again, and
@@ -1485,11 +1486,13 @@ impl App {
             lbm_app::machines::Switched::Taken => self.switch_locally(&switch, true),
             lbm_app::machines::Switched::Unknown => {
                 self.switch_locally(&switch, false);
-                self.switch_note =
-                    Some("This agent cannot switch screens yet: Save to keep the choice.".into());
+                self.switch_note = Some((
+                    switch.monitor,
+                    "This agent cannot switch screens yet: Save to keep the choice.".into(),
+                ));
             }
             lbm_app::machines::Switched::Refused(why) => {
-                self.switch_note = Some(format!("Switch refused: {why}"));
+                self.switch_note = Some((switch.monitor, format!("Switch refused: {why}")));
             }
         }
     }
@@ -1654,7 +1657,7 @@ impl App {
         if asleep {
             ui.small("The desktop is suspended: switching by the network remote waits for it.");
         }
-        if let Some(note) = &self.switch_note {
+        if let Some((_, note)) = self.switch_note.as_ref().filter(|(of, _)| *of == id) {
             ui.small(note);
         }
         if let Some(why) = self.remote.source_macro_refused(&id) {
@@ -1670,24 +1673,7 @@ impl App {
         match did {
             Some(lbm_ui::machines::SwitchDid::Show(source)) => self.switch_source(&id, &source),
             Some(lbm_ui::machines::SwitchDid::DetachWhenHidden(detach)) => {
-                let Some(requests) = &self.requests else {
-                    return;
-                };
-                let layout_id = self
-                    .layout
-                    .as_deref()
-                    .map(|l| l.id.clone())
-                    .unwrap_or_default();
-                let request_id = self.next_id;
-                self.next_id += 1;
-                let extra =
-                    serde_json::json!({"LayoutId": layout_id, "Monitor": id, "Detach": detach});
-                if requests
-                    .send((request_id, "SetDetachWhenHidden", extra))
-                    .is_ok()
-                {
-                    self.detaching = Some((request_id, id.clone(), detach));
-                }
+                self.set_detach_when_hidden(&id, detach);
             }
             Some(lbm_ui::machines::SwitchDid::Macro { source, macro_id }) => {
                 self.remote_request(lbm_ipc::remote::Command {
@@ -1696,6 +1682,22 @@ impl App {
                 })
             }
             None => {}
+        }
+    }
+
+    /// Asks the agent for the option of `monitor` that detaches the machines it does not
+    /// show. What was said of an earlier try goes.
+    fn set_detach_when_hidden(&mut self, monitor: &str, detach: bool) {
+        let (Some(requests), Some(layout)) = (&self.requests, self.layout.as_deref()) else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let extra =
+            serde_json::json!({"LayoutId": layout.id, "Monitor": monitor, "Detach": detach});
+        if requests.send((id, "SetDetachWhenHidden", extra)).is_ok() {
+            self.switch_note = None;
+            self.detaching = Some((id, monitor.to_owned(), detach));
         }
     }
 
@@ -2159,7 +2161,9 @@ impl App {
                             reference.also(|l| l.set_detach_when_hidden(&monitor, detach));
                         }
                     }
-                    Err(error) => self.switch_note = Some(format!("Not changed: {error}")),
+                    Err(error) => {
+                        self.switch_note = Some((monitor, format!("Not changed: {error}")));
+                    }
                 }
                 return;
             }
@@ -7590,6 +7594,32 @@ mod machines_tests {
         }
     }
 
+    #[test]
+    fn a_refused_change_of_the_option_is_said_of_its_screen_until_tried_again() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, mut incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Size;
+        app.selected = Some(dell.clone());
+        let mut answered = |app: &mut App, result: Result<serde_json::Value, String>| {
+            app.set_detach_when_hidden(&dell, false);
+            let (id, method, _) = methods(&mut incoming).remove(0);
+            assert_eq!(method, "SetDetachWhenHidden");
+            app.agent_said(Message::Answer { id, result });
+            properties(app).0
+        };
+        let refused = "the machine of there is not linked";
+        let text = answered(&mut app, Err(refused.into()));
+        assert!(text.contains(refused), "{text}");
+        let of = app.switch_note.clone();
+        app.switch_note = of.clone().map(|(_, note)| ("another".into(), note));
+        let (text, _) = properties(&mut app);
+        assert!(!text.contains(refused), "said of another screen: {text}");
+        app.switch_note = of;
+        let text = answered(&mut app, Ok(serde_json::Value::Null));
+        assert!(!text.contains(refused), "{text}");
+    }
+
     /// Said above the controls, it would push them out of a short window.
     #[test]
     fn an_output_that_may_still_be_off_leaves_the_controls_within_reach() {
@@ -8063,8 +8093,8 @@ mod machines_tests {
         );
         assert!(app
             .switch_note
-            .as_deref()
-            .is_some_and(|n| n.contains("not connected")));
+            .as_ref()
+            .is_some_and(|(_, n)| n.contains("not connected")));
     }
 
     #[test]

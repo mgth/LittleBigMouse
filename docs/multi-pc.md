@@ -1235,7 +1235,8 @@ detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`
   Source, Machine?, Error }]` (`Machine` absent for this one). The window says it on the
   badge of a shared panel and in its properties, there still once the machine has left the
   layout; the tray says it in its tooltip, on Windows in one line that sends to the window.
-  It goes when the output is attached, by whatever means, or when the option is set again:
+  It goes when the output is attached, by whatever means (a linked remote the layout does
+  not have says so itself), when its machine is forgotten, or when the option is set again:
   turning it on and off asks again. Turning it off is refused while a machine's link was
   just lost and the layout still has its screens.
   It is the layout's: with another set of monitors, hence another layout, an output

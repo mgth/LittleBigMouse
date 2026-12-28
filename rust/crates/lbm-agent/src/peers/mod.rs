@@ -320,6 +320,25 @@ impl PeersState {
             .collect()
     }
 
+    /// Whether the machine linked as a remote of this one says its output `display` is on
+    /// its desktop; `None` when it is not linked, or does not say.
+    pub fn output_attached(&self, machine_id: &str, display: &str) -> Option<bool> {
+        self.peers
+            .iter()
+            .find(|p| {
+                self.enabled
+                    && p.state == PeerState::Paired
+                    && p.role == Role::Remote
+                    && p.peer.connected
+                    && p.peer.machine_id == machine_id
+            })?
+            .peer
+            .displays
+            .iter()
+            .find(|d| d.id == display)
+            .map(|d| d.attached)
+    }
+
     /// The screens the layout is to hold besides this machine's: those of the selected
     /// remote ([`PeersState::selected_remote`]), a paired machine linked as a remote of
     /// this one. One remote at a time: the input stream carries no destination, so a
@@ -1062,10 +1081,10 @@ impl Service {
 const STOPPED: &str = "the multi-PC manager stopped";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn entry(id: &str, role: Role, state: PeerState, connected: bool) -> PeerEntry {
+    pub(crate) fn entry(id: &str, role: Role, state: PeerState, connected: bool) -> PeerEntry {
         PeerEntry {
             peer: Peer {
                 machine_id: id.to_owned(),
@@ -1101,7 +1120,7 @@ mod tests {
         }
     }
 
-    fn state(enabled: bool, selected: &str, peers: Vec<PeerEntry>) -> PeersState {
+    pub(crate) fn state(enabled: bool, selected: &str, peers: Vec<PeerEntry>) -> PeersState {
         PeersState {
             enabled,
             port: 24817,

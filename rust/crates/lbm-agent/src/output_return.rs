@@ -124,12 +124,12 @@ impl Returns {
     }
 
     /// Tells by the layout which outputs are off, and drops those that are not, or came
-    /// back by other means. `attached`: whether the layout has a source on its machine's
-    /// desktop, `None` for a source it does not have; `up_to_date`: whether it is that of
-    /// the displays as they are.
-    pub fn settle(&mut self, attached: impl Fn(&str) -> Option<bool>, up_to_date: bool) {
+    /// back by other means. `attached`: whether an output is on its machine's desktop, by
+    /// the layout or, for a source it does not have, by the machine; `None` when neither
+    /// says. `up_to_date`: whether the layout is that of the displays as they are.
+    pub fn settle(&mut self, attached: impl Fn(&Asked) -> Option<bool>, up_to_date: bool) {
         self.off.retain_mut(|off| {
-            let on = attached(&off.asked.source) == Some(true);
+            let on = attached(&off.asked) == Some(true);
             if off.seen_off {
                 return !on;
             }

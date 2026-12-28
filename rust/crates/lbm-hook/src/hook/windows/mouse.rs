@@ -67,7 +67,13 @@ unsafe extern "system" fn idle_release(_: HWND, _: u32, id: usize, _: u32) {
             return;
         };
         let mut env = Win32Cursor;
-        if !release_held_clip(&shared.engine, &mut env) {
+        let released = PREV.with(|prev| {
+            let mut dedup = prev.get();
+            let released = release_held_clip(&shared.engine, &mut env, &mut dedup);
+            prev.set(dedup);
+            released
+        });
+        if !released {
             // A layout reload owns the engine: try again shortly.
             arm_idle_release();
         }

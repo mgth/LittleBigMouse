@@ -15,16 +15,20 @@
 //! behind a slow network. Bulk transfers ([`LinkSender::bulk`]) wait in a queue of their
 //! own that is served only when nothing else is waiting, a piece at a time: see
 //! [`SEND_BUFFER`] for why that alone is not enough. The keepalive (`Ping` when idle, lost after three silent
-//! intervals) runs inside the link; the caller only sees the link close.
+//! intervals) runs inside the link, also while the caller is slow to take its events; the
+//! caller only sees the link close. A caller slow for so long that the network's buffers
+//! fill still loses it: the peer cannot write any more, and gives up as on a dead link.
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
@@ -51,6 +55,10 @@ pub const SEND_BUFFER: usize = 64 * 1024;
 /// Bulk pieces waiting to leave: enough to keep the network busy, few enough that a
 /// transfer that is cancelled leaves little behind.
 const BULK_QUEUE: usize = 8;
+
+/// Frames read and not looked at yet. Full, the link stops reading and the network holds
+/// the peer back: only what the caller is too slow to take may fill it.
+const READ_QUEUE: usize = 32;
 
 /// See [`SEND_BUFFER`]. A failure only costs a larger buffer, which is no reason to
 /// refuse the link.
@@ -527,8 +535,8 @@ impl LinkSender {
         self.outgoing
             .try_send(Outgoing::Frame(frame))
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => SendError::Full,
-                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+                TrySendError::Full(_) => SendError::Full,
+                TrySendError::Closed(_) => SendError::Closed,
             })
     }
 
@@ -582,29 +590,108 @@ async fn drive(
     events: mpsc::Sender<Event>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (frames, mut incoming) = mpsc::channel(32);
-    let reading = tokio::spawn(async move {
-        loop {
+    let (frames, mut incoming) = mpsc::channel(READ_QUEUE);
+    let read = Arc::new(AtomicU64::new(0));
+    let counted = read.clone();
+    let mut reading = tokio::spawn(async move {
+        // The room first: a frame read is in the queue at once, and never lost with this task.
+        while let Ok(room) = frames.reserve().await {
             let frame = wire::read_frame(&mut reader).await;
             let failed = frame.is_err();
-            if frames.send(frame).await.is_err() || failed {
+            if !failed {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            room.send(frame);
+            if failed {
                 break;
             }
         }
     });
 
-    let reason = run(
+    // What the caller has not had room for yet.
+    let mut held = None;
+    let mut reason = run(
         &mut writer,
         &options,
         &mut outgoing,
         &mut bulk,
-        &mut incoming,
+        Incoming {
+            frames: &mut incoming,
+            read: &read,
+            held: &mut held,
+        },
         &events,
     )
     .await;
-    reading.abort();
+    if reason == CloseReason::Lost {
+        // The peer may be back: only what is here already is heard, whatever time the caller
+        // takes.
+        reading.abort();
+        let _ = (&mut reading).await;
+    }
+    // Whoever waits to send is told, without waiting for a slow caller.
+    drop((outgoing, bulk));
     let _ = timeout(options.keepalive, writer.shutdown()).await;
+    if let Some(event) = held {
+        let _ = events.send(event).await;
+    }
+    // Found by writing, or by the silence, the end leaves frames to deliver: a release may
+    // be among them, or why the peer left.
+    if matches!(reason, CloseReason::Lost | CloseReason::Failed(_)) {
+        while let Ok(Some(frame)) = timeout(options.dead_after(), incoming.recv()).await {
+            match heard(frame) {
+                Heard::Event(event) => {
+                    let _ = events.send(event).await;
+                }
+                Heard::Ping | Heard::Nothing => {}
+                Heard::Closed(why) => {
+                    reason = why;
+                    break;
+                }
+            }
+        }
+    }
+    reading.abort();
     let _ = events.send(Event::Closed(reason)).await;
+}
+
+/// What a frame read, or the failure to read one, means to the link.
+enum Heard {
+    Event(Event),
+    Ping,
+    /// A sign of life, or something this build does not know.
+    Nothing,
+    Closed(CloseReason),
+}
+
+fn heard(frame: io::Result<Frame>) -> Heard {
+    match frame {
+        Ok(Frame::Input(batch)) => Heard::Event(Event::Input(batch)),
+        Ok(Frame::Bulk(piece)) => Heard::Event(Event::Bulk(piece)),
+        Ok(Frame::Control(message)) => match message {
+            Control::Ping => Heard::Ping,
+            Control::Bye { reason } => Heard::Closed(CloseReason::Bye(reason)),
+            Control::Refused { reason } => Heard::Closed(CloseReason::Refused(reason)),
+            Control::Pong | Control::Unknown | Control::Hello(_) | Control::Paired => {
+                Heard::Nothing
+            }
+            message => Heard::Event(Event::Control(message)),
+        },
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Heard::Closed(CloseReason::Failed("the peer closed the connection".into()))
+        }
+        Err(error) => Heard::Closed(CloseReason::Failed(error.to_string())),
+    }
+}
+
+/// What the reading task hands the link.
+struct Incoming<'a> {
+    frames: &'a mut mpsc::Receiver<io::Result<Frame>>,
+    /// The frames read so far, those still in `frames` included.
+    read: &'a AtomicU64,
+    /// An event the caller has no room for. While there is one, no other frame is looked
+    /// at, so the events keep their order and what waits stays bounded.
+    held: &'a mut Option<Event>,
 }
 
 /// A write that cannot finish is a peer that stopped reading: as gone as one that
@@ -626,9 +713,10 @@ async fn run(
     options: &Options,
     outgoing: &mut mpsc::Receiver<Outgoing>,
     bulk: &mut mpsc::Receiver<Vec<u8>>,
-    incoming: &mut mpsc::Receiver<io::Result<Frame>>,
+    incoming: Incoming<'_>,
     events: &mpsc::Sender<Event>,
 ) -> CloseReason {
+    let Incoming { frames, read, held } = incoming;
     let dead_after = options.dead_after();
     let control = |message: Control| wire::encode_control(&message).unwrap_or_default();
 
@@ -637,10 +725,12 @@ async fn run(
     let mut tick = tokio::time::interval(options.keepalive / 2);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The peer's silence, in ticks this side was awake for. Not a time since the last
-    // frame: this task may have been held up for that long itself, by a caller slow to
-    // take its events or by a stalled machine, and would then find the peer dead at the
-    // very moment its frames are waiting to be read.
+    // frame: this task may have been held up for that long itself, by a stalled machine,
+    // and would then find the peer dead at the very moment its frames are waiting to be
+    // read. Counted as they are read, not as they are looked at: a caller slow to take its
+    // events holds them up, and neither hides a peer that died nor passes for one.
     let mut silent_ticks: u32 = 0;
+    let mut read_before = 0;
     let dead_ticks = options.missed.max(1).saturating_mul(2);
     let mut last_sent = Instant::now();
     loop {
@@ -653,13 +743,18 @@ async fn run(
         tokio::select! {
             biased;
             _ = tick.tick() => {
-                if !incoming.is_empty() {
+                let read_now = read.load(Ordering::Relaxed);
+                if frames.len() >= READ_QUEUE {
+                    // This side has stopped reading: it cannot tell.
                     silent_ticks = 0;
+                } else if read_now != read_before {
+                    silent_ticks = 1;
                 } else if silent_ticks >= dead_ticks {
                     return CloseReason::Lost;
                 } else {
                     silent_ticks += 1;
                 }
+                read_before = read_now;
                 if last_sent.elapsed() >= options.keepalive {
                     if let Err(reason) = write(writer, control(Control::Ping), dead_after).await {
                         return reason;
@@ -687,44 +782,40 @@ async fn run(
                 }
                 last_sent = Instant::now();
             }
-            frame = incoming.recv() => {
-                let frame = match frame {
-                    Some(Ok(frame)) => frame,
-                    Some(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                        return CloseReason::Failed("the peer closed the connection".into())
-                    }
-                    Some(Err(error)) => return CloseReason::Failed(error.to_string()),
-                    None => return CloseReason::Failed("the reader stopped".into()),
+            // With nobody left to take it, `events.closed()` below ends the link.
+            Ok(room) = events.reserve(), if held.is_some() => {
+                if let Some(event) = held.take() {
+                    room.send(event);
+                }
+            }
+            frame = frames.recv(), if held.is_none() => {
+                let Some(frame) = frame else {
+                    return CloseReason::Failed("the reader stopped".into());
                 };
-                silent_ticks = 0;
-                let event = match frame {
-                    Frame::Input(batch) => Event::Input(batch),
-                    Frame::Bulk(piece) => Event::Bulk(piece),
-                    Frame::Control(Control::Ping) => {
+                match heard(frame) {
+                    // The keepalive and what this side sends go on while the event waits: a
+                    // peer that heard nothing would give this side up.
+                    Heard::Event(event) => {
+                        if let Err(TrySendError::Full(event)) = events.try_send(event) {
+                            *held = Some(event);
+                        }
+                    }
+                    Heard::Ping => {
                         if let Err(reason) = write(writer, control(Control::Pong), dead_after).await {
                             return reason;
                         }
                         last_sent = Instant::now();
-                        continue;
                     }
-                    Frame::Control(Control::Bye { reason }) => return CloseReason::Bye(reason),
-                    Frame::Control(Control::Refused { reason }) => {
-                        return CloseReason::Refused(reason)
-                    }
-                    Frame::Control(
-                        Control::Pong | Control::Unknown | Control::Hello(_) | Control::Paired,
-                    ) => continue,
-                    Frame::Control(message) => Event::Control(message),
-                };
-                if events.send(event).await.is_err() {
-                    return CloseReason::Local("nobody listens to this link".into());
+                    Heard::Nothing => {}
+                    Heard::Closed(reason) => return reason,
                 }
             }
             _ = events.closed() => {
                 let _ = write(writer, control(Control::Bye { reason: "closed".into() }), dead_after).await;
                 return CloseReason::Local("nobody listens to this link".into());
             }
-            Some(piece) = bulk.recv() => {
+            // Not while this side reads nothing: see the order above.
+            Some(piece) = bulk.recv(), if held.is_none() => {
                 if let Err(reason) = write(writer, piece, dead_after).await {
                     return reason;
                 }

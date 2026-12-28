@@ -46,7 +46,7 @@ struct Off {
     asked: Asked,
     error: String,
     /// Since when the layout has been up to date; `None` while it was not when last looked
-    /// at: a suspended desktop is not read, for as long as it is.
+    /// at: a suspended desktop, here or there, is not read, for as long as it is.
     since: Option<Instant>,
     /// The layout has shown the output off, or its machine gone, since: only then is it
     /// said. One the option never detached may be on all along, and the layout, behind,
@@ -126,8 +126,12 @@ impl Returns {
     /// Tells by the layout which outputs are off, and drops those that are not, or came
     /// back by other means. `attached`: whether an output is on its machine's desktop, by
     /// the layout or, for a source it does not have, by the machine; `None` when neither
-    /// says. `up_to_date`: whether the layout is that of the displays as they are.
-    pub fn settle(&mut self, attached: impl Fn(&Asked) -> Option<bool>, up_to_date: bool) {
+    /// says. `up_to_date`: whether what is known of an output is how it is now.
+    pub fn settle(
+        &mut self,
+        attached: impl Fn(&Asked) -> Option<bool>,
+        up_to_date: impl Fn(&Asked) -> bool,
+    ) {
         self.off.retain_mut(|off| {
             let on = attached(&off.asked) == Some(true);
             if off.seen_off {
@@ -138,7 +142,7 @@ impl Returns {
                 return false;
             }
             off.seen_off = !on;
-            if up_to_date {
+            if up_to_date(&off.asked) {
                 off.since.get_or_insert_with(Instant::now);
             } else {
                 off.since = None;
@@ -203,7 +207,7 @@ mod tests {
 
     /// What is said once the layout shows the output off.
     fn errors(returns: &mut Returns) -> Vec<String> {
-        returns.settle(|_| Some(false), true);
+        returns.settle(|_| Some(false), |_| true);
         said(returns)
     }
 
@@ -262,15 +266,15 @@ mod tests {
         let mut returns = asked();
         returns.linked(&[]);
         // The layout, behind, still shows it as before it was detached.
-        returns.settle(|_| Some(true), true);
+        returns.settle(|_| Some(true), |_| true);
         assert!(said(&returns).is_empty());
-        returns.settle(|_| None, true);
+        returns.settle(|_| None, |_| true);
         assert_eq!(said(&returns).len(), 1);
-        returns.settle(|_| Some(false), true);
+        returns.settle(|_| Some(false), |_| true);
         assert_eq!(said(&returns).len(), 1);
-        returns.settle(|_| Some(true), true);
+        returns.settle(|_| Some(true), |_| true);
         assert!(said(&returns).is_empty());
-        returns.settle(|_| Some(false), true);
+        returns.settle(|_| Some(false), |_| true);
         assert!(said(&returns).is_empty(), "off for another reason");
     }
 
@@ -280,10 +284,10 @@ mod tests {
     async fn an_output_on_all_along_is_never_said_off() {
         let mut returns = asked();
         returns.ended(&laptop().side, Some(1), Err("suspended".into()));
-        returns.settle(|_| Some(true), true);
+        returns.settle(|_| Some(true), |_| true);
         assert!(said(&returns).is_empty());
         tokio::time::advance(LAYOUT_LAG).await;
-        returns.settle(|_| Some(false), true);
+        returns.settle(|_| Some(false), |_| true);
         assert!(said(&returns).is_empty());
     }
 
@@ -293,23 +297,23 @@ mod tests {
     async fn a_suspended_desktop_does_not_make_a_failure_forgotten() {
         let mut returns = asked();
         returns.linked(&[]);
-        returns.settle(|_| Some(true), false);
+        returns.settle(|_| Some(true), |_| false);
         tokio::time::advance(LAYOUT_LAG * 2).await;
         // Back, and read again since: the laptop is gone.
         let mut gone = asked();
         gone.linked(&[]);
-        gone.settle(|_| Some(true), false);
+        gone.settle(|_| Some(true), |_| false);
         tokio::time::advance(LAYOUT_LAG * 2).await;
-        gone.settle(|_| None, true);
+        gone.settle(|_| None, |_| true);
         assert_eq!(said(&gone).len(), 1);
         // Or it is on after all, and the time it has to go starts there.
-        returns.settle(|_| Some(true), true);
+        returns.settle(|_| Some(true), |_| true);
         tokio::time::advance(LAYOUT_LAG / 2).await;
-        returns.settle(|_| Some(true), true);
+        returns.settle(|_| Some(true), |_| true);
         assert!(said(&returns).is_empty());
         tokio::time::advance(LAYOUT_LAG / 2).await;
-        returns.settle(|_| Some(true), true);
-        returns.settle(|_| None, true);
+        returns.settle(|_| Some(true), |_| true);
+        returns.settle(|_| None, |_| true);
         assert!(said(&returns).is_empty());
     }
 
@@ -319,10 +323,10 @@ mod tests {
     async fn a_failure_past_its_time_is_not_revived_by_a_layout_out_of_date() {
         let mut returns = asked();
         returns.ended(&laptop().side, Some(1), Err("suspended".into()));
-        returns.settle(|_| Some(true), true);
+        returns.settle(|_| Some(true), |_| true);
         tokio::time::advance(LAYOUT_LAG).await;
-        returns.settle(|_| Some(true), false);
-        returns.settle(|_| None, true);
+        returns.settle(|_| Some(true), |_| false);
+        returns.settle(|_| None, |_| true);
         assert!(said(&returns).is_empty());
     }
 

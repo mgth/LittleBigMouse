@@ -637,7 +637,15 @@ impl<W: AgentWorld> Agent<W> {
                         Side::Local { .. } => None,
                     })
             },
-            self.reconciler.up_to_date(),
+            |asked| {
+                self.reconciler.up_to_date()
+                    && match &asked.side {
+                        Side::Remote { machine_id, .. } => {
+                            !peers.is_some_and(|p| p.suspended(machine_id))
+                        }
+                        Side::Local { .. } => true,
+                    }
+            },
         );
         // Nor does its choice go on, holding the network remote.
         let choices = &self.input_failures;
@@ -3453,7 +3461,13 @@ impl<W: AgentWorld> Agent<W> {
     /// One input through the reconciler, then its effects.
     pub fn handle(&mut self, input: Input) {
         let rebuilds = self.reconciler.rebuild_count();
+        let suspended = self.reconciler.suspended();
         let effects = self.reconciler.handle(input, &mut self.world);
+        if self.reconciler.suspended() != suspended {
+            if let Some(peers) = &mut self.peers {
+                peers.suspended(!suspended);
+            }
+        }
         for effect in effects {
             self.apply(effect);
         }
@@ -4647,7 +4661,7 @@ mod swap_tests {
         });
         assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
         let errors = |agent: &mut Agent<Desk>| {
-            agent.returns.settle(|_| None, true);
+            agent.returns.settle(|_| None, |_| true);
             let off = agent.returns.current().into_iter();
             off.map(|off| (off.source, off.error)).collect::<Vec<_>>()
         };
@@ -4709,6 +4723,37 @@ mod swap_tests {
         agent.peers_changed(peers(true, true, true));
         agent.publish();
         assert!(agent.returns.current().is_empty());
+    }
+
+    /// The laptop detached its output and was suspended before it could say so. What it
+    /// reported is old for as long as it is suspended.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspended_remote_does_not_make_a_failure_forgotten() {
+        for suspended in [true, false] {
+            let mut agent = agent(Desk::default());
+            let mut asleep = peers(true, true, true);
+            asleep.peers[0].suspended = suspended;
+            agent.peers_changed(asleep);
+            let asked = Asked {
+                monitor: "PHL".into(),
+                screen: "Philips".into(),
+                source: "there".into(),
+                machine: Some("laptop".into()),
+                side: laptop(),
+            };
+            agent.returns.ask(1, asked);
+            let refused = Err("the desktop is suspended".into());
+            agent.returns.ended(&laptop(), Some(1), refused);
+            agent.publish();
+            tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+            // Awake, and its screens read again a moment later.
+            agent.peers_changed(peers(true, true, true));
+            agent.publish();
+            tokio::time::advance(std::time::Duration::from_secs(5)).await;
+            agent.peers_changed(peers(true, true, false));
+            agent.publish();
+            assert_eq!(agent.returns.current().len(), usize::from(suspended));
+        }
     }
 
     #[tokio::test]

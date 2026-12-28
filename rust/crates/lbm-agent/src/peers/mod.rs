@@ -97,6 +97,10 @@ pub struct PeerEntry {
     /// until it says otherwise or the link ends. Additive: absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection_blocked: Option<InjectionBlock>,
+    /// A remote linked to this machine says its desktop is suspended: the screens it
+    /// reported may be old. For the agent, not in the API.
+    #[serde(skip)]
+    pub suspended: bool,
 }
 
 /// A remote where Windows drops the input this machine sends (the agent's state, for the
@@ -339,6 +343,13 @@ impl PeersState {
             .map(|d| d.attached)
     }
 
+    /// Whether the remote `machine_id` says its desktop is suspended.
+    pub fn suspended(&self, machine_id: &str) -> bool {
+        self.peers
+            .iter()
+            .any(|p| p.peer.machine_id == machine_id && p.suspended)
+    }
+
     /// The screens the layout is to hold besides this machine's: those of the selected
     /// remote ([`PeersState::selected_remote`]), a paired machine linked as a remote of
     /// this one. One remote at a time: the input stream carries no destination, so a
@@ -536,6 +547,8 @@ pub struct Service {
     notices_rx: Option<mpsc::UnboundedReceiver<Notice>>,
     /// What this machine's hook last said it reads ([`Service::hook_reads_locks`]).
     hook_reads_locks: bool,
+    /// This machine's desktop is suspended ([`Service::suspended`]).
+    suspended: bool,
     /// What this machine's hook last said of naming machines ([`Service::hook_names_hosts`]).
     hook_names_hosts: bool,
     /// What draws the rulers a master of this machine asks for.
@@ -561,6 +574,7 @@ impl Service {
             notices,
             notices_rx: Some(notices_rx),
             hook_reads_locks: false,
+            suspended: false,
             hook_names_hosts: false,
             painter: overlay::Painter::default(),
             secure_input: None,
@@ -586,6 +600,15 @@ impl Service {
         self.displays = Some(displays.clone());
         if let Some(running) = &self.running {
             let _ = running.commands.send(Command::LocalDisplays(displays));
+        }
+    }
+
+    /// This machine's desktop is suspended, or back: its screens are not read meanwhile, and
+    /// its masters are told that what they know of them may be old.
+    pub fn suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        if let Some(running) = &self.running {
+            let _ = running.commands.send(Command::Suspended(suspended));
         }
     }
 
@@ -988,6 +1011,7 @@ impl Service {
             options: self.setup.options.clone(),
             input_endpoint: self.setup.input_endpoint.clone(),
             hook_reads_locks: self.hook_reads_locks,
+            suspended: self.suspended,
             hook_names_hosts: self.hook_names_hosts,
             pointer_lock_shortcut: self
                 .settings
@@ -1072,6 +1096,7 @@ impl Service {
                     problem: None,
                     overlay_error: None,
                     injection_blocked: None,
+                    suspended: false,
                 })
                 .collect(),
         }
@@ -1117,6 +1142,7 @@ pub(crate) mod tests {
             problem: None,
             overlay_error: None,
             injection_blocked: None,
+            suspended: false,
         }
     }
 

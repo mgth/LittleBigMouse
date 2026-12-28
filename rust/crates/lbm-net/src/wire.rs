@@ -202,6 +202,13 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Remote → master: its desktop is suspended (its displays off), or back. Meanwhile it
+    /// does not read its screens, and what it last reported may be old. Said on a change,
+    /// and at connection while it is. Added after protocol 1 without a new version: an
+    /// older master ignores it as an unknown type.
+    DesktopSuspended {
+        suspended: bool,
+    },
     /// Master → remote: draw these overlays on the remote's screens, in place of any
     /// drawn before; an empty list takes them all down. `bands` are
     /// `lbm_overlay::scene::Band`s in the remote's own desktop pixels, read from the
@@ -556,6 +563,7 @@ mod tests {
                 request: Some(8),
                 error: Some("the last enabled screen cannot be detached".into()),
             },
+            Control::DesktopSuspended { suspended: true },
             Control::Ping,
             Control::Pong,
             Control::Bye {

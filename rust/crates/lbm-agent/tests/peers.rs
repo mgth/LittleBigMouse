@@ -438,6 +438,60 @@ async fn a_remote_publishes_its_screens_at_link_up_and_after_a_display_change() 
     assert!(quiet.is_err(), "nothing new to say: {quiet:?}");
 }
 
+/// A remote does not read its screens while its desktop is suspended: its master is told,
+/// also when it links meanwhile, and again once the desktop is back.
+#[tokio::test]
+async fn a_remote_says_its_desktop_is_suspended_and_back() {
+    let master_dir = tempfile::tempdir().unwrap();
+    let master = Identity::load_or_create(master_dir.path()).unwrap();
+    let tower_dir = tempfile::tempdir().unwrap();
+    pair(tower_dir.path(), master.fingerprint(), "", Role::Master);
+    let mut tower = Node::new(tower_dir.path(), None);
+    let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
+    tower.service.suspended(true);
+    let mut link = master_connects(&master, &address)
+        .await
+        .accept()
+        .await
+        .unwrap();
+    for suspended in [true, false, true] {
+        if !suspended {
+            tower.service.suspended(false);
+        }
+        let said = next_control(&mut link).await;
+        assert_eq!(said, Control::DesktopSuspended { suspended });
+        if !suspended {
+            tower.service.suspended(true);
+        }
+    }
+}
+
+/// And the master holds it until the remote is back, or its link gone.
+#[tokio::test]
+async fn a_master_knows_which_remote_is_suspended() {
+    let (desk_dir, tower_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let desk_id = Identity::load_or_create(desk_dir.path()).unwrap();
+    let tower_id = Identity::load_or_create(tower_dir.path()).unwrap();
+    let tower_id = tower_id.fingerprint().to_owned();
+    pair(tower_dir.path(), desk_id.fingerprint(), "", Role::Master);
+    let mut tower = Node::new(tower_dir.path(), None);
+    let address = tower.turn_on(0, "tower").await.listen_address.unwrap();
+    pair(desk_dir.path(), &tower_id, &address, Role::Remote);
+    let mut desk = Node::new(desk_dir.path(), None);
+    desk.turn_on(0, "desk").await;
+    desk.until(|s| linked(s, &tower_id)).await;
+    for suspended in [true, false, true] {
+        tower.service.suspended(suspended);
+        desk.until(|s| s.suspended(&tower_id) == suspended).await;
+    }
+    tower
+        .ask(PeerRequest::Forget(desk_id.fingerprint().to_owned()))
+        .await
+        .unwrap();
+    desk.until(|s| !linked(s, &tower_id)).await;
+    assert!(!desk.state().await.suspended(&tower_id));
+}
+
 /// A stand-in for a hook's input endpoint: what it is sent, batch by batch, and `None`
 /// when the client closes the connection.
 #[cfg(unix)]

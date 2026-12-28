@@ -66,6 +66,10 @@ the Windows secure desktop (UAC, lock screen), the portal and X11 backends as ma
   - `Paired` / `Refused { Reason }` — the answer to a first `Hello`
   - `Displays { Revision, Displays: [PeerDisplay] }` — remote → master, at connection
     and on every display change
+  - `DesktopSuspended { Suspended }` — remote → master, when its desktop is suspended or
+    back, and at connection while it is: it does not read its screens meanwhile, and what
+    it reported may be old; added after protocol 1 without a new version, an older master
+    ignores it as an unknown type
   - `Wallpapers { Revision, Wallpapers: [{ Display, Image | Color }] }` — remote →
     master, at link-up, after every display change and when the remote's desktop says
     its wallpaper changed (see "Wallpapers"); added after

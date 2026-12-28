@@ -81,6 +81,8 @@ pub(super) enum Command {
     PointerLockShortcut(String),
     /// The hook locked the pointer, or let it go (`Service::hook_locked`).
     PointerLocked(bool),
+    /// This machine's desktop is suspended, or back (`Service::suspended`).
+    Suspended(bool),
     /// Whether this machine's hook reads the lock keys' state (`Service::hook_reads_locks`).
     HookReadsLocks(bool),
     /// Whether this machine's hook names the machine of every crossing
@@ -213,6 +215,7 @@ pub(super) struct Start {
     pub options: link::Options,
     pub input_endpoint: Option<String>,
     pub hook_reads_locks: bool,
+    pub suspended: bool,
     /// Whether this machine's hook names the machine of every crossing
     /// (`Service::hook_names_hosts`): every linked remote is then driven at once.
     pub hook_names_hosts: bool,
@@ -262,6 +265,8 @@ struct Live {
     /// The wallpapers it last sent (a remote's only): their revision on that link, the
     /// stamp the frontends know them by, and the pictures.
     wallpapers: Option<(u64, u64, Vec<PeerWallpaper>)>,
+    /// It said its desktop is suspended (a remote's only): `Control::DesktopSuspended`.
+    suspended: bool,
     /// What it last said of the input this machine sends it (a remote's only):
     /// `Control::InjectionBlocked`.
     blocked: Option<InjectionBlock>,
@@ -386,6 +391,8 @@ struct Actor {
     problems: HashMap<String, LinkProblem>,
     /// This machine's screens, and how many times they changed.
     displays: Vec<PeerDisplay>,
+    /// This machine's desktop is suspended: `displays` may be old.
+    suspended: bool,
     revision: u64,
     /// This machine's wallpapers, and how many times they changed.
     wallpapers: Vec<PeerWallpaper>,
@@ -554,6 +561,7 @@ pub(super) async fn run(
         // the first change after it is told apart.
         revision: u64::from(start.displays.is_some()),
         displays: start.displays.unwrap_or_default(),
+        suspended: start.suspended,
         wallpapers: Vec::new(),
         wallpaper_revision: 0,
         wallpaper_stamp: 0,
@@ -698,6 +706,7 @@ impl Actor {
                     },
                     role: paired.role,
                     state: PeerState::Paired,
+                    suspended: live.is_some_and(|live| live.suspended),
                     problem: self.problems.get(&paired.machine_id).cloned(),
                     overlay_error: self.overlay_errors.get(&paired.machine_id).cloned(),
                     // What the agent last said is kept for when the stream goes back to
@@ -737,6 +746,7 @@ impl Actor {
                 problem: None,
                 overlay_error: None,
                 injection_blocked: None,
+                suspended: false,
             }
         }));
         PeersState {
@@ -813,6 +823,7 @@ impl Actor {
                 self.sharing.set_options(options, &peers);
             }
             Command::PointerLocked(locked) => self.pointer_locked = locked,
+            Command::Suspended(suspended) => self.local_suspended(suspended),
             Command::HookReadsLocks(reads) => self.hook.set_reads_locks(reads),
             Command::HookNamesHosts(names) if names != self.names_hosts => {
                 eprintln!(
@@ -1108,6 +1119,7 @@ impl Actor {
             problem: None,
             overlay_error: None,
             injection_blocked: None,
+            suspended: false,
         }
     }
 
@@ -1289,11 +1301,16 @@ impl Actor {
                 }
             }
         });
+        // This machine is the remote: its screens may not be as it reports them.
+        if self.suspended && info.hello.role == Role::Master {
+            let _ = outputs.send(Control::DesktopSuspended { suspended: true });
+        }
         let live = Live {
             id,
             sender,
             outputs,
             info,
+            suspended: false,
             displays: None,
             wallpapers: None,
             overlay_revision: 0,
@@ -1436,6 +1453,9 @@ impl Actor {
                     );
                     live.displays = Some((revision, displays));
                 }
+            }
+            Control::DesktopSuspended { suspended } if live.info.hello.role == Role::Remote => {
+                live.suspended = suspended;
             }
             Control::Wallpapers {
                 revision,
@@ -2201,6 +2221,17 @@ impl Actor {
             .collect();
         for sender in masters {
             self.send_displays(&sender);
+        }
+    }
+
+    /// This machine's desktop is suspended, or back: every master this machine is the remote
+    /// of is told, in order with the answers to what it asks of the outputs.
+    fn local_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        for live in self.links.values() {
+            if live.info.hello.role == Role::Master {
+                let _ = live.outputs.send(Control::DesktopSuspended { suspended });
+            }
         }
     }
 

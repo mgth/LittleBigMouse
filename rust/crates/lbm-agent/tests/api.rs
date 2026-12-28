@@ -5015,6 +5015,56 @@ async fn a_remote_still_changing_an_output_waits_and_keeps_its_masters_last_word
     }
 }
 
+/// A remote whose hook says the desktop is suspended tells its master, before it refuses
+/// what it is asked meanwhile, and again once the desktop is back.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remote_suspended_by_its_hook_tells_its_master() {
+    use lbm_net::wire::{Control, Hello, Role};
+    let tmp = tempfile::tempdir().unwrap();
+    let desk = lbm_net::identity::Identity::load_or_create(&tmp.path().join("desk")).unwrap();
+    let fake = FakeHook::bind(&endpoints(&tmp).0).unwrap();
+    let outputs = LaptopOutputs::new(false, Duration::ZERO);
+    let (_frontend, _, address) = laptop_agent(&tmp, outputs, desk.fingerprint()).await;
+    let listens = || fake.received().iter().any(|c| matches!(c, Command::Listen));
+    eventually(listens, "the agent on its hook").await;
+    let mut link = lbm_net::link::connect(
+        address.as_str(),
+        &desk,
+        Hello::new("desk", "0", Role::Master),
+        lbm_net::link::Options::default(),
+    )
+    .await
+    .unwrap()
+    .accept()
+    .await
+    .unwrap();
+    let word = |c: &Control| {
+        matches!(
+            c,
+            Control::DesktopSuspended { .. } | Control::OutputSet { .. }
+        )
+    };
+
+    fake.broadcast(&Event::Suspended);
+    let said = next_control_where(&mut link, word).await;
+    assert_eq!(said, Control::DesktopSuspended { suspended: true });
+    let order = Control::SetOutput {
+        display: "HDMI-1".into(),
+        attach: true,
+        request: Some(1),
+    };
+    link.sender().control(&order).await.unwrap();
+    let answer = next_control_where(&mut link, word).await;
+    assert!(
+        matches!(&answer, Control::OutputSet { error: Some(why), .. } if why.contains("suspended")),
+        "{answer:?}"
+    );
+    fake.broadcast(&Event::Resumed);
+    let said = next_control_where(&mut link, word).await;
+    assert_eq!(said, Control::DesktopSuspended { suspended: false });
+}
+
 /// Two agents: the desk turns "Detach from the machine it does not show" off, and the
 /// laptop does not attach its output again. The desk says so until it does.
 #[tokio::test]

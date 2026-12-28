@@ -126,8 +126,8 @@ pub trait AgentWorld: World {
 
     /// The outputs to `monitor` of the machines it does not show
     /// ([`crate::output_swap::hidden`]).
-    fn hidden_outputs(&self, _monitor: &str) -> Vec<crate::output_swap::Hidden> {
-        Vec::new()
+    fn hidden_outputs(&self, _monitor: &str) -> Result<Vec<crate::output_swap::Hidden>, String> {
+        Ok(Vec::new())
     }
 
     /// The choice of `source` on `monitor` is under way: kept through every rebuild,
@@ -172,6 +172,12 @@ pub trait AgentWorld: World {
     /// master), for a master's `SetOutput`.
     fn display_connector(&self, _display: &str) -> Result<String, String> {
         Err("this agent changes no output".to_owned())
+    }
+
+    /// Whether the current layout has `source` on its machine's desktop; `None` when it
+    /// does not have it.
+    fn source_attached(&self, _source: &str) -> Option<bool> {
+        None
     }
 
     /// The panels of the current layout more than one machine shows; none by default.
@@ -1215,11 +1221,10 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .and_then(|m| m.active_source.as_deref());
         crate::output_swap::plan(layout, &self.remotes, monitor, source, previous)
     }
-    fn hidden_outputs(&self, monitor: &str) -> Vec<crate::output_swap::Hidden> {
-        self.layout
-            .as_ref()
-            .map(|layout| crate::output_swap::hidden(layout, &self.remotes, monitor))
-            .unwrap_or_default()
+    fn hidden_outputs(&self, monitor: &str) -> Result<Vec<crate::output_swap::Hidden>, String> {
+        self.layout.as_ref().map_or(Ok(Vec::new()), |layout| {
+            crate::output_swap::hidden(layout, &self.remotes, monitor)
+        })
     }
     fn choice_begun(&mut self, monitor: &str, source: &str) {
         self.under_way.retain(|(m, _)| m != monitor);
@@ -1306,6 +1311,10 @@ impl<S: LayoutStore, P: PersistencePlatform> AgentWorld for SystemWorld<S, P> {
             .and_then(|s| s.source.interface_path.clone())
             .filter(|c| !c.is_empty())
             .ok_or_else(|| format!("{display} has no output of this machine"))
+    }
+    fn source_attached(&self, source: &str) -> Option<bool> {
+        let layout = self.layout.as_ref()?;
+        Some(layout.source(source)?.source.attached_to_desktop)
     }
     fn shared_screens(&self) -> Vec<crate::api::SharedScreen> {
         let Some(layout) = self.layout.as_ref() else {

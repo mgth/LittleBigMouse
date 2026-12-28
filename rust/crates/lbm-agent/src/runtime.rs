@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::api::{self, Call, Request, Snapshot};
 use crate::hook::{HookClient, HookSignal};
 use crate::input_switch::{self, InputRead, InputSwitch, Outcome};
+use crate::output_return::{Asked, Returns};
 use crate::output_swap::{Hidden, Side};
 use crate::peers::{Answer, Notice, PeerRequest, PeerState};
 use crate::reconcile::{Effect, EngineState, HookEvent, Input, Reconciler, Timings};
@@ -86,6 +87,9 @@ enum VcpEvent {
     /// A remote asked to attach its output for the choice numbered `attempt` has had its
     /// time to answer.
     AttachDue { attempt: u64 },
+    /// A remote asked to attach its output again, by the request numbered `number`, has
+    /// had its time to answer.
+    ReturnDue { number: u64 },
     /// The remote `from`, asked to switch its `display` to `value` for the choice numbered
     /// `attempt`, has had its time to answer.
     SwitchDue {
@@ -241,6 +245,8 @@ pub struct Agent<W> {
     shows: std::collections::HashMap<String, u64>,
     /// The outputs being attached for a choice, by its number, overtaken ones included.
     attaching: std::collections::HashMap<u64, Attaching>,
+    /// The outputs asked back since their panel's option was turned off.
+    returns: Returns,
     /// Whether a master is linked: only then are the panels this machine alone has
     /// read, to tell it what selects this machine on them.
     has_master: bool,
@@ -395,6 +401,7 @@ impl<W: AgentWorld> Agent<W> {
             readings: Default::default(),
             read_failures: Default::default(),
             input_failures: Default::default(),
+            returns: Default::default(),
             swaps: Default::default(),
             shows: Default::default(),
             attaching: Default::default(),
@@ -565,6 +572,7 @@ impl<W: AgentWorld> Agent<W> {
                 self.world.rescue_shortcut().as_deref(),
             ),
             input_switch_failures: self.input_failures.current(),
+            outputs_still_off: self.returns.current(),
             separable_panels: self.world.separable_panels(),
             panels: self
                 .world
@@ -603,6 +611,18 @@ impl<W: AgentWorld> Agent<W> {
         let world = &self.world;
         self.input_failures
             .retain(|monitor| world.has_monitor(monitor));
+        let peers = self.peers_seen.as_ref().filter(|p| p.enabled);
+        self.returns.retain(
+            |machine| {
+                peers.is_none_or(|p| {
+                    p.peers
+                        .iter()
+                        .any(|p| p.state == PeerState::Paired && p.peer.machine_id == machine)
+                })
+            },
+            |monitor| world.has_monitor(monitor),
+        );
+        self.returns.settle(|source| world.source_attached(source));
         // Nor does its choice go on, holding the network remote.
         let choices = &self.input_failures;
         let gone: Vec<String> = self
@@ -1479,7 +1499,7 @@ impl<W: AgentWorld> Agent<W> {
         let back = if detach {
             Vec::new()
         } else {
-            self.world.hidden_outputs(monitor)
+            self.world.hidden_outputs(monitor)?
         };
         if !back.is_empty() {
             if self.reconciler.suspended() {
@@ -1489,10 +1509,43 @@ impl<W: AgentWorld> Agent<W> {
         }
         self.world
             .set_detach_when_hidden(layout_id, monitor, detach)?;
+        self.returns.forget(monitor);
         for hidden in back {
-            self.change_side(monitor, &hidden.source, hidden.side, true);
+            self.bring_back(monitor, hidden);
         }
         Ok(serde_json::Value::Null)
+    }
+
+    /// Attaches the output of `hidden` to `monitor` again, the option turned off. That it
+    /// could not be is said ([`Self::returns`]): nothing else attaches it.
+    fn bring_back(&mut self, monitor: &str, hidden: Hidden) {
+        let Hidden { source, side } = hidden;
+        let screens = self.world.shared_screens();
+        let screen = screens.iter().find(|s| s.monitor == monitor);
+        let asked = Asked {
+            monitor: monitor.to_owned(),
+            screen: screen.map_or_else(|| monitor.to_owned(), |s| s.name.clone()),
+            machine: screen
+                .and_then(|s| s.sources.iter().find(|s| s.id == source))
+                .and_then(|s| s.machine.clone()),
+            source: source.clone(),
+            side: side.clone(),
+        };
+        let number = self.input_failures.number();
+        self.returns.ask(number, asked);
+        if matches!(side, Side::Remote { .. }) {
+            let events = self.vcp_events.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ATTACH_PATIENCE).await;
+                let _ = events.send(VcpEvent::ReturnDue { number });
+            });
+        }
+        self.change_side(monitor, &source, side, Some(number));
+    }
+
+    /// The remote asked to attach its output again as the request `number` had its time.
+    fn return_due(&mut self, number: u64) {
+        self.returns.due(number);
     }
 
     /// Makes `monitor` show `source`, whose output is attached, for the choice numbered
@@ -1851,13 +1904,14 @@ impl<W: AgentWorld> Agent<W> {
     /// are now ([`AgentWorld::hides`]).
     fn hide(&mut self, monitor: &str, source: &str, side: Side) {
         if self.world.hides(monitor, source) {
-            self.change_side(monitor, source, side, false);
+            self.change_side(monitor, source, side, None);
         }
     }
 
-    /// Attaches or detaches the output `side`, which brings `source` to `monitor`; nothing
-    /// waits for it.
-    fn change_side(&mut self, monitor: &str, source: &str, side: Side, attach: bool) {
+    /// Detaches the output `side`, which brings `source` to `monitor`, or attaches it again
+    /// as the request `back`.
+    fn change_side(&mut self, monitor: &str, source: &str, side: Side, back: Option<u64>) {
+        let attach = back.is_some();
         let verb = if attach { "attach" } else { "detach" };
         match side {
             Side::Local { connector } => {
@@ -1873,6 +1927,10 @@ impl<W: AgentWorld> Agent<W> {
                 };
                 if let Err(error) = started {
                     eprintln!("[lbm-agent] {monitor}: cannot {verb} {connector}: {error}");
+                    if attach {
+                        self.returns
+                            .ended(&Side::Local { connector }, None, Err(error));
+                    }
                 }
             }
             Side::Remote {
@@ -1880,8 +1938,17 @@ impl<W: AgentWorld> Agent<W> {
                 display,
             } => {
                 eprintln!("[lbm-agent] {monitor}: asking {machine_id} to {verb} {display}");
-                if let Some(peers) = self.peers.as_mut() {
-                    peers.set_output(&machine_id, &display, attach, None);
+                let sent = self
+                    .peers
+                    .as_mut()
+                    .is_some_and(|p| p.set_output(&machine_id, &display, attach, back));
+                if !sent && attach {
+                    let side = Side::Remote {
+                        machine_id,
+                        display,
+                    };
+                    let off = Err("the multi-PC mode is off".to_owned());
+                    self.returns.ended(&side, back, off);
                 }
             }
         }
@@ -1894,20 +1961,34 @@ impl<W: AgentWorld> Agent<W> {
     ///
     /// While another change holds the displays, it waits for them, in the order asked: a
     /// master asks to attach what it has just asked to detach, and refused, the output
-    /// would stay detached.
+    /// would stay detached. Of the masters' orders for one output, the last one takes the
+    /// place of the one still waiting.
     fn change_local_output(
         &mut self,
         connector: &str,
         attach: bool,
-        then: OutputFor,
+        mut then: OutputFor,
     ) -> Result<(), String> {
-        let free = if self.waiting.is_empty() {
-            self.reserve_display()
-        } else {
-            None
-        };
+        let first = self.waiting.is_empty();
+        let free = if first { self.reserve_display() } else { None };
         if let Some(reservation) = free {
             return self.start_output(reservation, connector, attach, then);
+        }
+        let mut overtaken = None;
+        if let OutputFor::Masters(orders) = &mut then {
+            let before = self
+                .waiting
+                .iter()
+                .position(|w| w.connector == connector && matches!(w.then, OutputFor::Masters(_)));
+            match before.and_then(|at| self.waiting.remove(at)) {
+                // The same again: answered with it.
+                Some(WaitingOutput {
+                    attach: same,
+                    then: OutputFor::Masters(older),
+                    ..
+                }) if same == attach => orders.extend(older),
+                other => overtaken = other,
+            }
         }
         self.waiting.push_back(WaitingOutput {
             connector: connector.to_owned(),
@@ -1915,8 +1996,13 @@ impl<W: AgentWorld> Agent<W> {
             then,
             until: tokio::time::Instant::now() + DISPLAYS_PATIENCE,
         });
-        if self.waiting.len() == 1 {
+        // Otherwise a wait is under way already, whichever change it was begun for.
+        if first {
             self.wait_for_displays();
+        }
+        if let Some(older) = overtaken {
+            let why = "a newer request for that output took its place".to_owned();
+            self.output_changed(older.then, older.connector, older.attach, Err(why));
         }
         Ok(())
     }
@@ -1936,6 +2022,11 @@ impl<W: AgentWorld> Agent<W> {
 
     /// The displays are free for the change that has waited longest, or its time is up.
     fn displays_free(&mut self, reservation: Option<Reserved>) {
+        // Begun for a change overtaken since, the wait ended before that of the next one.
+        let now = tokio::time::Instant::now();
+        if reservation.is_none() && self.waiting.front().is_some_and(|w| w.until > now) {
+            return self.wait_for_displays();
+        }
         let Some(WaitingOutput {
             connector,
             attach,
@@ -2011,6 +2102,12 @@ impl<W: AgentWorld> Agent<W> {
         result: Result<(), String>,
     ) {
         let verb = if attach { "attach" } else { "detach" };
+        if attach && !matches!(then, OutputFor::Masters(_)) {
+            let side = Side::Local {
+                connector: connector.clone(),
+            };
+            self.returns.ended(&side, None, result.clone());
+        }
         match then {
             OutputFor::Choice { attempt } => self.attach_ended(attempt, result),
             OutputFor::Panel { monitor, .. } => match result {
@@ -2019,19 +2116,24 @@ impl<W: AgentWorld> Agent<W> {
                     eprintln!("[lbm-agent] {monitor}: cannot {verb} {connector}: {error}")
                 }
             },
-            OutputFor::Master {
-                from,
-                display,
-                request,
-            } => {
-                match &result {
-                    Ok(()) => eprintln!("[lbm-agent] {display} ({connector}) {verb}ed for {from}"),
-                    Err(error) => {
-                        eprintln!("[lbm-agent] {from} asked to {verb} {display}: {error}")
+            OutputFor::Masters(orders) => {
+                for Order {
+                    from,
+                    display,
+                    request,
+                } in orders
+                {
+                    match &result {
+                        Ok(()) => {
+                            eprintln!("[lbm-agent] {display} ({connector}) {verb}ed for {from}")
+                        }
+                        Err(error) => {
+                            eprintln!("[lbm-agent] {from} asked to {verb} {display}: {error}")
+                        }
                     }
-                }
-                if let Some(peers) = self.peers.as_mut() {
-                    peers.output_set(&from, &display, attach, request, result.err());
+                    if let Some(peers) = self.peers.as_mut() {
+                        peers.output_set(&from, &display, attach, request, result.clone().err());
+                    }
                 }
             }
         }
@@ -2071,11 +2173,11 @@ impl<W: AgentWorld> Agent<W> {
 
     /// This machine's master asks for its output to `display` to be attached or detached.
     fn output_asked(&mut self, from: String, display: String, attach: bool, request: Option<u64>) {
-        let then = OutputFor::Master {
+        let then = OutputFor::Masters(vec![Order {
             from: from.clone(),
             display: display.clone(),
             request,
-        };
+        }]);
         let started = if self.reconciler.suspended() {
             Err("the desktop is suspended".to_owned())
         } else {
@@ -2113,6 +2215,10 @@ impl<W: AgentWorld> Agent<W> {
             machine_id: from,
             display,
         };
+        if attach {
+            let result = error.clone().map_or(Ok(()), Err);
+            self.returns.ended(&asked, request, result);
+        }
         if let Some(attempt) =
             request.filter(|r| attach && self.attaching.get(r).is_some_and(|a| a.side == asked))
         {
@@ -2401,6 +2507,7 @@ impl<W: AgentWorld> Agent<W> {
         // their state ([`Self::restore_older_windows`]): twice is harmless.
         let event = api::peers_event(&state);
         self.subscribers.retain(|s| s.send(event.clone()));
+        self.returns.linked(&linked);
         self.linked = linked;
         if let Some(why) = moment {
             self.look_for_input_sharing(why);
@@ -3098,6 +3205,7 @@ impl<W: AgentWorld> Agent<W> {
                         }
                         Some(VcpEvent::DisplaysFree(free)) => self.displays_free(free),
                         Some(VcpEvent::AttachDue { attempt }) => self.attach_due(attempt),
+                        Some(VcpEvent::ReturnDue { number }) => self.return_due(number),
                         Some(VcpEvent::SwitchDue { from, display, value, attempt }) => {
                             self.switch_due(from, display, value, attempt)
                         }
@@ -3745,12 +3853,17 @@ enum OutputFor {
     /// `source`, detached from `monitor`, which shows another machine, or attached to it
     /// again.
     Panel { monitor: String, source: String },
-    /// This machine's master `from` asked for it (`SetOutput`), numbered `request`.
-    Master {
-        from: String,
-        display: String,
-        request: Option<u64>,
-    },
+    /// A master of this machine asked for it: every order it answers.
+    Masters(Vec<Order>),
+}
+
+/// This machine's master `from` asked for its output to `display` (`SetOutput`), numbered
+/// `request`.
+#[derive(Clone)]
+struct Order {
+    from: String,
+    display: String,
+    request: Option<u64>,
 }
 
 /// Says a display change a job made, and counts it.
@@ -3881,8 +3994,8 @@ mod swap_tests {
             self.shown = previous.to_owned();
             true
         }
-        fn hidden_outputs(&self, _: &str) -> Vec<Hidden> {
-            self.gone.clone()
+        fn hidden_outputs(&self, _: &str) -> Result<Vec<Hidden>, String> {
+            Ok(self.gone.clone())
         }
         fn choice_begun(&mut self, _: &str, source: &str) {
             self.under_way = Some(source.to_owned());
@@ -4373,30 +4486,62 @@ mod swap_tests {
     }
 
     /// A master that detached this machine's output has it attached again before the detach
-    /// is over: both are done, in that order.
+    /// is over: that is done next, and of what else it asks meanwhile, the last only.
     #[tokio::test]
     async fn what_a_master_asks_waits_for_the_change_under_way() {
         let mut agent = agent(Desk::default());
         let ask = |agent: &mut Agent<Desk>, attach| {
             agent.output_asked("desk".into(), "P".into(), attach, None);
         };
+        ask(&mut agent, false);
+        for attach in [true, false, true, true] {
+            ask(&mut agent, attach);
+            assert_eq!(agent.waiting.len(), 1);
+        }
+        output_done(&mut agent).await;
+        displays_freed(&mut agent).await;
+        output_done(&mut agent).await;
+        let changes: Vec<Change> = agent.world.changes.iter().map(|(_, c)| *c).collect();
+        assert_eq!(changes, [Change::Detach, Change::Attach]);
+        assert!(agent.waiting.is_empty());
+        ask(&mut agent, false);
+        assert_eq!(agent.world.changes.len(), 3, "at once, nothing waiting");
+    }
+
+    /// A master's order takes the place of its own only: this machine's change goes first,
+    /// as it was asked first.
+    #[tokio::test]
+    async fn a_masters_order_does_not_overtake_a_change_of_this_machine() {
+        let mut agent = agent(Desk {
+            shown: "there".into(),
+            ..Default::default()
+        });
         let held = agent.reserve_display();
-        ask(&mut agent, false);
-        ask(&mut agent, true);
-        assert!(agent.world.changes.is_empty());
+        agent.output_asked("desk".into(), "P".into(), true, None);
+        agent.hide("PHL", "here", local());
+        agent.output_asked("desk".into(), "P".into(), true, None);
         drop(held);
-        // One asked now does not overtake them, the displays free or not.
-        ask(&mut agent, false);
-        assert!(agent.world.changes.is_empty());
-        for _ in 0..3 {
+        for _ in 0..2 {
             displays_freed(&mut agent).await;
             output_done(&mut agent).await;
         }
         let changes: Vec<Change> = agent.world.changes.iter().map(|(_, c)| *c).collect();
-        assert_eq!(changes, [Change::Detach, Change::Attach, Change::Detach]);
-        assert!(agent.waiting.is_empty());
-        ask(&mut agent, true);
-        assert_eq!(agent.world.changes.len(), 4, "at once, nothing waiting");
+        assert_eq!(changes, [Change::Detach, Change::Attach]);
+    }
+
+    /// The order that takes the place of another has its own time to wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_order_does_not_end_with_the_wait_of_the_one_it_replaced() {
+        let mut agent = agent(Desk::default());
+        let held = agent.reserve_display();
+        agent.output_asked("desk".into(), "P".into(), false, None);
+        tokio::time::advance(DISPLAYS_PATIENCE / 2).await;
+        agent.output_asked("desk".into(), "P".into(), true, None);
+        displays_freed(&mut agent).await;
+        assert_eq!(agent.waiting.len(), 1, "only the first one's time is up");
+        drop(held);
+        displays_freed(&mut agent).await;
+        assert_eq!(agent.world.changes, [("DP-3".to_owned(), Change::Attach)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4471,6 +4616,37 @@ mod swap_tests {
         drop(held);
         assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
         assert_eq!(agent.world.changes, [("DP-3".to_owned(), Change::Attach)]);
+    }
+
+    #[tokio::test]
+    async fn an_output_the_option_leaves_detached_is_said() {
+        let mut agent = agent(Desk {
+            gone: vec![hidden("here", local()), hidden("there", laptop())],
+            fails: true,
+            ..Default::default()
+        });
+        assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
+        let errors = |agent: &mut Agent<Desk>| {
+            agent.returns.settle(|_| None);
+            let off = agent.returns.current().into_iter();
+            off.map(|off| (off.source, off.error)).collect::<Vec<_>>()
+        };
+        // These agents have no peer to ask.
+        let mode_off = ("there".to_owned(), "the multi-PC mode is off".to_owned());
+        assert_eq!(errors(&mut agent), std::slice::from_ref(&mode_off));
+        output_done(&mut agent).await;
+        let failed = ("here".to_owned(), "the tool failed".to_owned());
+        assert_eq!(errors(&mut agent), [mode_off, failed]);
+        // Attached for a choice since, or the option set again.
+        agent.output_changed(
+            OutputFor::Choice { attempt: 99 },
+            "DP-3".into(),
+            true,
+            Ok(()),
+        );
+        assert_eq!(errors(&mut agent).len(), 1);
+        assert!(agent.set_detach_when_hidden("l", "PHL", true).is_ok());
+        assert!(errors(&mut agent).is_empty());
     }
 
     #[tokio::test]

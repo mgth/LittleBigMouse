@@ -178,6 +178,9 @@ pub struct Host<'a> {
     /// Why the last switch of the panel's input failed, while it stands: the badge
     /// turns to the error colour and says so, and this is its tooltip.
     pub problem: Option<&'a str>,
+    /// Why another machine's output to the panel may still be off, while it may: said as a
+    /// problem is.
+    pub still_off: Option<&'a str>,
 }
 
 impl Host<'_> {
@@ -189,6 +192,9 @@ impl Host<'_> {
         }
         if self.problem.is_some() {
             text.push_str(" \u{b7} switch failed");
+        }
+        if self.still_off.is_some() {
+            text.push_str(" \u{b7} an output may be off");
         }
         text
     }
@@ -206,7 +212,7 @@ fn badge(ui: &mut egui::Ui, content: egui::Rect, host: &Host) {
     if inside.width() < 16.0 || inside.height() < 10.0 {
         return;
     }
-    let colour = if host.problem.is_some() {
+    let colour = if host.problem.or(host.still_off).is_some() {
         ui.visuals().error_fg_color
     } else if host.remote {
         REMOTE_HUE
@@ -231,8 +237,9 @@ fn badge(ui: &mut egui::Ui, content: egui::Rect, host: &Host) {
     painter.galley(pill.min + padding, galley, ui.visuals().text_color());
     let response = ui.allocate_rect(pill, egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text));
-    if let Some(problem) = host.problem {
-        response.on_hover_text(problem);
+    let said: Vec<&str> = host.problem.into_iter().chain(host.still_off).collect();
+    if !said.is_empty() {
+        response.on_hover_text(said.join("\n"));
     }
 }
 

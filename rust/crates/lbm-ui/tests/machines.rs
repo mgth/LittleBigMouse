@@ -455,6 +455,7 @@ fn a_remote_monitor_on_the_map_carries_its_machine_name() {
                     remote: true,
                     shared: false,
                     problem: None,
+                    still_off: None,
                 }),
             ];
             map::draw_hosted(ui, &monitors, &hosts, &fit, None, true);
@@ -506,6 +507,7 @@ fn a_shared_panel_badge_says_it_is_shared() {
         remote: false,
         shared: true,
         problem: None,
+        still_off: None,
     };
     assert_eq!(host.badge(), "desk \u{b7} shared");
     let failed = Host {

@@ -436,6 +436,12 @@ impl TrayModel {
             let why = failure["Error"].as_str().unwrap_or("no reason given");
             self.state = format!("{}\n{name} could not be switched: {why}", self.state);
         }
+        // Nor did turning the option off wait for the outputs it has attached again.
+        let off: Vec<lbm_ipc::displays::StillOff> =
+            serde_json::from_value(state["OutputsStillOff"].clone()).unwrap_or_default();
+        for output in off {
+            self.state = format!("{}\n{}", self.state, output.text());
+        }
     }
 
     /// The agent refused what the menu asked, for `why`: said under the state, and as a
@@ -769,6 +775,24 @@ mod tests {
         assert_eq!(
             tray.state(),
             "Stopped\nDELL could not be switched: no DDC/CI"
+        );
+    }
+
+    #[test]
+    fn an_output_that_may_still_be_off_is_said_with_what_to_do() {
+        let (mut tray, _calls, _) = model();
+        tray.show(
+            &json!({ "Engine": "Stopped", "LayoutId": "l", "OutputsStillOff": [
+                { "Monitor": "DEL_1", "Screen": "DELL", "Source": "a", "Machine": "laptop",
+                  "Error": "the link to it was lost before it answered" }
+            ]}),
+        );
+        assert_eq!(
+            tray.state(),
+            "Stopped\nThe output of laptop to DELL may still be off: the link to it was lost \
+             before it answered. With laptop linked, turn \"Detach from the machine it does \
+             not show\" on and off again, or turn the screen on in the display settings of \
+             laptop."
         );
     }
 

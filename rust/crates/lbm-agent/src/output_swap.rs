@@ -21,7 +21,7 @@
 //! change. In doubt an output stays attached: a desktop over a hidden screen is a
 //! nuisance, a panel no machine shows any more is a user without a screen.
 
-use lbm_layout::model::{Layout, Monitor};
+use lbm_layout::model::{Layout, Monitor, PhysicalSource};
 use lbm_layout::remote::remote_source_id;
 
 use crate::peers::RemoteScreens;
@@ -95,14 +95,31 @@ pub fn plan(
 
 /// The outputs to `monitor` of the machines it does not show, attached or not as far as
 /// the layout knows (it is behind: one may be detaching): what turning the option off is
-/// to attach again. None when it is off.
-pub fn hidden(layout: &Layout, remotes: &[RemoteScreens], monitor: &str) -> Vec<Hidden> {
-    layout
+/// to attach again. None when it is off. Refused while the layout has a source of a remote
+/// whose link was just lost: it could not be asked, and once the option is off nothing
+/// would.
+pub fn hidden(
+    layout: &Layout,
+    remotes: &[RemoteScreens],
+    monitor: &str,
+) -> Result<Vec<Hidden>, String> {
+    let shown = layout
         .monitor(monitor)
         .filter(|panel| panel.detach_when_hidden && !layout.is_virtual())
-        .and_then(|panel| Some((panel, panel.active_source.as_deref()?)))
-        .map(|(panel, shown)| others(layout, remotes, panel, shown, false))
-        .unwrap_or_default()
+        .and_then(|panel| Some((panel, panel.active_source.as_deref()?)));
+    let Some((panel, shown)) = shown else {
+        return Ok(Vec::new());
+    };
+    let unasked = elsewhere(layout, panel, shown)
+        .find(|s| s.source.host.is_some() && side(layout, remotes, &s.source.id).is_none());
+    if let Some(s) = unasked {
+        return Err(format!(
+            "the machine of {} is not linked: its output to {monitor} cannot be attached \
+             again; try again once it is",
+            s.source.id
+        ));
+    }
+    Ok(others(layout, remotes, panel, shown, false))
 }
 
 /// Whether the inputs of the sources `a` and `b` are two, `None` while one is not known.
@@ -120,16 +137,8 @@ fn others(
     source: &str,
     attached: bool,
 ) -> Vec<Hidden> {
-    let Some(chosen) = layout.source(source) else {
-        return Vec::new();
-    };
-    panel
-        .sources
-        .iter()
-        .filter_map(|id| layout.source(id))
-        .filter(|s| {
-            s.source.host != chosen.source.host && (!attached || s.source.attached_to_desktop)
-        })
+    elsewhere(layout, panel, source)
+        .filter(|s| !attached || s.source.attached_to_desktop)
         .filter_map(|s| {
             Some(Hidden {
                 source: s.source.id.clone(),
@@ -137,6 +146,20 @@ fn others(
             })
         })
         .collect()
+}
+
+/// The sources of `panel` on other machines than `source`'s; none when it is not known.
+fn elsewhere<'a>(
+    layout: &'a Layout,
+    panel: &'a Monitor,
+    source: &str,
+) -> impl Iterator<Item = &'a PhysicalSource> {
+    let chosen = layout.source(source).map(|s| &s.source.host);
+    panel
+        .sources
+        .iter()
+        .filter_map(|id| layout.source(id))
+        .filter(move |s| chosen.is_some_and(|chosen| s.source.host != *chosen))
 }
 
 /// Whether `source` is to be detached from `monitor` as things are now: a panel that
@@ -218,7 +241,7 @@ mod tests {
             plan(&d.layout, &d.remotes, &d.dell, &d.there, Some(&d.here)),
             Ok(None)
         );
-        assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), []);
+        assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), Ok(vec![]));
     }
 
     #[test]
@@ -272,12 +295,15 @@ mod tests {
         for attached in [false, true] {
             let mut d = desk(true, true, attached);
             d.layout.set_active_source(&d.dell, Some(d.here.clone()));
-            assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), []);
+            assert_eq!(hidden(&d.layout, &d.remotes, &d.dell), Ok(vec![]));
             d.layout.set_detach_when_hidden(&d.dell, true);
             assert_eq!(
                 hidden(&d.layout, &d.remotes, &d.dell),
-                [left(&d.there, laptop())]
+                Ok(vec![left(&d.there, laptop())])
             );
+            // Its link just lost, the layout not rebuilt yet: it could not be asked.
+            d.remotes.clear();
+            assert!(hidden(&d.layout, &d.remotes, &d.dell).is_err());
         }
     }
 }

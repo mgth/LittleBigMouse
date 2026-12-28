@@ -852,7 +852,7 @@ pub fn source_switch(
         let response = ui
             .add_enabled(
                 enabled,
-                egui::Checkbox::new(&mut detach, "Detach from the machine it does not show"),
+                egui::Checkbox::new(&mut detach, lbm_ipc::displays::DETACH_WHEN_HIDDEN),
             )
             .on_hover_text(
                 "Each machine turns its output to this screen off while the screen shows \

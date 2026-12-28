@@ -1617,7 +1617,13 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        let still_off = self.still_off(&id);
         if !lbm_app::machines::is_shared(layout, &id) {
+            // Its other machine is gone with the link, and its output may be off there.
+            if let Some(off) = still_off {
+                ui.colored_label(ui.visuals().error_fg_color, off);
+                ui.separator();
+            }
             return;
         }
         let sources = lbm_app::machines::sources(layout, &id, self.machines.here());
@@ -1665,6 +1671,9 @@ impl App {
         }
         if let Some(failed) = self.switch_failure(layout, &id) {
             ui.colored_label(ui.visuals().error_fg_color, failed);
+        }
+        if let Some(off) = still_off {
+            ui.colored_label(ui.visuals().error_fg_color, off);
         }
         ui.separator();
         match did {
@@ -1778,6 +1787,18 @@ impl App {
         ))
     }
 
+    /// What the agent says of the outputs to `monitor` that may still be off, in words.
+    fn still_off(&self, monitor: &str) -> Option<String> {
+        let said: Vec<String> = self
+            .agent
+            .still_off
+            .iter()
+            .filter(|off| off.monitor == monitor)
+            .map(lbm_ipc::displays::StillOff::text)
+            .collect();
+        (!said.is_empty()).then(|| said.join("\n"))
+    }
+
     /// The badge of every monitor in `shown`, in its order: `None` for a local one.
     fn tags(&self, shown: &[MapMonitor<'_>]) -> Vec<Option<lbm_app::machines::Tag>> {
         let Some(layout) = self.layout.as_deref() else {
@@ -1789,6 +1810,7 @@ impl App {
                 lbm_app::machines::tag(layout, m.id, self.machines.here()).map(|tag| {
                     lbm_app::machines::Tag {
                         problem: self.switch_failure(layout, m.id),
+                        still_off: self.still_off(m.id),
                         ..tag
                     }
                 })
@@ -7535,6 +7557,43 @@ mod machines_tests {
     }
 
     #[test]
+    fn an_output_that_may_still_be_off_is_said_even_once_its_machine_is_gone() {
+        for linked in [true, false] {
+            // Without the laptop's link, the panel is this machine's alone.
+            let layout = desk_and_laptop(linked);
+            let dell = dell_of(&layout);
+            let (mut app, _incoming) = app_with(layout);
+            app.mode = lbm_ui::mode::Mode::Size;
+            app.selected = Some(dell.clone());
+            let off = lbm_ipc::displays::StillOff {
+                monitor: dell.clone(),
+                screen: "DELL".into(),
+                source: "there".into(),
+                machine: Some("laptop".into()),
+                error: "the machine did not answer".into(),
+            };
+            let said = off.text();
+            app.agent.still_off = vec![off];
+            let (text, _) = properties(&mut app);
+            assert!(text.contains(&said), "{linked}: {text}");
+
+            let logos = HashMap::new();
+            let monitors = app.monitors(&logos);
+            let tags = app.tags(&monitors).into_iter().zip(&monitors);
+            let tag = tags.filter(|(_, m)| m.id == dell).find_map(|(tag, _)| tag);
+            assert_eq!(tag.is_some(), linked);
+            if let Some(tag) = tag {
+                assert_eq!(tag.still_off, Some(said));
+                assert!(tag.host().badge().ends_with("an output may be off"));
+            }
+
+            app.agent.still_off.clear();
+            let (text, _) = properties(&mut app);
+            assert!(!text.contains("may still be off"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_refused_source_macro_is_said_under_the_shared_screen_switch_in_any_mode() {
         use lbm_ipc::remote::{Action, Brand, Command};
         let layout = desk_and_laptop(true);
@@ -7912,6 +7971,7 @@ mod machines_tests {
                 remote: true,
                 shared: true,
                 problem: None,
+                still_off: None,
             }
         );
         assert!(!app.dirty(), "the agent holds the switch: nothing to save");

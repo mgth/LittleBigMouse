@@ -68,6 +68,8 @@ pub struct Conversation {
     /// The panels whose last input switch failed, as the agent keeps them: in its state,
     /// since the switch is carried out after the request was answered.
     pub switch_failures: Vec<crate::machines::SwitchFailure>,
+    /// The outputs the agent says may still be detached, the option turned off.
+    pub still_off: Vec<lbm_ipc::displays::StillOff>,
     /// The source each shared panel shows, as the agent last said it, until the window
     /// has taken it: chosen elsewhere (the tray, another window), it changes neither the
     /// layout's id nor its revision.
@@ -248,6 +250,9 @@ impl Conversation {
         // The agent keeps it: the hook may have said it before this window existed.
         self.shortcut_unavailable = snapshot["ShortcutUnavailable"].as_str().map(str::to_owned);
         self.switch_failures = crate::machines::switch_failures(snapshot);
+        // Absent from an older agent's state, and when there are none.
+        self.still_off =
+            serde_json::from_value(snapshot["OutputsStillOff"].clone()).unwrap_or_default();
         self.shown_sources = Some(crate::machines::shown_sources(snapshot));
         self.separable_panels = crate::machines::separable_panels(snapshot);
         self.panels = crate::machines::panel_memory(snapshot);

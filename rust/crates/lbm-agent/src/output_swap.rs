@@ -59,7 +59,7 @@ pub struct Hidden {
 /// What choosing `source` on `monitor` asks of outputs, `previous` being the source shown
 /// until now. `None` when the panel does not detach its hidden machines, or when nothing
 /// is to change. Refused when the output of `source` is not known (its machine is not
-/// linked): it could not be attached.
+/// linked, or does not report that display): it could not be attached.
 pub fn plan(
     layout: &Layout,
     remotes: &[RemoteScreens],
@@ -84,7 +84,8 @@ pub fn plan(
         return Ok(None);
     }
     let attach = side(layout, remotes, source).ok_or_else(|| {
-        format!("the machine of {source} is not linked: its output to {monitor} cannot be attached")
+        let (why, _) = unasked(layout, remotes, source);
+        format!("{why}: its output to {monitor} cannot be attached")
     })?;
     Ok(Some(OutputSwap {
         attach,
@@ -96,7 +97,7 @@ pub fn plan(
 /// The outputs to `monitor` of the machines it does not show, attached or not as far as
 /// the layout knows (it is behind: one may be detaching): what turning the option off is
 /// to attach again. None when it is off. Refused while the layout has a source of a remote
-/// whose link was just lost: it could not be asked, and once the option is off nothing
+/// whose link was just lost, or which just stopped reporting that display: it could not be asked, and once the option is off nothing
 /// would.
 pub fn hidden(
     layout: &Layout,
@@ -110,13 +111,12 @@ pub fn hidden(
     let Some((panel, shown)) = shown else {
         return Ok(Vec::new());
     };
-    let unasked = elsewhere(layout, panel, shown)
+    let unknown = elsewhere(layout, panel, shown)
         .find(|s| s.source.host.is_some() && side(layout, remotes, &s.source.id).is_none());
-    if let Some(s) = unasked {
+    if let Some(s) = unknown {
+        let (why, once) = unasked(layout, remotes, &s.source.id);
         return Err(format!(
-            "the machine of {} is not linked: its output to {monitor} cannot be attached \
-             again; try again once it is",
-            s.source.id
+            "{why}: its output to {monitor} cannot be attached again; try again once {once}"
         ));
     }
     Ok(others(layout, remotes, panel, shown, false))
@@ -176,6 +176,19 @@ pub fn hides(layout: &Layout, monitor: &str, source: &str) -> bool {
         && panel.active_source.as_deref().is_some_and(|shown| {
             shown != source && host(shown).is_some() && host(shown) != host(source)
         })
+}
+
+/// Why nothing can be asked of the output of the source `id` ([`side`] has none), and
+/// what to wait for.
+fn unasked(layout: &Layout, remotes: &[RemoteScreens], id: &str) -> (String, &'static str) {
+    let host = layout.source(id).and_then(|s| s.source.host.as_deref());
+    let linked = host.is_none_or(|host| remotes.iter().any(|r| r.machine_id == host));
+    if linked {
+        let why = format!("the machine of {id} no longer reports that display");
+        (why, "it does")
+    } else {
+        (format!("the machine of {id} is not linked"), "it is")
+    }
 }
 
 /// The machine of the source `id`, and its name for the output.
@@ -301,9 +314,19 @@ mod tests {
                 hidden(&d.layout, &d.remotes, &d.dell),
                 Ok(vec![left(&d.there, laptop())])
             );
-            // Its link just lost, the layout not rebuilt yet: it could not be asked.
+            // That display just gone, or its link, the layout not rebuilt yet: it could
+            // not be asked, and why is said.
+            let refused = |d: &crate::input_switch::tests::Desk, why: &str| {
+                let off = hidden(&d.layout, &d.remotes, &d.dell).unwrap_err();
+                let chosen = plan(&d.layout, &d.remotes, &d.dell, &d.there, Some(&d.here));
+                for said in [off, chosen.unwrap_err()] {
+                    assert!(said.contains(why), "{said}");
+                }
+            };
+            d.remotes[0].displays.retain(|d| d.id != "HDMI-1");
+            refused(&d, "no longer reports that display");
             d.remotes.clear();
-            assert!(hidden(&d.layout, &d.remotes, &d.dell).is_err());
+            refused(&d, "is not linked");
         }
     }
 }

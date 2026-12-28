@@ -1226,11 +1226,11 @@ detached while it shows another, as if unplugged (`lbm-agent/src/output_swap.rs`
   lost before it answered is in the state once the layout shows its output off, or its
   machine gone (one on all along is no news): `OutputsStillOff: [{ Monitor, Screen,
   Source, Machine?, Error }]` (`Machine` absent for this one). The window says it on the
-  badge of a shared panel and under its switch, there still once the machine has left the
-  layout; the tray says it in its tooltip. It goes when the output is attached, by whatever means, or when
-  the option is set again: turning it on and off asks again.
-  Turning it off is refused while a machine's link was just lost and the layout still has
-  its screens.
+  badge of a shared panel and in its properties, there still once the machine has left the
+  layout; the tray says it in its tooltip, on Windows in one line that sends to the window.
+  It goes when the output is attached, by whatever means, or when the option is set again:
+  turning it on and off asks again. Turning it off is refused while a machine's link was
+  just lost and the layout still has its screens.
   It is the layout's: with another set of monitors, hence another layout, an output
   already detached stays so until its source is attached by hand.
 - **Who**: a machine changes its own outputs only. The master changes its own, and asks

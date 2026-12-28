@@ -313,10 +313,9 @@ fn notify(window: HWND, message: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE)
             hIcon: tray.icons[index(model.icon(), model.badge())],
             ..Default::default()
         };
-        fill(
-            &mut data.szTip,
-            &format!("LittleBigMouse — {}", model.state()),
-        );
+        const NAME: &str = "LittleBigMouse — ";
+        let room = data.szTip.len() - 1 - NAME.encode_utf16().count();
+        fill(&mut data.szTip, &format!("{NAME}{}", model.tip(room)));
         // SAFETY: a filled NOTIFYICONDATAW of this window.
         unsafe { Shell_NotifyIconW(message, &data) }.as_bool()
     })

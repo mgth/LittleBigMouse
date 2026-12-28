@@ -157,6 +157,8 @@ pub struct TrayModel {
     swaps: Vec<Entry>,
     /// Why the agent refused what the menu last asked, until something else is asked.
     refusal: Option<String>,
+    /// The outputs that may still be off (`OutputsStillOff`), said after [`Self::state`].
+    still_off: Vec<lbm_ipc::displays::StillOff>,
     /// The refusal is still to be shown as a notice. Beside the check's, which it must
     /// not replace, and only as long as the refusal is said at all.
     refusal_due: bool,
@@ -192,6 +194,7 @@ impl TrayModel {
             clicked: None,
             swaps: Vec::new(),
             refusal: None,
+            still_off: Vec::new(),
             refusal_due: false,
             told: Vec::new(),
             unseen: None,
@@ -437,11 +440,8 @@ impl TrayModel {
             self.state = format!("{}\n{name} could not be switched: {why}", self.state);
         }
         // Nor did turning the option off wait for the outputs it has attached again.
-        let off: Vec<lbm_ipc::displays::StillOff> =
+        self.still_off =
             serde_json::from_value(state["OutputsStillOff"].clone()).unwrap_or_default();
-        for output in off {
-            self.state = format!("{}\n{}", self.state, output.text());
-        }
     }
 
     /// The agent refused what the menu asked, for `why`: said under the state, and as a
@@ -461,11 +461,45 @@ impl TrayModel {
         self.badge
     }
 
-    /// The engine's state in words.
+    /// The engine's state in words, and all there is to say.
     pub fn state(&self) -> String {
+        let mut state = self.state.clone();
+        for output in &self.still_off {
+            state = format!("{state}\n{}", output.text());
+        }
         match &self.refusal {
-            Some(why) => format!("{}\n{}", self.state, refused(why)),
-            None => self.state.clone(),
+            Some(why) => format!("{state}\n{}", refused(why)),
+            None => state,
+        }
+    }
+
+    /// [`Self::state`] for a tooltip cut after `room` UTF-16 units (Windows): an output that
+    /// may be off comes first, in one line that sends to the window for the rest.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn tip(&self, room: usize) -> String {
+        let first = match self.still_off.as_slice() {
+            [] => return self.state(),
+            [off] => {
+                let machine = off.machine.as_deref().unwrap_or("this machine");
+                let screen = &off.screen;
+                let whole = format!(
+                    "The output of {machine} to {screen} may be off: select {screen} in the \
+                     window"
+                );
+                if whole.encode_utf16().count() <= room {
+                    whole
+                } else {
+                    "An output may be off: select its screen in the window".to_owned()
+                }
+            }
+            several => format!(
+                "{} outputs may be off: select their screens in the window",
+                several.len()
+            ),
+        };
+        match &self.refusal {
+            Some(why) => format!("{first}\n{}\n{}", self.state, refused(why)),
+            None => format!("{first}\n{}", self.state),
         }
     }
 
@@ -794,6 +828,42 @@ mod tests {
              not show\" on and off again, or turn the screen on in the display settings of \
              laptop."
         );
+    }
+
+    #[test]
+    fn a_short_tooltip_says_first_that_an_output_may_be_off() {
+        const ROOM: usize = 110;
+        let off = |screen: &str| {
+            json!({ "Monitor": "DEL_1", "Screen": screen, "Source": "a", "Machine": "laptop",
+                    "Error": "the link to it was lost before it answered" })
+        };
+        let tip = |off: Vec<Value>| {
+            let (mut tray, _calls, _) = model();
+            tray.show(
+                &json!({ "Engine": "Running", "LayoutId": "l", "OutputsStillOff": off,
+                "InjectionBlocked": [{ "Name": "tower" }] }),
+            );
+            let tip = tray.tip(ROOM);
+            let (first, rest) = tip.split_once('\n').unwrap();
+            assert!(first.encode_utf16().count() <= ROOM, "{first}");
+            assert!(rest.starts_with("Running\nWindows blocks"), "{rest}");
+            first.to_owned()
+        };
+        assert_eq!(
+            tip(vec![off("DELL")]),
+            "The output of laptop to DELL may be off: select DELL in the window"
+        );
+        assert_eq!(
+            tip(vec![off(&"é".repeat(60))]),
+            "An output may be off: select its screen in the window"
+        );
+        assert_eq!(
+            tip(vec![off("DELL"), off("LG")]),
+            "2 outputs may be off: select their screens in the window"
+        );
+        let (mut tray, _calls, _) = model();
+        tray.show(&json!({ "Engine": "Running", "LayoutId": "l" }));
+        assert_eq!(tray.tip(ROOM), tray.state());
     }
 
     #[test]

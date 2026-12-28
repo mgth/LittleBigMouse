@@ -319,6 +319,12 @@ impl Reconciler {
         self.suspended
     }
 
+    /// Whether the layout is that of the displays as last heard of: none of their changes is
+    /// being looked into, nor waits for the display to be back.
+    pub fn up_to_date(&self) -> bool {
+        !self.suspended && self.display == DisplayFlow::Idle
+    }
+
     /// The hook's state as its events tell it.
     pub fn engine(&self) -> EngineState {
         self.engine

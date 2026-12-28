@@ -11,8 +11,7 @@ use tokio::time::Instant;
 
 use crate::output_swap::Side;
 
-/// How long the layout may be behind an output: a detach under way, its report, the
-/// rebuild.
+/// How long an up to date layout may be behind an output: a detach under way, its report.
 const LAYOUT_LAG: Duration = Duration::from_secs(30);
 
 /// An output asked to be attached again.
@@ -46,7 +45,9 @@ struct Waiting {
 struct Off {
     asked: Asked,
     error: String,
-    since: Instant,
+    /// Since when the layout has been up to date; `None` while it was not when last looked
+    /// at: a suspended desktop is not read, for as long as it is.
+    since: Option<Instant>,
     /// The layout has shown the output off, or its machine gone, since: only then is it
     /// said. One the option never detached may be on all along, and the layout, behind,
     /// may show on one that is not.
@@ -124,15 +125,20 @@ impl Returns {
 
     /// Tells by the layout which outputs are off, and drops those that are not, or came
     /// back by other means. `attached`: whether the layout has a source on its machine's
-    /// desktop, `None` for a source it does not have.
-    pub fn settle(&mut self, attached: impl Fn(&str) -> Option<bool>) {
+    /// desktop, `None` for a source it does not have; `up_to_date`: whether it is that of
+    /// the displays as they are.
+    pub fn settle(&mut self, attached: impl Fn(&str) -> Option<bool>, up_to_date: bool) {
         self.off.retain_mut(|off| {
             let on = attached(&off.asked.source) == Some(true);
             if off.seen_off {
                 return !on;
             }
             off.seen_off = !on;
-            off.since.elapsed() < LAYOUT_LAG
+            if !up_to_date {
+                off.since = None;
+                return true;
+            }
+            off.since.get_or_insert_with(Instant::now).elapsed() < LAYOUT_LAG
         });
     }
 
@@ -146,7 +152,7 @@ impl Returns {
         self.off.push(Off {
             asked,
             error: error.to_owned(),
-            since: Instant::now(),
+            since: Some(Instant::now()),
             seen_off: false,
         });
     }
@@ -192,7 +198,7 @@ mod tests {
 
     /// What is said once the layout shows the output off.
     fn errors(returns: &mut Returns) -> Vec<String> {
-        returns.settle(|_| Some(false));
+        returns.settle(|_| Some(false), true);
         said(returns)
     }
 
@@ -251,15 +257,15 @@ mod tests {
         let mut returns = asked();
         returns.linked(&[]);
         // The layout, behind, still shows it as before it was detached.
-        returns.settle(|_| Some(true));
+        returns.settle(|_| Some(true), true);
         assert!(said(&returns).is_empty());
-        returns.settle(|_| None);
+        returns.settle(|_| None, true);
         assert_eq!(said(&returns).len(), 1);
-        returns.settle(|_| Some(false));
+        returns.settle(|_| Some(false), true);
         assert_eq!(said(&returns).len(), 1);
-        returns.settle(|_| Some(true));
+        returns.settle(|_| Some(true), true);
         assert!(said(&returns).is_empty());
-        returns.settle(|_| Some(false));
+        returns.settle(|_| Some(false), true);
         assert!(said(&returns).is_empty(), "off for another reason");
     }
 
@@ -269,10 +275,36 @@ mod tests {
     async fn an_output_on_all_along_is_never_said_off() {
         let mut returns = asked();
         returns.ended(&laptop().side, Some(1), Err("suspended".into()));
-        returns.settle(|_| Some(true));
+        returns.settle(|_| Some(true), true);
         assert!(said(&returns).is_empty());
         tokio::time::advance(LAYOUT_LAG).await;
-        returns.settle(|_| Some(false));
+        returns.settle(|_| Some(false), true);
+        assert!(said(&returns).is_empty());
+    }
+
+    /// The desktop suspended before its layout was rebuilt: what it shows is old, however
+    /// long it lasts, and says nothing until it is read again.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspended_desktop_does_not_make_a_failure_forgotten() {
+        let mut returns = asked();
+        returns.linked(&[]);
+        returns.settle(|_| Some(true), false);
+        tokio::time::advance(LAYOUT_LAG * 2).await;
+        // Back, and read again since: the laptop is gone.
+        let mut gone = asked();
+        gone.linked(&[]);
+        gone.settle(|_| Some(true), false);
+        tokio::time::advance(LAYOUT_LAG * 2).await;
+        gone.settle(|_| None, true);
+        assert_eq!(said(&gone).len(), 1);
+        // Or it is on after all, and the time it has to go starts there.
+        returns.settle(|_| Some(true), true);
+        tokio::time::advance(LAYOUT_LAG / 2).await;
+        returns.settle(|_| Some(true), true);
+        assert!(said(&returns).is_empty());
+        tokio::time::advance(LAYOUT_LAG / 2).await;
+        returns.settle(|_| Some(true), true);
+        returns.settle(|_| None, true);
         assert!(said(&returns).is_empty());
     }
 

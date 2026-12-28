@@ -362,6 +362,26 @@ fn while_the_display_is_off_nothing_is_even_read() {
     assert!(h.commands.is_empty());
 }
 
+/// What the layout says of the displays is only to be believed once their changes are in it.
+#[test]
+fn the_layout_is_up_to_date_once_a_change_is_looked_into() {
+    let mut h = Harness::enabled();
+    assert!(h.reconciler.up_to_date());
+    h.send(Input::DisplayChanged);
+    assert!(!h.reconciler.up_to_date());
+    h.settle();
+    assert!(h.reconciler.up_to_date());
+
+    h.send(Input::Hook(HookEvent::Suspended));
+    h.send(Input::DisplayChanged);
+    h.settle();
+    assert!(!h.reconciler.up_to_date(), "nothing is read meanwhile");
+    h.send(Input::Hook(HookEvent::Resumed));
+    assert!(!h.reconciler.up_to_date(), "still to be read");
+    h.settle();
+    assert!(h.reconciler.up_to_date());
+}
+
 /// C#: `ADisplayGoingOffMidSettleDropsTheRebuild`.
 #[test]
 fn a_display_going_off_mid_settle_drops_the_rebuild() {

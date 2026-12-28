@@ -1617,13 +1617,7 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let still_off = self.still_off(&id);
         if !lbm_app::machines::is_shared(layout, &id) {
-            // Its other machine is gone with the link, and its output may be off there.
-            if let Some(off) = still_off {
-                ui.colored_label(ui.visuals().error_fg_color, off);
-                ui.separator();
-            }
             return;
         }
         let sources = lbm_app::machines::sources(layout, &id, self.machines.here());
@@ -1671,9 +1665,6 @@ impl App {
         }
         if let Some(failed) = self.switch_failure(layout, &id) {
             ui.colored_label(ui.visuals().error_fg_color, failed);
-        }
-        if let Some(off) = still_off {
-            ui.colored_label(ui.visuals().error_fg_color, off);
         }
         ui.separator();
         match did {
@@ -3034,6 +3025,12 @@ impl App {
             egui::ScrollArea::vertical()
                 .id_salt(("monitor-properties-scroll", self.mode.id()))
                 .show(ui, |ui| {
+                    // Of a shared screen, or of one whose other machine is gone with the
+                    // link. Too long to stay above the controls of a short window.
+                    if let Some(off) = self.selected.as_deref().and_then(|id| self.still_off(id)) {
+                        ui.colored_label(ui.visuals().error_fg_color, off);
+                        ui.separator();
+                    }
                     if location {
                         self.crossing_controls(ui);
                         ui.separator();
@@ -7591,6 +7588,55 @@ mod machines_tests {
             let (text, _) = properties(&mut app);
             assert!(!text.contains("may still be off"), "{text}");
         }
+    }
+
+    /// Said above the controls, it would push them out of a short window.
+    #[test]
+    fn an_output_that_may_still_be_off_leaves_the_controls_within_reach() {
+        let layout = desk_and_laptop(true);
+        let dell = dell_of(&layout);
+        let (mut app, _incoming) = app_with(layout);
+        app.mode = lbm_ui::mode::Mode::Location;
+        app.selected = Some(dell.clone());
+        // Where what is scrolled starts and ends, by the text `needle` in it.
+        let scrolled = |app: &mut App, needle: &str| {
+            let ctx = egui::Context::default();
+            lbm_ui::theme::install(&ctx);
+            let screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100., 480.),
+            ));
+            let input = || egui::RawInput {
+                screen_rect,
+                ..Default::default()
+            };
+            // Laid out once first, as a window that stays open.
+            ctx.run_ui(input(), |ui| app.properties(ui))
+                .textures_delta
+                .clear();
+            let mut output = ctx.run_ui(input(), |ui| app.properties(ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                        Some(shape.clip_rect.y_range())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{needle} is not shown"))
+        };
+        let before = scrolled(&mut app, "Show crossings");
+        assert!(before.span() > 0.);
+        app.agent.still_off = vec![lbm_ipc::displays::StillOff {
+            monitor: dell,
+            screen: "DELL".into(),
+            source: "there".into(),
+            machine: Some("laptop".into()),
+            error: "the link to it was lost before it answered".into(),
+        }];
+        assert_eq!(scrolled(&mut app, "may still be off"), before);
     }
 
     #[test]

@@ -622,7 +622,10 @@ impl<W: AgentWorld> Agent<W> {
             },
             |monitor| world.has_monitor(monitor),
         );
-        self.returns.settle(|source| world.source_attached(source));
+        self.returns.settle(
+            |source| world.source_attached(source),
+            self.reconciler.up_to_date(),
+        );
         // Nor does its choice go on, holding the network remote.
         let choices = &self.input_failures;
         let gone: Vec<String> = self
@@ -1509,7 +1512,11 @@ impl<W: AgentWorld> Agent<W> {
         }
         self.world
             .set_detach_when_hidden(layout_id, monitor, detach)?;
-        self.returns.forget(monitor);
+        // Off already, as when two windows turn it off, nothing is asked again: what was
+        // asked is still followed.
+        if detach || !back.is_empty() {
+            self.returns.forget(monitor);
+        }
         for hidden in back {
             self.bring_back(monitor, hidden);
         }
@@ -4627,7 +4634,7 @@ mod swap_tests {
         });
         assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
         let errors = |agent: &mut Agent<Desk>| {
-            agent.returns.settle(|_| None);
+            agent.returns.settle(|_| None, true);
             let off = agent.returns.current().into_iter();
             off.map(|off| (off.source, off.error)).collect::<Vec<_>>()
         };
@@ -4637,6 +4644,10 @@ mod swap_tests {
         output_done(&mut agent).await;
         let failed = ("here".to_owned(), "the tool failed".to_owned());
         assert_eq!(errors(&mut agent), [mode_off, failed]);
+        // Turned off once more, by a window that did not know yet: nothing left to ask.
+        agent.world.gone.clear();
+        assert!(agent.set_detach_when_hidden("l", "PHL", false).is_ok());
+        assert_eq!(errors(&mut agent).len(), 2);
         // Attached for a choice since, or the option set again.
         agent.output_changed(
             OutputFor::Choice { attempt: 99 },

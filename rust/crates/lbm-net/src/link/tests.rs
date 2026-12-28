@@ -248,6 +248,87 @@ async fn frames_left_waiting_by_a_slow_reader_are_not_silence() {
     assert_eq!(next(&mut master).await, Event::Closed(CloseReason::Lost));
 }
 
+/// More than the events queue holds, a button's release last.
+fn a_backlog(count: usize) -> Vec<Vec<u8>> {
+    assert!(count > fast().queue);
+    let mut batches: Vec<Vec<u8>> = (1..count as i32)
+        .map(|x| input::encode(&[InputEvent::Motion { x, y: 0 }]))
+        .collect();
+    batches.push(input::encode(&[InputEvent::Button {
+        code: 0x110,
+        pressed: false,
+    }]));
+    batches
+}
+
+#[tokio::test]
+async fn a_slow_caller_does_not_lose_the_link() {
+    let (mut master, mut remote) = linked().await;
+    let batches = a_backlog(100);
+    for batch in &batches {
+        remote.sender().input(batch).await.unwrap();
+    }
+    // The master's caller takes nothing, for longer than the remote waits for a sign of
+    // life: it goes on getting some.
+    let slow = fast().dead_after() * 4;
+    let heard = timeout(slow, remote.next()).await;
+    assert!(heard.is_err(), "the remote gave the master up: {heard:?}");
+    // What the caller sends meanwhile leaves too.
+    let batch = input::encode(&[InputEvent::Motion { x: -1, y: 0 }]);
+    master.sender().try_input(&batch).unwrap();
+    assert_eq!(next(&mut remote).await, Event::Input(batch.clone()));
+
+    for batch in batches {
+        assert_eq!(next(&mut master).await, Event::Input(batch));
+    }
+    remote.sender().input(&batch).await.unwrap();
+    assert_eq!(next(&mut master).await, Event::Input(batch));
+}
+
+#[tokio::test]
+async fn a_dead_peer_is_noticed_behind_a_slow_caller() {
+    let (mut master, mut raw) = linked_to_raw().await;
+    // Fewer than would stop the link from reading: it hears that nothing follows.
+    let batches = a_backlog(fast().queue + 10);
+    for batch in &batches {
+        let frame = wire::encode_input(batch).unwrap();
+        wire::write_frame(&mut raw, &frame).await.unwrap();
+    }
+    let started = Instant::now();
+    let sender = master.sender();
+    // Some 150 ms here, a slow machine apart.
+    timeout(Duration::from_secs(2), async {
+        while !sender.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the link outlived its peer");
+    assert!(started.elapsed() >= fast().dead_after() - fast().keepalive);
+    // Nothing of what it had said is lost, the release least of all.
+    for batch in batches {
+        assert_eq!(next(&mut master).await, Event::Input(batch));
+    }
+    assert_eq!(next(&mut master).await, Event::Closed(CloseReason::Lost));
+}
+
+#[tokio::test]
+async fn a_peer_gone_behind_a_slow_caller_is_heard_to_its_last_word() {
+    let (mut master, remote) = linked().await;
+    let batches = a_backlog(120);
+    for batch in &batches {
+        remote.sender().input(batch).await.unwrap();
+    }
+    remote.sender().close("shutting down").await;
+    // Meanwhile the master's pings find the connection gone.
+    tokio::time::sleep(fast().dead_after() * 2).await;
+    for batch in batches {
+        assert_eq!(next(&mut master).await, Event::Input(batch));
+    }
+    let bye = CloseReason::Bye("shutting down".into());
+    assert_eq!(next(&mut master).await, Event::Closed(bye));
+}
+
 #[tokio::test]
 async fn a_machine_that_stalled_does_not_blame_its_peer() {
     let (mut master, mut remote) = linked().await;

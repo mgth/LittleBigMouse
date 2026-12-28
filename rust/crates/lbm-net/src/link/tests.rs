@@ -313,6 +313,36 @@ async fn a_dead_peer_is_noticed_behind_a_slow_caller() {
 }
 
 #[tokio::test]
+async fn a_peer_back_after_the_link_was_given_up_is_not_heard() {
+    let (mut master, mut raw) = linked_to_raw().await;
+    let batches = a_backlog(fast().queue + 10);
+    for batch in &batches {
+        let frame = wire::encode_input(batch).unwrap();
+        wire::write_frame(&mut raw, &frame).await.unwrap();
+    }
+    let sender = master.sender();
+    timeout(Duration::from_secs(2), async {
+        while !sender.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the link outlived its peer");
+    // Its caller, slow still, has not been told: a press now would never be released.
+    let press = input::encode(&[InputEvent::Button {
+        code: 0x110,
+        pressed: true,
+    }]);
+    let frame = wire::encode_input(&press).unwrap();
+    let _ = wire::write_frame(&mut raw, &frame).await;
+    tokio::time::sleep(fast().keepalive).await;
+    for batch in batches {
+        assert_eq!(next(&mut master).await, Event::Input(batch));
+    }
+    assert_eq!(next(&mut master).await, Event::Closed(CloseReason::Lost));
+}
+
+#[tokio::test]
 async fn a_peer_gone_behind_a_slow_caller_is_heard_to_its_last_word() {
     let (mut master, remote) = linked().await;
     let batches = a_backlog(120);

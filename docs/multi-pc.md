@@ -100,12 +100,14 @@ the Windows secure desktop (UAC, lock screen), the portal and X11 backends as ma
   - `OverlayInput { Revision, Input }` — remote → master: a gesture on interactive rulers
     (an `lbm_overlay::input::Input`, its band as the remote shows it), in order, to the
     master whose rulers are shown only; `Revision` is the one shown when it was made
-  - `Ping` / `Pong` — every second while idle; three missed means the link is lost. They
-    go on while the agent is slow to take what the link received: the link then holds
-    the next event and reads no further, so that nothing is dropped or reordered, and the
-    network holds the peer back. A peer that cannot write for three intervals, the
-    network's buffers full, still gives the link up; one gone while the events held here
-    are not taken is noticed once they are
+  - `Ping` / `Pong` — every second while idle; three missed means the link is lost. While
+    the agent is slow to take what the link received, the link holds the next event and
+    looks at no other frame, so that nothing is dropped or reordered. It still sends its
+    own `Ping`s, though a `Ping` that waits behind that event is answered only after it.
+    It reads up to 32 frames ahead, and as long as there is room for them it notices a
+    peer gone silent. With no room it stops reading: the network holds the peer back, a
+    peer gone is noticed only once the agent takes its events again, and one that cannot
+    write for three intervals, the network's buffers full, gives the link up
   - `Bye { Reason }`
 - `PeerDisplay` is OS-neutral and carries what the master's detection would have
   read itself: `{ Id, Connector, Name, Edid (base64 of the raw block, optional),

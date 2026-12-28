@@ -593,7 +593,7 @@ async fn drive(
     let (frames, mut incoming) = mpsc::channel(READ_QUEUE);
     let read = Arc::new(AtomicU64::new(0));
     let counted = read.clone();
-    let reading = tokio::spawn(async move {
+    let mut reading = tokio::spawn(async move {
         // The room first: a frame read is in the queue at once, and never lost with this task.
         while let Ok(room) = frames.reserve().await {
             let frame = wire::read_frame(&mut reader).await;
@@ -623,6 +623,12 @@ async fn drive(
         &events,
     )
     .await;
+    if reason == CloseReason::Lost {
+        // The peer may be back: only what is here already is heard, whatever time the caller
+        // takes.
+        reading.abort();
+        let _ = (&mut reading).await;
+    }
     // Whoever waits to send is told, without waiting for a slow caller.
     drop((outgoing, bulk));
     let _ = timeout(options.keepalive, writer.shutdown()).await;
@@ -632,10 +638,6 @@ async fn drive(
     // Found by writing, or by the silence, the end leaves frames to deliver: a release may
     // be among them, or why the peer left.
     if matches!(reason, CloseReason::Lost | CloseReason::Failed(_)) {
-        if reason == CloseReason::Lost {
-            // The peer may still be sending: only what is here already.
-            reading.abort();
-        }
         while let Ok(Some(frame)) = timeout(options.dead_after(), incoming.recv()).await {
             match heard(frame) {
                 Heard::Event(event) => {

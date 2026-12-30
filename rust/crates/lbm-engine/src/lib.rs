@@ -478,7 +478,10 @@ impl MouseEngine {
             let zone = &self.layout.arena[zid];
 
             if zone.contains_mm(trip.b()) {
+                // The trip ends here: that point wins over the border of any
+                // other zone seen earlier in the list.
                 zone_out = Some(zid);
+                p_out_in_mm = trip.b();
                 min_dist_squared = 0.0;
                 continue;
             }
